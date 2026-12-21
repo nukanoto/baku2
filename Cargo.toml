@@ -1,0 +1,34 @@
+[package]
+name = "baku2"
+version = "0.1.0"
+edition = "2021"
+description = "Dedicated Rust + SM86 CUDA inference engine for Meta Muse Glimmer 1.5 30B"
+
+[lib]
+name = "baku2"
+path = "src/lib.rs"
+
+[[bin]]
+name = "baku2_cli"
+path = "src/bin/baku2_cli.rs"
+
+[[bin]]
+name = "baku2_server"
+path = "src/bin/baku2_server.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+half = { version = "2", features = ["bytemuck"] }
+memmap2 = "0.9"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

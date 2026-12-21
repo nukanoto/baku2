@@ -1,0 +1,200 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// GGML tensor type IDs matching GGUF v3 specification
+enum Baku2Dtype {
+    BAKU2_F32  = 0,
+    BAKU2_F16  = 1,
+    BAKU2_Q4_0 = 2,
+    BAKU2_Q4_1 = 3,
+    BAKU2_Q8_0 = 8,
+    BAKU2_Q4_K = 12,
+    BAKU2_Q6_K = 14,
+    BAKU2_BF16 = 30
+};
+
+// --- Runtime / Memory / Stream / cuBLAS / CUDA Graph helpers ---
+// All functions return 0 on success, non-zero CUDA/cuBLAS error code on failure.
+
+int baku2_cuda_device_count(int* count);
+int baku2_cuda_set_device(int device_id);
+int baku2_cuda_malloc(void** ptr, size_t bytes);
+int baku2_cuda_free(void* ptr);
+int baku2_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes, void* stream);
+int baku2_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes, void* stream);
+int baku2_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, void* stream);
+int baku2_cuda_memset(void* ptr, int value, size_t bytes, void* stream);
+
+int baku2_stream_create(void** stream);
+int baku2_stream_destroy(void* stream);
+int baku2_stream_sync(void* stream);
+
+int baku2_cublas_create(void** handle);
+int baku2_cublas_destroy(void* handle);
+int baku2_cublas_set_stream(void* handle, void* stream);
+
+int baku2_graph_begin_capture(void* stream);
+int baku2_graph_end_capture(void* stream, void** graph_exec);
+int baku2_graph_launch(void* graph_exec, void* stream);
+int baku2_graph_destroy(void* graph_exec);
+
+const char* baku2_cuda_last_error_string(void);
+
+// --- Embedding & Quantized Linear (kernels/quant_gemm.cu) ---
+
+// Look up token embeddings from Q8_0 [n_vocab, n_embd] table and write FP16 [n_tokens, n_embd].
+int baku2_embed_lookup_q8_0(
+    const void* tok_embd_q8_0,
+    const int32_t* token_ids_dev,
+    uint16_t* out_f16,
+    int n_tokens,
+    int n_embd,
+    void* stream);
+
+// y_f16[m, n_out] = x_f16[m, k_in] @ weight[n_out, k_in]^T
+// w_dtype in {BAKU2_Q4_K, BAKU2_Q6_K, BAKU2_Q8_0}.
+// M <= 8 uses warp-specialized quantized GEMV; M > 8 uses tiled dequant to scratch_f16 + cuBLAS FP16 Tensor Core HGEMM.
+int baku2_linear_quant_f16(
+    void* cublas_handle,
+    const void* weight,
+    int w_dtype,
+    const uint16_t* x_f16,
+    uint16_t* y_f16,
+    uint16_t* scratch_f16,
+    size_t scratch_bytes,
+    int m,
+    int n_out,
+    int k_in,
+    void* stream);
+
+// Same as baku2_linear_quant_f16, but outputs FP32 [m, n_out] (used for final lm_head output.weight Q8_0).
+int baku2_linear_quant_f32(
+    void* cublas_handle,
+    const void* weight,
+    int w_dtype,
+    const uint16_t* x_f16,
+    float* y_f32,
+    uint16_t* scratch_f16,
+    size_t scratch_bytes,
+    int m,
+    int n_out,
+    int k_in,
+    void* stream);
+
+// --- Fused Norms, RoPE, KV Write, Activations, Logits (kernels/ops.cu) ---
+
+// out[t, d] = rms_norm(x[t, d], eps) * (weight ? weight[d] : 1.0f)
+int baku2_rms_norm_f16(
+    const uint16_t* x,
+    const float* weight_or_null,
+    uint16_t* out,
+    int n_tokens,
+    int dim,
+    float eps,
+    void* stream);
+
+// Fused post-norm + residual add + optional next pre-norm:
+//   updated_res = residual + rms_norm(branch, post_eps) * post_norm_w
+//   if (normed_out_or_null != NULL): normed_out = rms_norm(updated_res, next_eps) * next_norm_w
+int baku2_residual_add_rms_norm_f16(
+    const uint16_t* residual,
+    const uint16_t* branch,
+    const float* post_norm_w,
+    float post_eps,
+    const float* next_norm_w_or_null,
+    float next_eps,
+    uint16_t* updated_residual_out,
+    uint16_t* normed_out_or_null,
+    int n_tokens,
+    int dim,
+    void* stream);
+
+// Fused QK-norm + NORM RoPE (adjacent pairs (2i, 2i+1), SWA layers only) + KV cache write.
+// q: [n_tokens, n_head, head_dim] (in-place)
+// k: [n_tokens, n_head_kv, head_dim] (in-place)
+// v: [n_tokens, n_head_kv, head_dim]
+// positions_dev: [n_tokens] absolute sequence positions
+// If is_swa != 0: writes into FP16 ring buffer at slot = pos % swa_window, capacity = swa_window.
+// If is_swa == 0: writes at slot = pos, capacity = max_ctx, into FP16 (kv_is_q4_1==0) or Q4_1 (kv_is_q4_1!=0).
+int baku2_qk_norm_rope_kv_write_f16(
+    uint16_t* q,
+    uint16_t* k,
+    const uint16_t* v,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    const int32_t* positions_dev,
+    uint16_t* k_cache_f16,
+    uint16_t* v_cache_f16,
+    void* k_cache_q4_1,
+    void* v_cache_q4_1,
+    int kv_is_q4_1,
+    int n_tokens,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int is_swa,
+    int swa_window,
+    int max_ctx,
+    float rope_theta,
+    float rms_eps,
+    void* stream);
+
+// out[i] = attn_out[i] * sigmoid(gate[i])
+int baku2_gate_sigmoid_mul_f16(
+    const uint16_t* attn_out,
+    const uint16_t* gate,
+    uint16_t* out,
+    int total_elems,
+    void* stream);
+
+// out[i] = silu(gate[i]) * up[i]
+int baku2_swiglu_f16(
+    const uint16_t* gate,
+    const uint16_t* up,
+    uint16_t* out,
+    int total_elems,
+    void* stream);
+
+// logits[i] = softcap * tanhf((logits[i] * scale) / softcap)  (if softcap > 0; else logits[i] *= scale)
+int baku2_logit_scale_softcap_f32(
+    float* logits,
+    int n_tokens,
+    int n_vocab,
+    float scale,
+    float softcap,
+    void* stream);
+
+// --- Attention (kernels/attention.cu) ---
+
+// Causal GQA attention (supports both M=1 decode and M>1 prefill, SWA ring buffer and Global FP16/Q4_1).
+// q: [n_tokens, n_head, head_dim]
+// out: [n_tokens, n_head, head_dim]
+// positions_dev: [n_tokens] absolute positions for each query token (already written to cache).
+int baku2_attention_f16(
+    const uint16_t* q,
+    const uint16_t* k_cache_f16,
+    const uint16_t* v_cache_f16,
+    const void* k_cache_q4_1,
+    const void* v_cache_q4_1,
+    int kv_is_q4_1,
+    uint16_t* out,
+    const int32_t* positions_dev,
+    int n_tokens,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int is_swa,
+    int swa_window,
+    int max_ctx,
+    float attn_scale,
+    void* stream);
+
+#ifdef __cplusplus
+}
+#endif
