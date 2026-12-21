@@ -1,0 +1,359 @@
+//! `baku2_cli` — Muse Glimmer 1.5 30B command-line inference tool.
+//!
+//! Also provides `--gguf-header-test` to validate GGUF parsing and tokenizer
+//! loading without touching the GPU.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use clap::Parser;
+
+use baku2::gguf::{GgufFile, MetadataValue};
+use baku2::model::MuseGlimmerModel;
+use baku2::sampler::Sampler;
+use baku2::tokenizer::BpeTokenizer;
+use baku2::types::{KvDtype, SamplingParams};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "baku2_cli",
+    version,
+    about = "Dedicated Rust + SM86 CUDA inference engine for Muse Glimmer 1.5 30B"
+)]
+struct Args {
+    /// Path to the GGUF model file.
+    #[arg(long)]
+    model: PathBuf,
+
+    /// Prompt text to prefill.
+    #[arg(long, default_value = "Hello")]
+    prompt: String,
+
+    /// Maximum number of tokens to generate.
+    #[arg(long, default_value_t = 128)]
+    max_tokens: usize,
+
+    /// Maximum context length.
+    #[arg(long, default_value_t = 4096)]
+    max_ctx: usize,
+
+    /// Global (NoPE) layer KV cache dtype: f16 or q4_1.
+    #[arg(long, default_value = "f16")]
+    global_kv: String,
+
+    /// Sampling temperature (<= 0 for greedy).
+    #[arg(long, default_value_t = 1.0)]
+    temperature: f32,
+
+    /// Nucleus sampling top-p.
+    #[arg(long, default_value_t = 0.95)]
+    top_p: f32,
+
+    /// Top-k sampling (0 disables).
+    #[arg(long, default_value_t = 64)]
+    top_k: usize,
+
+    /// RNG seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+
+    /// Parse the GGUF header, load the tokenizer, print a summary, and exit
+    /// without touching the GPU.
+    #[arg(long)]
+    gguf_header_test: bool,
+}
+
+fn parse_global_kv(s: &str) -> Result<KvDtype> {
+    match s.to_ascii_lowercase().as_str() {
+        "f16" | "fp16" | "half" => Ok(KvDtype::F16),
+        "q4_1" | "q41" => Ok(KvDtype::Q4_1),
+        other => bail!("invalid --global-kv '{other}' (expected 'f16' or 'q4_1')"),
+    }
+}
+
+fn format_metadata_value(v: &MetadataValue) -> String {
+    match v {
+        MetadataValue::U8(x) => x.to_string(),
+        MetadataValue::I8(x) => x.to_string(),
+        MetadataValue::U16(x) => x.to_string(),
+        MetadataValue::I16(x) => x.to_string(),
+        MetadataValue::U32(x) => x.to_string(),
+        MetadataValue::I32(x) => x.to_string(),
+        MetadataValue::F32(x) => x.to_string(),
+        MetadataValue::Bool(x) => x.to_string(),
+        MetadataValue::String(s) => format!("{s:?}"),
+        MetadataValue::Array(a) => format!("[array of {} items]", a.len()),
+        MetadataValue::U64(x) => x.to_string(),
+        MetadataValue::I64(x) => x.to_string(),
+        MetadataValue::F64(x) => x.to_string(),
+    }
+}
+
+fn run_header_test(args: &Args, global_kv: KvDtype) -> Result<()> {
+    let gguf = GgufFile::open(&args.model)?;
+    let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
+    let cfg = gguf.model_config(args.max_ctx, global_kv)?;
+
+    println!("GGUF header test (no GPU access)");
+    println!("file: {}", args.model.display());
+    println!("gguf_version: {}", gguf.version());
+    println!("alignment: {}", gguf.alignment());
+    println!("tensor_count: {}", gguf.tensor_count());
+    println!("metadata_count: {}", gguf.metadata().len());
+
+    println!("--- configuration ---");
+    println!("n_layer: {}", cfg.n_layer);
+    println!("n_embd: {}", cfg.n_embd);
+    println!("n_ff: {}", cfg.n_ff);
+    println!("n_head: {}", cfg.n_head);
+    println!("n_head_kv: {}", cfg.n_head_kv);
+    println!("head_dim: {}", cfg.head_dim);
+    println!("n_vocab: {}", cfg.n_vocab);
+    println!("rms_norm_eps: {}", cfg.rms_norm_eps);
+    println!("post_norm_eps: {}", cfg.post_norm_eps);
+    println!("rope_theta: {}", cfg.rope_theta);
+    println!("swa_window: {}", cfg.swa_window);
+    let n_swa = cfg.swa_pattern.iter().filter(|&&b| b).count();
+    println!("swa_layers: {n_swa}");
+    println!("global_layers: {}", cfg.swa_pattern.len().saturating_sub(n_swa));
+    println!("logit_scale: {}", cfg.logit_scale);
+    println!("final_logit_softcapping: {}", cfg.final_logit_softcapping);
+    println!("bos_token_id: {}", cfg.bos_token_id);
+    println!("eos_token_id: {}", cfg.eos_token_id);
+    println!("eot_token_id: {}", cfg.eot_token_id);
+    println!("pad_token_id: {}", cfg.pad_token_id);
+    println!("max_ctx: {}", cfg.max_ctx);
+    println!("global_kv_dtype: {:?}", cfg.global_kv_dtype);
+
+    println!("--- tokenizer ---");
+    println!("vocab_size: {}", tokenizer.vocab_size());
+    println!("bos_id: {}", tokenizer.bos_id());
+    println!("eos_id: {}", tokenizer.eos_id());
+    println!("eot_id: {}", tokenizer.eot_id());
+    println!("pad_id: {}", tokenizer.pad_id());
+
+    println!("--- tensor summary ---");
+    let mut by_dtype: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    for info in gguf.tensors() {
+        let key = format!("{:?}", info.dtype);
+        let entry = by_dtype.entry(key).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += info.byte_size;
+        total_bytes += info.byte_size;
+    }
+    for (dtype, (count, bytes)) in &by_dtype {
+        println!("dtype {dtype}: {count} tensors, {bytes} bytes");
+    }
+    println!("total_tensor_bytes: {total_bytes}");
+
+    // Show a few representative tensors (first 8 and the output layers).
+    let mut shown = 0usize;
+    for info in gguf.tensors() {
+        if shown < 8 {
+            let dims: Vec<String> = info.dims.iter().map(|d| d.to_string()).collect();
+            println!(
+                "tensor {} dims=[{}] dtype={:?} bytes={}",
+                info.name,
+                dims.join(", "),
+                info.dtype,
+                info.byte_size
+            );
+            shown += 1;
+        }
+    }
+    for name in ["token_embd.weight", "output_norm.weight", "output.weight"] {
+        if let Some(info) = gguf.tensor_info(name) {
+            let dims: Vec<String> = info.dims.iter().map(|d| d.to_string()).collect();
+            println!(
+                "tensor {} dims=[{}] dtype={:?} bytes={}",
+                info.name,
+                dims.join(", "),
+                info.dtype,
+                info.byte_size
+            );
+        }
+    }
+
+    // Basic metadata dump (scalar values only).
+    println!("--- metadata keys ---");
+    let mut keys: Vec<&String> = gguf.metadata().keys().collect();
+    keys.sort();
+    for key in keys {
+        let v = &gguf.metadata()[key];
+        println!("{key} = {}", format_metadata_value(v));
+    }
+
+    // Tokenizer smoke check (pure CPU).
+    let ids = tokenizer.encode("Hello", false);
+    let decoded = tokenizer.decode(&ids);
+    println!("tokenizer_smoke: 'Hello' -> {ids:?} -> {decoded:?}");
+    Ok(())
+}
+
+fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
+    let gguf = GgufFile::open(&args.model)?;
+    let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
+    let cfg = gguf.model_config(args.max_ctx, global_kv)?;
+
+    if args.max_ctx == 0 {
+        bail!("--max-ctx must be positive");
+    }
+
+    eprintln!(
+        "loading model: {} layers, embd={}, vocab={}, max_ctx={}, global_kv={:?}",
+        cfg.n_layer, cfg.n_embd, cfg.n_vocab, cfg.max_ctx, cfg.global_kv_dtype
+    );
+    let mut model = MuseGlimmerModel::load(&gguf, args.max_ctx, global_kv)
+        .context("failed to load Muse Glimmer model")?;
+    model.reset_cache().context("failed to reset KV cache")?;
+
+    // Encode prompt, leaving room for at least one generated token.
+    let mut prompt_tokens = tokenizer.encode(&args.prompt, true);
+    if prompt_tokens.is_empty() {
+        prompt_tokens.push(tokenizer.bos_id());
+    }
+    let available_ctx = args.max_ctx.saturating_sub(1);
+    if prompt_tokens.len() > available_ctx {
+        eprintln!(
+            "warning: prompt has {} tokens, truncating to {} to fit max_ctx {}",
+            prompt_tokens.len(),
+            available_ctx,
+            args.max_ctx
+        );
+        prompt_tokens.truncate(available_ctx);
+    }
+    if prompt_tokens.is_empty() {
+        bail!("prompt is empty after truncation; increase --max-ctx");
+    }
+
+    let max_new = args
+        .max_tokens
+        .min(args.max_ctx.saturating_sub(prompt_tokens.len()));
+    if max_new == 0 {
+        bail!("no room to generate tokens (max_ctx={})", args.max_ctx);
+    }
+
+    // Prefill.
+    let t_prefill = Instant::now();
+    let mut logits = model
+        .prefill(&prompt_tokens)
+        .context("prefill failed")?;
+    let prefill_secs = t_prefill.elapsed().as_secs_f64();
+    let prefill_tps = if prefill_secs > 0.0 {
+        prompt_tokens.len() as f64 / prefill_secs
+    } else {
+        0.0
+    };
+
+    let params = SamplingParams {
+        temperature: args.temperature,
+        top_p: args.top_p,
+        top_k: args.top_k,
+        seed: args.seed,
+    };
+    let mut sampler = Sampler::new(params);
+
+    let mut generated: Vec<u32> = Vec::with_capacity(max_new);
+    let mut pos = prompt_tokens.len();
+    let mut decode_steps = 0usize;
+    let t_decode = Instant::now();
+
+    while generated.len() < max_new {
+        let next = sampler.sample(&logits);
+        if next == tokenizer.eos_id() || next == tokenizer.eot_id() {
+            break;
+        }
+        generated.push(next);
+        if generated.len() >= max_new || pos >= args.max_ctx {
+            break;
+        }
+        logits = model
+            .decode_token(next, pos)
+            .with_context(|| format!("decode failed at position {pos}"))?;
+        pos += 1;
+        decode_steps += 1;
+    }
+    let decode_secs = t_decode.elapsed().as_secs_f64();
+    let decode_tps = if decode_steps > 0 && decode_secs > 0.0 {
+        decode_steps as f64 / decode_secs
+    } else {
+        0.0
+    };
+
+    let text = tokenizer.decode(&generated);
+    print!("{text}");
+    let _ = std::io::stdout().flush();
+    println!();
+
+    println!("prompt_tokens: {}", prompt_tokens.len());
+    println!("generated_tokens: {}", generated.len());
+    println!("prefill tok/s: {prefill_tps:.2}");
+    println!("decode tok/s: {decode_tps:.2}");
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let global_kv = parse_global_kv(&args.global_kv)?;
+
+    if args.gguf_header_test {
+        run_header_test(&args, global_kv)
+    } else {
+        run_generate(&args, global_kv)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_kv_parsing() {
+        assert_eq!(parse_global_kv("f16").unwrap(), KvDtype::F16);
+        assert_eq!(parse_global_kv("F16").unwrap(), KvDtype::F16);
+        assert_eq!(parse_global_kv("q4_1").unwrap(), KvDtype::Q4_1);
+        assert_eq!(parse_global_kv("Q4_1").unwrap(), KvDtype::Q4_1);
+        assert!(parse_global_kv("q8").is_err());
+    }
+
+    #[test]
+    fn cli_args_parse() {
+        let args = Args::try_parse_from([
+            "baku2_cli",
+            "--model",
+            "/tmp/model.gguf",
+            "--prompt",
+            "Hi",
+            "--max-tokens",
+            "8",
+            "--max-ctx",
+            "512",
+            "--global-kv",
+            "q4_1",
+            "--temperature",
+            "0",
+            "--top-p",
+            "0.9",
+            "--top-k",
+            "16",
+            "--seed",
+            "7",
+            "--gguf-header-test",
+        ])
+        .unwrap();
+        assert_eq!(args.model, PathBuf::from("/tmp/model.gguf"));
+        assert_eq!(args.prompt, "Hi");
+        assert_eq!(args.max_tokens, 8);
+        assert_eq!(args.max_ctx, 512);
+        assert_eq!(args.global_kv, "q4_1");
+        assert_eq!(args.temperature, 0.0);
+        assert_eq!(args.top_p, 0.9);
+        assert_eq!(args.top_k, 16);
+        assert_eq!(args.seed, 7);
+        assert!(args.gguf_header_test);
+    }
+}
