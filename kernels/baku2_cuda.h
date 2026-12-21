@@ -87,6 +87,34 @@ int baku2_linear_quant_f32(
     int k_in,
     void* stream);
 
+// Fused FFN gate + up quantized linear + SwiGLU:
+//   out_f16[m, n_ff] = silu(x_f16 @ w_gate^T) * (x_f16 @ w_up^T)
+// For M <= 8, fuses both GEMVs and SwiGLU into a single kernel sharing quantized x (zero intermediate VRAM traffic).
+// For M > 8, uses fast prefill GEMM + SwiGLU using scratch_f16 (and optional gate_tmp/up_tmp if needed).
+int baku2_ffn_gate_up_swiglu_quant_f16(
+    void* cublas_handle,
+    const void* w_gate,
+    int gate_dtype,
+    const void* w_up,
+    int up_dtype,
+    const uint16_t* x_f16,
+    uint16_t* out_f16,
+    uint16_t* gate_tmp_f16,
+    uint16_t* up_tmp_f16,
+    uint16_t* scratch_f16,
+    size_t scratch_bytes,
+    int m,
+    int n_ff,
+    int k_in,
+    void* stream);
+
+// GPU argmax over logits[n_vocab] -> writes winning token id into *out_token_dev (4 bytes).
+int baku2_argmax_f32(
+    const float* logits,
+    int n_vocab,
+    int32_t* out_token_dev,
+    void* stream);
+
 // --- Fused Norms, RoPE, KV Write, Activations, Logits (kernels/ops.cu) ---
 
 // out[t, d] = rms_norm(x[t, d], eps) * (weight ? weight[d] : 1.0f)
