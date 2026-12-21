@@ -1,5 +1,6 @@
 #![cfg(has_cuda)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -8,6 +9,7 @@ use baku2::cuda_ffi::{
     linear_quant_f16, linear_quant_f32, logit_scale_softcap_f32, qk_norm_rope_kv_write_f16,
     residual_add_rms_norm_f16, rms_norm_f16, swiglu_f16, CublasHandle, CudaStream, DeviceBuf,
 };
+use baku2::gguf::GgufFile;
 use baku2::model::{LayerWeights, MuseGlimmerModel};
 use baku2::types::{GgmlType, KvDtype, ModelConfig};
 use half::f16;
@@ -1451,6 +1453,309 @@ impl CpuModel {
     }
 }
 
+fn bytes_bf16(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        let rounded = bits.wrapping_add(0x7fff + lsb);
+        out.extend_from_slice(&((rounded >> 16) as u16).to_le_bytes());
+    }
+    out
+}
+
+fn greedy_argmax(logits: &[f32]) -> u32 {
+    let mut best = 0usize;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > logits[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+#[derive(Clone)]
+enum TestMeta {
+    U32(u32),
+    F32(f32),
+    Bool(bool),
+    Str(&'static str),
+    ArrU32(Vec<u32>),
+}
+
+static TEST_GGUF_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn tg_u32(b: &mut Vec<u8>, v: u32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn tg_u64(b: &mut Vec<u8>, v: u64) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn tg_str(b: &mut Vec<u8>, s: &str) {
+    tg_u64(b, s.len() as u64);
+    b.extend_from_slice(s.as_bytes());
+}
+
+/// Minimal GGUF v3 writer for the synthetic DFlash-2 drafter test fixture.
+struct TestGgufBuilder {
+    kvs: Vec<(String, TestMeta)>,
+    tensors: Vec<(String, GgmlType, Vec<u8>)>,
+}
+
+impl TestGgufBuilder {
+    fn new() -> Self {
+        Self {
+            kvs: Vec::new(),
+            tensors: Vec::new(),
+        }
+    }
+
+    fn kv(mut self, k: &str, v: TestMeta) -> Self {
+        self.kvs.push((k.to_string(), v));
+        self
+    }
+
+    fn tensor(mut self, name: &str, dtype: GgmlType, data: Vec<u8>) -> Self {
+        assert_eq!(
+            data.len() % dtype.block_bytes(),
+            0,
+            "tensor {name} data not block-aligned"
+        );
+        self.tensors.push((name.to_string(), dtype, data));
+        self
+    }
+
+    fn build(&self) -> Vec<u8> {
+        let align = 32usize;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        tg_u32(&mut buf, 3);
+        tg_u64(&mut buf, self.tensors.len() as u64);
+        tg_u64(&mut buf, self.kvs.len() as u64);
+        for (k, v) in &self.kvs {
+            tg_str(&mut buf, k);
+            match v {
+                TestMeta::U32(x) => {
+                    tg_u32(&mut buf, 4);
+                    tg_u32(&mut buf, *x);
+                }
+                TestMeta::F32(x) => {
+                    tg_u32(&mut buf, 6);
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                TestMeta::Bool(x) => {
+                    tg_u32(&mut buf, 7);
+                    buf.push(if *x { 1 } else { 0 });
+                }
+                TestMeta::Str(s) => {
+                    tg_u32(&mut buf, 8);
+                    tg_str(&mut buf, s);
+                }
+                TestMeta::ArrU32(arr) => {
+                    tg_u32(&mut buf, 9);
+                    tg_u32(&mut buf, 4);
+                    tg_u64(&mut buf, arr.len() as u64);
+                    for &x in arr {
+                        tg_u32(&mut buf, x);
+                    }
+                }
+            }
+        }
+        // Tensor infos: 1-D dims [n_elems].
+        let mut offset = 0usize;
+        for (name, dtype, data) in &self.tensors {
+            let n_blocks = data.len() / dtype.block_bytes();
+            let elems = n_blocks * dtype.block_size();
+            tg_str(&mut buf, name);
+            tg_u32(&mut buf, 1);
+            tg_u64(&mut buf, elems as u64);
+            tg_u32(&mut buf, *dtype as u32);
+            tg_u64(&mut buf, offset as u64);
+            offset = (offset + data.len() + align - 1) / align * align;
+        }
+        // Align to data section.
+        let rem = buf.len() % align;
+        if rem != 0 {
+            buf.resize(buf.len() + (align - rem), 0);
+        }
+        for (_, _, data) in &self.tensors {
+            buf.extend_from_slice(data);
+            let rem = data.len() % align;
+            if rem != 0 {
+                buf.resize(buf.len() + (align - rem), 0);
+            }
+        }
+        buf
+    }
+
+    fn open_temp(self) -> GgufFile {
+        let bytes = self.build();
+        let id = TEST_GGUF_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "baku2_dflash_e2e_{}_{}.gguf",
+            std::process::id(),
+            id
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        gguf
+    }
+}
+
+/// Build a synthetic tiny 2-layer DFlash-2 drafter GGUF matching the tiny
+/// 4-layer target model dimensions (n_embd=256, n_vocab=512, swa_window=16).
+fn build_tiny_drafter_gguf(seed: u64) -> GgufFile {
+    let n_layer = 2usize;
+    let n_embd = 256usize;
+    let n_ff = 512usize;
+    let n_head = 4usize;
+    let n_head_kv = 2usize;
+    let head_dim = 64usize;
+    let n_vocab = 512usize;
+    let attn_dim = n_head * head_dim;
+    let kv_dim = n_head_kv * head_dim;
+    let conv_kernel = 2usize;
+    let conv_group = 16usize;
+    let conv_groups = n_embd / conv_group;
+    let conv_proj_dim = 2 * conv_kernel * conv_groups;
+    let rank = 8usize;
+    let top_k = 4usize;
+    let target_layers = vec![0u32, 1, 2, 3, 3];
+
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut b = TestGgufBuilder::new()
+        .kv("general.architecture", TestMeta::Str("dflash"))
+        .kv("dflash.block_count", TestMeta::U32(n_layer as u32))
+        .kv("dflash.embedding_length", TestMeta::U32(n_embd as u32))
+        .kv("dflash.feed_forward_length", TestMeta::U32(n_ff as u32))
+        .kv("dflash.attention.head_count", TestMeta::U32(n_head as u32))
+        .kv("dflash.attention.head_count_kv", TestMeta::U32(n_head_kv as u32))
+        .kv("dflash.attention.key_length", TestMeta::U32(head_dim as u32))
+        .kv("dflash.attention.value_length", TestMeta::U32(head_dim as u32))
+        .kv("dflash.attention.layer_norm_rms_epsilon", TestMeta::F32(1e-5))
+        .kv("dflash.attention.sliding_window", TestMeta::U32(16))
+        .kv("dflash.attention.causal", TestMeta::Bool(false))
+        .kv("dflash.rope.freq_base", TestMeta::F32(500_000.0))
+        .kv("dflash.block_size", TestMeta::U32(8))
+        .kv("dflash.conv_kernel_size", TestMeta::U32(conv_kernel as u32))
+        .kv("dflash.conv_group_size", TestMeta::U32(conv_group as u32))
+        .kv("dflash.selector_rank", TestMeta::U32(rank as u32))
+        .kv("dflash.selector_top_k", TestMeta::U32(top_k as u32))
+        .kv("dflash.target_layers", TestMeta::ArrU32(target_layers))
+        .kv("dflash.vocab_size", TestMeta::U32(n_vocab as u32))
+        .kv("tokenizer.ggml.mask_token_id", TestMeta::U32(510));
+
+    let n = n_embd;
+    // Global encoder / selector weights.
+    let fc_elems = n_embd * 5 * n_embd;
+    b = b.tensor("fc.weight", GgmlType::Q4K, make_q4_k_random(&mut rng, fc_elems, 0.0015));
+    b = b.tensor(
+        "enc.output_norm.weight",
+        GgmlType::F32,
+        bytes_f32(&norm_weight(&mut rng, n)),
+    );
+    b = b.tensor(
+        "output_norm.weight",
+        GgmlType::F32,
+        bytes_f32(&norm_weight(&mut rng, n)),
+    );
+    let sel_h: Vec<f32> = (0..rank * n_embd).map(|_| rng.gen_range(-0.02f32..0.02)).collect();
+    b = b.tensor("selector_hidden.weight", GgmlType::Bf16, bytes_bf16(&sel_h));
+    let sel_p: Vec<f32> = (0..rank * n_vocab).map(|_| rng.gen_range(-0.02f32..0.02)).collect();
+    b = b.tensor("selector_predecessor.weight", GgmlType::Bf16, bytes_bf16(&sel_p));
+    let sel_s: Vec<f32> = (0..rank * n_vocab).map(|_| rng.gen_range(-0.02f32..0.02)).collect();
+    b = b.tensor("selector_successor.weight", GgmlType::Bf16, bytes_bf16(&sel_s));
+
+    for il in 0..n_layer {
+        let p = format!("blk.{il}");
+        b = b.tensor(
+            &format!("{p}.attn_norm.weight"),
+            GgmlType::F32,
+            bytes_f32(&norm_weight(&mut rng, n)),
+        );
+        b = b.tensor(
+            &format!("{p}.attn_q.weight"),
+            GgmlType::Q4K,
+            make_q4_k_random(&mut rng, attn_dim * n_embd, 0.0015),
+        );
+        b = b.tensor(
+            &format!("{p}.attn_k.weight"),
+            GgmlType::Q4K,
+            make_q4_k_random(&mut rng, kv_dim * n_embd, 0.0015),
+        );
+        b = b.tensor(
+            &format!("{p}.attn_v.weight"),
+            GgmlType::Q4K,
+            make_q4_k_random(&mut rng, kv_dim * n_embd, 0.0015),
+        );
+        b = b.tensor(
+            &format!("{p}.attn_q_norm.weight"),
+            GgmlType::F32,
+            bytes_f32(&norm_weight(&mut rng, head_dim)),
+        );
+        b = b.tensor(
+            &format!("{p}.attn_k_norm.weight"),
+            GgmlType::F32,
+            bytes_f32(&norm_weight(&mut rng, head_dim)),
+        );
+        b = b.tensor(
+            &format!("{p}.attn_output.weight"),
+            GgmlType::Q4K,
+            make_q4_k_random(&mut rng, n_embd * attn_dim, 0.0015),
+        );
+        let conv_base_a = vec![0.5f32; n_embd * conv_kernel * 2];
+        b = b.tensor(
+            &format!("{p}.attn_conv_base"),
+            GgmlType::F32,
+            bytes_f32(&conv_base_a),
+        );
+        let conv_proj_a: Vec<f32> = (0..conv_proj_dim * n_embd)
+            .map(|_| rng.gen_range(-0.02f32..0.02))
+            .collect();
+        b = b.tensor(
+            &format!("{p}.attn_conv_proj.weight"),
+            GgmlType::Bf16,
+            bytes_bf16(&conv_proj_a),
+        );
+        b = b.tensor(
+            &format!("{p}.ffn_norm.weight"),
+            GgmlType::F32,
+            bytes_f32(&norm_weight(&mut rng, n)),
+        );
+        b = b.tensor(
+            &format!("{p}.ffn_gate.weight"),
+            GgmlType::Q4K,
+            make_q4_k_random(&mut rng, n_ff * n_embd, 0.0015),
+        );
+        b = b.tensor(
+            &format!("{p}.ffn_up.weight"),
+            GgmlType::Q4K,
+            make_q4_k_random(&mut rng, n_ff * n_embd, 0.0015),
+        );
+        b = b.tensor(
+            &format!("{p}.ffn_down.weight"),
+            GgmlType::Q4K,
+            make_q4_k_random(&mut rng, n_embd * n_ff, 0.0015),
+        );
+        let conv_base_f = vec![0.5f32; n_embd * conv_kernel * 2];
+        b = b.tensor(
+            &format!("{p}.ffn_conv_base"),
+            GgmlType::F32,
+            bytes_f32(&conv_base_f),
+        );
+        let conv_proj_f: Vec<f32> = (0..conv_proj_dim * n_embd)
+            .map(|_| rng.gen_range(-0.02f32..0.02))
+            .collect();
+        b = b.tensor(
+            &format!("{p}.ffn_conv_proj.weight"),
+            GgmlType::Bf16,
+            bytes_bf16(&conv_proj_f),
+        );
+    }
+    b.open_temp()
+}
+
 fn norm_weight(rng: &mut StdRng, n: usize) -> Vec<f32> {
     (0..n).map(|_| rng.gen_range(0.85f32..1.15)).collect()
 }
@@ -1822,6 +2127,112 @@ fn test_tiny_muse_glimmer_cuda_graph_decode() {
     }
 }
 
+#[test]
+fn test_dflash2_speculative_e2e_matches_greedy() {
+    let _g = gpu_guard();
+    let (mut model, _cpu) = build_tiny_model(0x9009, KvDtype::F16);
+    let cfg = model.config().clone();
+    assert_eq!(cfg.n_layer, 4);
+    assert_eq!(cfg.swa_window, 16);
+
+    let mut rng = StdRng::seed_from_u64(0x9009 ^ 0x2222);
+    let n_prefill = 10usize;
+    let prefill_tokens: Vec<u32> = (0..n_prefill)
+        .map(|_| rng.gen_range(0..cfg.n_vocab as u32))
+        .collect();
+    // Target 20 generated tokens: positions 10..29 cross swa_window=16.
+    let target_gen_len = 20usize;
+
+    // --- Baseline greedy decode via decode_token_greedy (no drafter yet) ---
+    model.reset_cache().unwrap();
+    let prefill_logits = model.prefill(&prefill_tokens).unwrap();
+    let mut baseline_tokens: Vec<u32> = Vec::with_capacity(target_gen_len);
+    let first = greedy_argmax(&prefill_logits);
+    baseline_tokens.push(first);
+    while baseline_tokens.len() < target_gen_len {
+        let prev = *baseline_tokens.last().unwrap();
+        let pos = n_prefill + baseline_tokens.len() - 1;
+        let next = model.decode_token_greedy(prev, pos).unwrap();
+        baseline_tokens.push(next);
+    }
+
+    // --- Attach synthetic 2-layer DFlash-2 drafter ---
+    let draft_gguf = build_tiny_drafter_gguf(0xD7A5);
+    model.load_dflash2(&draft_gguf).unwrap();
+    assert!(model.has_dflash2());
+    model.reset_cache().unwrap();
+    assert!(
+        model.workspace_vram_bytes() < 24 << 20,
+        "tiny model + drafter workspaces must stay far below the 350 MiB test budget"
+    );
+
+    // --- Speculative decode with n_draft=4 ---
+    let prefill_logits_spec = model.prefill(&prefill_tokens).unwrap();
+    let mut spec_tokens: Vec<u32> = Vec::with_capacity(target_gen_len + 8);
+    let first_spec = greedy_argmax(&prefill_logits_spec);
+    spec_tokens.push(first_spec);
+    let mut anchor = first_spec;
+    let mut pos0 = n_prefill;
+    let mut steps = 0usize;
+    let mut total_drafted = 0usize;
+    let mut total_accepted = 0usize;
+    while spec_tokens.len() < target_gen_len {
+        let step = model
+            .decode_speculative_step(anchor, pos0, 4)
+            .unwrap_or_else(|e| panic!("speculative step {steps} at pos0={pos0} failed: {e:#}"));
+        assert!(
+            !step.tokens.is_empty() && step.tokens.len() <= step.n_drafted + 1,
+            "spec step {steps}: invalid emitted token count {} for drafted {}",
+            step.tokens.len(),
+            step.n_drafted
+        );
+        assert!(step.n_accepted <= step.n_drafted);
+        assert!(step.n_drafted <= 4);
+        assert_eq!(
+            step.tokens.len(),
+            step.n_accepted + 1,
+            "spec step {steps}: verify_greedy should emit accepted + 1 token"
+        );
+        total_drafted += step.n_drafted;
+        total_accepted += step.n_accepted;
+        spec_tokens.extend_from_slice(&step.tokens);
+        anchor = *step.tokens.last().unwrap();
+        pos0 += step.n_accepted + 1;
+        steps += 1;
+        assert_eq!(pos0, n_prefill + spec_tokens.len() - 1);
+    }
+    assert!(
+        steps >= 4,
+        "expected multiple speculative steps, got {steps}"
+    );
+    // Note: drafter weights are random so acceptance may be sparse; the
+    // invariant under test is that speculative verification emits the exact
+    // same greedy token sequence as the single-token target path.
+    let _ = (total_drafted, total_accepted);
+    assert_eq!(
+        &spec_tokens[..target_gen_len],
+        &baseline_tokens[..],
+        "DFlash-2 speculative emitted tokens must be bit-identical to greedy decode"
+    );
+
+    // Also exercise the n_draft=0 path (single-token verify batch) after reset.
+    model.reset_cache().unwrap();
+    let prefill_zero = model.prefill(&prefill_tokens).unwrap();
+    let first_zero = greedy_argmax(&prefill_zero);
+    let step_zero = model
+        .decode_speculative_step(first_zero, n_prefill, 0)
+        .unwrap();
+    assert_eq!(step_zero.n_drafted, 0);
+    assert_eq!(step_zero.n_accepted, 0);
+    assert_eq!(step_zero.tokens, vec![baseline_tokens[1]]);
+    // Follow with another speculative step at pos n_prefill+1 to verify the
+    // model's internal current_pos advanced by exactly one.
+    let step_next = model
+        .decode_speculative_step(step_zero.tokens[0], n_prefill + 1, 0)
+        .unwrap();
+    assert_eq!(step_next.tokens, vec![baseline_tokens[2]]);
+}
+
 // ---------------------------------------------------------------------------
 // Microbenchmark: Q4_K GEMV GB/s and Q4_K GEMM (M=512) TFLOPS
 // ---------------------------------------------------------------------------
@@ -1878,6 +2289,60 @@ fn bench_gemv_gbps(
     stream.sync().unwrap();
     let secs = t0.elapsed().as_secs_f64();
     (weight_bytes as f64 * iters as f64) / secs / 1e9
+}
+
+fn bench_gemv_m_latency(
+    stream: &CudaStream,
+    cublas: &CublasHandle,
+    dtype: GgmlType,
+    n_out: usize,
+    k_in: usize,
+    m: usize,
+    iters: usize,
+) -> (f64, f64) {
+    let weight_bytes = dtype.tensor_bytes(n_out * k_in);
+    let w_dev = DeviceBuf::from_slice(&vec![0x20u8; weight_bytes]).unwrap();
+    let x_dev = DeviceBuf::from_slice(&bytes_f16(&vec![0.125f32; m * k_in])).unwrap();
+    let mut y_dev = DeviceBuf::alloc(m * n_out * 2).unwrap();
+    let mut scratch = DeviceBuf::alloc(1 << 20).unwrap();
+
+    for _ in 0..3 {
+        linear_quant_f16(
+            cublas,
+            &w_dev,
+            dtype,
+            &x_dev,
+            &mut y_dev,
+            &mut scratch,
+            m,
+            n_out,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        linear_quant_f16(
+            cublas,
+            &w_dev,
+            dtype,
+            &x_dev,
+            &mut y_dev,
+            &mut scratch,
+            m,
+            n_out,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let secs = t0.elapsed().as_secs_f64();
+    let gbps = (weight_bytes as f64 * iters as f64) / secs / 1e9;
+    let latency_us = secs / iters as f64 * 1e6;
+    (gbps, latency_us)
 }
 
 #[test]
@@ -2110,6 +2575,24 @@ fn test_q4k_microbenchmark() {
             latency_us.is_finite() && latency_us > 0.0 && latency_us < 1000.0,
             "unexpected argmax latency {latency_us} us"
         );
+    }
+
+    // 8. Q4_K GEMV M=8 (DFlash-2 verify batch) vs M=1 latency, 4096x4096.
+    {
+        let n_out = 4096usize;
+        let k_in = 4096usize;
+        let iters = 200usize;
+        let (gbps_m1, us_m1) =
+            bench_gemv_m_latency(&stream, &cublas, GgmlType::Q4K, n_out, k_in, 1, iters);
+        let (gbps_m8, us_m8) =
+            bench_gemv_m_latency(&stream, &cublas, GgmlType::Q4K, n_out, k_in, 8, iters);
+        let speedup_ratio = us_m8 / us_m1;
+        println!(
+            "[baku2 benchmark] Q4_K GEMV 4096x4096 M=8 (DFlash-2 verify batch): {gbps_m8:.1} GB/s, {us_m8:.2} us/batch | M=1: {gbps_m1:.1} GB/s, {us_m1:.2} us/call | M8/M1 latency ratio: {speedup_ratio:.2}x"
+        );
+        assert!(gbps_m8.is_finite() && gbps_m8 > 0.0);
+        assert!(us_m8.is_finite() && us_m8 > 0.0);
+        assert!(us_m1.is_finite() && us_m1 > 0.0);
     }
 }
 

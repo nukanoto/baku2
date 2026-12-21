@@ -1,23 +1,35 @@
 # baku2
 
-`baku2` is a dedicated **Rust + SM86 CUDA** inference engine for **Meta Muse Glimmer 1.5 30B** (GGUF `Q4_K_L`, e.g. `Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf`) targeting **NVIDIA RTX 3090 (SM86, 24 GiB VRAM)**.
+`baku2` is a dedicated **Rust + SM86 CUDA** inference engine for **Meta Muse Glimmer 1.5 30B** (GGUF `Q4_K_L`, e.g. `Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf`) targeting **NVIDIA RTX 3090 (SM86, 24 GiB VRAM)**, with native **DFlash-2 speculative decoding**.
 
-All host orchestration is Rust. Performance-critical GPU compute lives in handwritten SM86 CUDA kernels compiled by `build.rs` with `nvcc -arch=sm_86 -O3` and linked statically through a small `extern "C"` boundary (`kernels/baku2_cuda.h`). There are no PyTorch, Candle, or ggml runtime dependencies.
+All host orchestration is Rust. Performance-critical GPU compute lives in handwritten SM86 CUDA kernels compiled by `build.rs` with `nvcc -arch=sm_86 -O3 --use_fast_math` and linked statically through a small `extern "C"` boundary (`kernels/baku2_cuda.h`, `kernels/dflash2_cuda.h`). There are no PyTorch, Candle, or ggml runtime dependencies.
 
 ## Architecture
 
 | Component | Responsibility |
 | --- | --- |
-| `src/gguf.rs` | Zero-copy `mmap` GGUF v3 parser (metadata, tensor registry, tokenizer data). |
+| `src/gguf.rs` | Zero-copy `mmap` GGUF v2/v3 parser (metadata, tensor registry, tokenizer data). |
 | `src/tokenizer.rs` | GPT-2 byte-level BPE tokenizer loaded straight from GGUF metadata. |
 | `src/cuda_ffi.rs` | Safe RAII wrappers (`DeviceBuf`, `CudaStream`, `CublasHandle`, `CudaGraph`) and typed kernel launch helpers. Compiles with host-only stubs when CUDA is absent. |
-| `src/kv_cache.rs` | Hybrid KV cache manager: FP16 ring buffers for SWA layers, FP16 or Q4_1 for Global layers. |
-| `src/model.rs` | Full Muse Glimmer 1.5 forward pass, chunked prefill (up to 512 tokens), single-token decode with optional CUDA Graph capture. |
+| `src/kv_cache.rs` | Hybrid KV cache manager: FP16 ring buffers with headroom for SWA layers, FP16 or Q4_1 for Global layers. |
+| `src/model.rs` | Muse Glimmer 1.5 forward pass, chunked prefill, decode with CUDA Graph capture, GPU greedy decode (`decode_token_greedy`), and DFlash-2 speculative step orchestration (`load_dflash2`, `decode_speculative_step`). |
+| `src/dflash2.rs` | Native **DFlash-2** speculative drafter: drafter GGUF loading, encoder/injection, non-causal SWA block decode, selector lattice greedy walk, and greedy verification (`verify_greedy`). |
 | `src/sampler.rs` | Fast CPU sampler (`argmax`, temperature, top-k, top-p). |
-| `src/bin/baku2_cli.rs` | GGUF load, tokenize, prefill + decode, and tok/s reporting. |
-| `src/bin/baku2_server.rs` | Async OpenAI-compatible HTTP server (`axum` + `tokio`: `/health`, `/v1/models`, `/v1/chat/completions`, SSE streaming). |
-| `kernels/` | SM86 CUDA kernels: Q4_K/Q6_K/Q8_0 GEMV + tiled dequant/FP16 Tensor Core cuBLAS GEMM, fused RMSNorm/residual-post-norm, QK-norm + NORM-RoPE + KV-write, SwiGLU, gate-sigmoid-mul, logit scale/softcap, causal GQA SWA/Global attention (FP16 and Q4_1). |
-| `tests/cuda_tests.rs` | Kernel-level CPU-reference checks, quant/dequant correctness, SWA ring wrap-around, Global FP16/Q4_1 attention, synthetic 4-layer E2E model, and Q4_K GEMV/GEMM microbenchmarks. |
+| `src/bin/baku2_cli.rs` | GGUF load, tokenize, prefill, greedy/speculative/sampled decode, tok/s and draft acceptance reporting, `--gguf-header-test`. |
+| `src/bin/baku2_server.rs` | Async OpenAI-compatible HTTP server (`axum` + `tokio`: `/health`, `/v1/models`, `/v1/chat/completions`, JSON + SSE streaming, greedy/speculative/sampled decode). |
+| `kernels/` | SM86 CUDA kernels: `__dp4a` Q4_K/Q6_K/Q8_0 GEMV, tiled dequant + FP16 Tensor Core cuBLAS GEMM (`CUBLAS_COMPUTE_16F`), fused RMSNorm/residual-post-norm, QK-norm + NORM-RoPE + KV-write, SwiGLU, gate-sigmoid-mul, logit scale/softcap, causal GQA SWA/Global attention (FP16 and Q4_1), GPU argmax, and DFlash-2 BF16 linear / dynamic conv / non-causal SWA attention / selector lattice kernels. |
+| `tests/cuda_tests.rs` | Kernel-level CPU-reference checks, quant/dequant correctness, SWA ring wrap-around/headroom, Global FP16/Q4_1 attention, GPU argmax, CUDA Graph greedy decode, synthetic 4-layer E2E model, and microbenchmarks. |
+
+### Phase 2/3 optimizations
+
+- **Decode GEMV**: persistent warp-specialized `__dp4a` Q8_1-activation kernels for `M=1` (`Q4_K`, `Q6_K`, `Q8_0`) plus native SM86 INT8 Tensor Core (`mma.sync.aligned.m16n8k32.s8`) kernels for `M=2..8` DFlash-2 verify batches and Fused FFN Gate+Up+SwiGLU.
+- **Prefill GEMM**: tiled dequantization into double-buffered FP16 scratch + cuBLAS FP16 Tensor Core HGEMM using `CUBLAS_COMPUTE_16F` on real model widths.
+- **Fused elementwise/norm passes**: 52-layer fused RMSNorm/residual post-norm, QK-norm + NORM-RoPE + KV cache write, `attn_out * sigmoid(attn_gate)`, and fused FFN Gate+Up+SwiGLU.
+- **CUDA Graph decode**: single-token decode capture/replay (`M=1`, even layer counts such as 52); can be disabled with `--no-cuda-graph` for A/B benchmarking.
+- **GPU argmax**: greedy single-token decode (`decode_token_greedy`) computes argmax on-device and copies back only 4 bytes instead of full-vocabulary logits.
+- **SWA headroom ring buffer**: SWA layers allocate `max_ctx` slots when `max_ctx > swa_window`, enabling multi-token prefill chunks past the 2048-token sliding window while preserving ring semantics.
+- **Native DFlash-2 speculative decoding**: 5-layer drafter with target-layer feature encoder (`fc` Q4_K), per-layer injected SWA KV rings, non-causal SWA GQA (`32` Q heads / `8` KV heads), dynamic 2-tap convs, and BF16 selector lattice greedy walk (`rank=256`, `top_k=16`).
+- **Build tuning**: Fat LTO + single codegen unit in `[profile.release]`, and Docker builds with `RUSTFLAGS="-C target-cpu=native"`.
 
 ### Muse Glimmer 1.5 30B specifics
 
@@ -25,8 +37,36 @@ All host orchestration is Rust. Performance-critical GPU compute lives in handwr
 - Repeating 3:1 hybrid pattern: 39 SWA layers (`il % 4 != 3`, window `2048`, **NORM-RoPE** with `theta=500000`) and 13 Global layers (`il % 4 == 3`, **NoPE**).
 - Norms: `rms_norm_eps = 1e-5` for embedding/attention/QK/FFN/output norms; **`post_norm_eps = 1e-8`** for `post_attention_norm` and `post_ffw_norm`.
 - Unweighted embedding RMS norm right after `token_embd` lookup, attention gating (`attn_out * sigmoid(attn_gate)`), SwiGLU FFN, and final logit transform `20 * tanh((logits * 0.1961161345243454) / 20)`.
-- Quantized weights use GGML `Q4_K`, `Q6_K`, `Q8_0`, and `F32` (norm weights). Decode uses warp-specialized quantized GEMV; prefill dequantizes tiles into an FP16 scratch buffer and runs cuBLAS FP16 Tensor Core HGEMM.
-- KV cache: 39 SWA layers use FP16 circular ring buffers; 13 Global layers support selectable **FP16** or **Q4_1** storage.
+- Quantized weights use GGML `Q4_K`, `Q6_K`, `Q8_0`, and `F32` (norm weights). Decode uses `__dp4a` quantized GEMV; prefill dequantizes tiles into FP16 scratch and runs cuBLAS FP16 Tensor Core HGEMM.
+- KV cache: 39 SWA layers use FP16 circular ring buffers; 13 Global layers support selectable **FP16** or **Q4_1** storage (`--global-kv f16|q4_1`).
+
+### DFlash-2 drafter specifics (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`)
+
+- `dflash` 5-layer drafter: `n_embd=6656`, `n_ff=19968`, `n_head=32`, `n_head_kv=8`, `head_dim=128`, all layers SWA (`window=2048`), non-causal attention.
+- Extracts target features from layers `[2, 14, 26, 38, 50]` (`5 * 6656 = 33280`), projects through `fc.weight` (Q4_K) + `enc.output_norm`, and injects K/V into the drafter's SWA ring caches.
+- Draft block size `16` (`n_draft <= 15`), `mask_token_id=201818`; reuses the target model's `token_embd.weight` (Q8_0) and `output.weight` on device (no duplicate VRAM copy).
+- Selector lattice: `selector_rank=256`, `selector_top_k=16`, BF16 `selector_hidden` / `selector_predecessor` / `selector_successor`, optional selector softcap.
+- Greedy speculative verification (`verify_greedy`) accepts the matching draft prefix and appends the target model's correction/bonus token.
+
+### Measured RTX 3090 (SM86) microbenchmarks
+
+| Kernel | Performance |
+| --- | --- |
+| `Q4_K` GEMV (`6656×6656`, `M=1`) | **725.6 GB/s** |
+| `Q4_K` GEMV (`6656×6656`, `M=8` DFlash-2 verify, INT8 TC) | **660.4 GB/s** (`1.19×` M1 latency at `4096²`) |
+| Fused FFN Gate+Up+SwiGLU (`8192×4096`, `M=1`) | **739.1 GB/s** effective |
+| `Q6_K` GEMV (`6656×19968`, `M=1`) | **638.6 GB/s** |
+| `Q8_0` GEMV (`8192×6656`, `M=1`) | **591.8 GB/s** |
+| `Q4_K` GEMM (`4096×4096`, `M=512`) | **77.9 TFLOPS** |
+| GPU `argmax_f32` (`n_vocab=202048`) | **5.60 µs** |
+
+Run the microbenchmarks yourself with:
+
+```bash
+cargo test --release -- --nocapture test_q4k_microbenchmark
+```
+
+(`test_q4k_microbenchmark` also reports the GPU `argmax_f32` latency.)
 
 ## Build
 
@@ -35,19 +75,101 @@ All host orchestration is Rust. Performance-critical GPU compute lives in handwr
 Requirements: Rust toolchain (edition 2021), CUDA Toolkit (`nvcc`, `cublas`), and an SM86-capable GPU.
 
 ```bash
-cargo build --release
+RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
 On macOS or hosts without CUDA, `cargo check` / `cargo test` still compile the host crates using stub CUDA entry points; GPU integration tests are guarded with `#[cfg(has_cuda)]`.
 
 ### Docker (SM86)
 
-The Dockerfile uses `nvidia/cuda:12.8.1-devel-ubuntu24.04` for the build stage and `nvidia/cuda:12.8.1-runtime-ubuntu24.04` for the runtime image, compiling kernels for `sm_86`.
+The Dockerfile uses `nvidia/cuda:12.8.1-devel-ubuntu24.04` for the build stage and `nvidia/cuda:12.8.1-runtime-ubuntu24.04` for the runtime image, compiling kernels for `sm_86` with `RUSTFLAGS="-C target-cpu=native"`.
 
 ```bash
 docker build -t baku2:latest .
-docker run --rm --gpus all baku2:latest
+docker run --rm --gpus all baku2:latest --model /models/model.gguf --draft /models/dflash.gguf
 ```
+
+## Usage
+
+### CLI (`baku2_cli`)
+
+Greedy DFlash-2 speculative decoding:
+
+```bash
+./target/release/baku2_cli \
+  --model /models/Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf \
+  --draft /models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --prompt "Explain speculative decoding in two sentences." \
+  --max-tokens 128 --max-ctx 4096 \
+  --global-kv q4_1 \
+  --temperature 0 \
+  --draft-n 7
+```
+
+Greedy decode output reports `prefill tok/s`, `decode tok/s`, and when a drafter is attached:
+
+```text
+draft acceptance: 71.4% (25/35), mean len: 4.57
+```
+
+Useful flags:
+- `--draft <PATH>`: optional DFlash-2 drafter GGUF (`--draft-n <N>` default `7`, max draft tokens per step).
+- `--temperature 0`: greedy decode. With `--draft` uses speculative steps; without `--draft` uses GPU `argmax` (`decode_token_greedy`). `--temperature > 0` uses the CPU sampler (`temperature`, `--top-p`, `--top-k`).
+- `--global-kv q4_1`: 4-bit Global KV cache (default `f16`).
+- `--no-cuda-graph`: disable CUDA Graph capture/replay for A/B benchmarking.
+- `--gguf-header-test`: parse and print lifecycle/config/tensor summaries without touching the GPU; with `--draft` also validates the DFlash-2 drafter GGUF metadata/tensors.
+
+Header/metadata-only check (no GPU allocation):
+
+```bash
+./target/release/baku2_cli \
+  --model /models/Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf \
+  --draft /models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --gguf-header-test
+```
+
+Sampled generation (no speculative steps):
+
+```bash
+./target/release/baku2_cli \
+  --model /models/Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf \
+  --prompt "Hello" --max-tokens 128 \
+  --temperature 0.7 --top-p 0.95 --top-k 64 --seed 42
+```
+
+### OpenAI-compatible server (`baku2_server`)
+
+With native DFlash-2 speculative decoding:
+
+```bash
+./target/release/baku2_server \
+  --model /models/Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf \
+  --draft /models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --host 0.0.0.0 --port 8080 \
+  --alias muse-glimmer-1.5-30b \
+  --max-ctx 4096 \
+  --global-kv q4_1
+```
+
+Additional flags: `--draft-n <N>` (default `7`), `--no-cuda-graph`.
+
+Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (supports `stream: true` SSE and non-streaming JSON).
+
+```bash
+curl http://127.0.0.1:8080/v1/models
+
+# Greedy -> GPU argmax and DFlash-2 speculative decoding when --draft is set
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello!"}],"temperature":0,"max_tokens":128}'
+
+# Streaming SSE
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello!"}],"temperature":0,"stream":true,"max_tokens":128}'
+```
+
+Requests without an explicit `temperature` use the server default (`0.7`, sampled decoding). Send `"temperature": 0` to enable greedy decode and (when a drafter is loaded) speculative decoding.
 
 ## Test
 
@@ -55,7 +177,7 @@ docker run --rm --gpus all baku2:latest
 cargo test --release
 ```
 
-GPU tests serialize on a process-wide mutex and keep total test VRAM **below 350 MiB**, so the suite can run alongside a live serving container on the same 24 GiB card. Use `--nocapture` to see the Q4_K GEMV GB/s and Q4_K GEMM (M=512) TFLOPS microbenchmark output:
+GPU tests serialize on a process-wide mutex and keep total test VRAM **below 350 MiB**, so the suite can run alongside a live serving container on the same 24 GiB card. Use `--nocapture` to see the kernel microbenchmark output:
 
 ```bash
 cargo test --release -- --nocapture test_q4k_microbenchmark
@@ -63,11 +185,13 @@ cargo test --release -- --nocapture test_q4k_microbenchmark
 
 The test suite verifies:
 
-1. `Q4_K`, `Q6_K`, `Q8_0` GGML dequantization plus quantized linear GEMV (`M <= 8`) and GEMM (`M > 8`) against an FP32 CPU reference.
+1. `Q4_K`, `Q6_K`, `Q8_0` GGML dequantization plus `__dp4a` quantized linear GEMV (`M <= 8`) and tiled FP16 Tensor Core GEMM (`M > 8`) against an FP32 CPU reference.
 2. RMSNorm (weighted/unweighted, `1e-5` and `1e-8`) and fused residual-add + post-norm + next-norm.
-3. Fused QK-norm + NORM-RoPE + KV write, SWA circular cache wrap-around (`pos >= swa_window`), and Global attention with both FP16 and Q4_1 caches.
+3. Fused QK-norm + NORM-RoPE + KV write, SWA circular cache wrap-around/headroom (`pos >= swa_window`), and Global attention with both FP16 and Q4_1 caches.
 4. GateSigmoidMul, SwiGLU, and logit scale/softcap kernels.
-5. A synthetic tiny 4-layer Muse Glimmer model (3 SWA + 1 Global: `n_embd=256`, `n_ff=512`, `n_head=4`, `n_head_kv=2`, `head_dim=64`, `swa_window=16`, `n_vocab=512`) comparing chunked prefill plus multi-step decode (past the SWA window) against a complete CPU FP32 reference for both FP16 and Q4_1 Global KV caches.
-6. Q4_K GEMV bandwidth and Q4_K GEMM (M=512) throughput microbenchmarks.
+5. A synthetic tiny 4-layer Muse Glimmer model (3 SWA + 1 Global) comparing chunked prefill plus multi-step decode against a complete CPU FP32 reference for both FP16 and Q4_1 Global KV caches.
+6. GPU `argmax_f32` correctness/ties/latency and CUDA Graph greedy decode capture/replay parity.
+7. DFlash-2 kernels: BF16 linear, dynamic 2-tap conv, QK-norm/NORM-RoPE, KV injection, non-causal SWA attention, and selector lattice greedy walk.
+8. `Q4_K` GEMV bandwidth and `Q4_K` GEMM (M=512) throughput microbenchmarks.
 
 When running tests against the real model on `gpu4u`, mount the model read-only and avoid touching the live serving containers (`muse-glimmer-1.5`, `bifrost`, `bifrost-caddy`).

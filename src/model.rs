@@ -8,12 +8,67 @@ use crate::cuda_ffi::{
     qk_norm_rope_kv_write_f16, residual_add_rms_norm_f16, rms_norm_f16, CublasHandle, CudaGraph,
     CudaStream, DeviceBuf,
 };
+use crate::dflash2::{self, DFlash2Drafter};
 use crate::gguf::GgufFile;
 use crate::kv_cache::HybridKvCache;
 use crate::types::{GgmlType, KvDtype, ModelConfig};
 
 /// Maximum number of tokens processed by a single forward chunk.
 pub const UBATCH_MAX: usize = 512;
+
+/// Default maximum number of tokens verified in one speculative forward batch
+/// (`n_draft + 1`). Larger drafter `block_size` values grow this lazily.
+pub const MAX_VERIFY_TOKENS: usize = 16;
+
+/// Result of one DFlash-2 speculative decoding step.
+#[derive(Debug, Clone)]
+pub struct SpecStepResult {
+    /// All newly emitted tokens (accepted drafts + bonus/corrected token).
+    /// Always non-empty.
+    pub tokens: Vec<u32>,
+    /// Number of draft tokens proposed in this step.
+    pub n_drafted: usize,
+    /// Number of draft tokens accepted (`0..=n_drafted`).
+    pub n_accepted: usize,
+}
+
+/// Target-side DFlash-2 integration state. Allocated only when a drafter is
+/// attached so non-speculative runs pay zero extra VRAM.
+struct DFlashState {
+    drafter: DFlash2Drafter,
+    /// The five target layer ids (`drafter.config().target_layers`).
+    target_layers: [usize; 5],
+    /// Rows stored in each feature buffer (min(UBATCH_MAX, max_ctx)).
+    feature_rows: usize,
+    /// Reusable target-layer feature buffers (FP16 `[feature_rows, n_embd]`).
+    features: [DeviceBuf; 5],
+    /// Reusable batched verify logits (F32 `[verify_rows, n_vocab]`).
+    verify_logits: DeviceBuf,
+    verify_rows: usize,
+    /// True when feature injection was enqueued on the drafter stream and the
+    /// drafter stream has not yet been synchronized since.
+    pending_feature_inject: bool,
+}
+
+impl DFlashState {
+    fn vram_bytes(&self) -> usize {
+        let mut total = self.verify_logits.bytes();
+        for f in &self.features {
+            total += f.bytes();
+        }
+        total
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogitsMode {
+    /// Layers only (no final norm / LM head).
+    None,
+    /// Final output_norm + LM head for the last token only.
+    Last,
+    /// Final output_norm + LM head for every token into `verify_logits`.
+    All,
+}
 
 /// All per-layer weight tensors for Muse Glimmer 1.5.
 ///
@@ -171,6 +226,7 @@ pub struct MuseGlimmerModel {
     current_pos: usize,
     use_cuda_graph: bool,
     graph: CudaGraph,
+    dflash2: Option<DFlashState>,
 }
 
 impl MuseGlimmerModel {
@@ -411,6 +467,7 @@ impl MuseGlimmerModel {
             current_pos: 0,
             use_cuda_graph: default_use_cuda_graph,
             graph: CudaGraph::new(),
+            dflash2: None,
         })
     }
 
@@ -444,9 +501,124 @@ impl MuseGlimmerModel {
         self.graph.is_captured()
     }
 
-    /// Reset all KV cache buffers and sequence position tracking.
+    /// Load and attach a DFlash-2 drafter GGUF sharing this model's `tok_embd`
+    /// and `output_weight` device buffers.
+    pub fn load_dflash2(&mut self, draft_gguf: &GgufFile) -> Result<()> {
+        let drafter = DFlash2Drafter::load(
+            draft_gguf,
+            &self.tok_embd,
+            &self.output_weight,
+            self.output_dtype,
+            self.cfg.max_ctx,
+        )
+        .context("loading DFlash-2 drafter")?;
+        self.attach_dflash2(drafter)
+    }
+
+    /// Attach an already-constructed DFlash-2 drafter and allocate the
+    /// target-layer feature capture buffers plus batched verify logits.
+    pub fn attach_dflash2(&mut self, mut drafter: DFlash2Drafter) -> Result<()> {
+        let dcfg = drafter.config().clone();
+        ensure!(
+            dcfg.n_embd == self.cfg.n_embd,
+            "DFlash-2 n_embd {} does not match target n_embd {}",
+            dcfg.n_embd,
+            self.cfg.n_embd
+        );
+        ensure!(
+            dcfg.n_vocab == self.cfg.n_vocab,
+            "DFlash-2 n_vocab {} does not match target n_vocab {}",
+            dcfg.n_vocab,
+            self.cfg.n_vocab
+        );
+        ensure!(
+            dcfg.target_layers.len() == 5,
+            "DFlash-2 requires exactly 5 target layers, got {}",
+            dcfg.target_layers.len()
+        );
+        let mut target_layers = [0usize; 5];
+        for (k, &il) in dcfg.target_layers.iter().enumerate() {
+            ensure!(
+                il < self.cfg.n_layer,
+                "DFlash-2 target layer {il} out of range for {}-layer target model",
+                self.cfg.n_layer
+            );
+            target_layers[k] = il;
+        }
+
+        let n_embd = self.cfg.n_embd;
+        let feature_rows = UBATCH_MAX.min(self.cfg.max_ctx.max(1));
+        ensure!(feature_rows > 0, "feature_rows must be > 0");
+        let feature_elems = checked_elems(feature_rows, n_embd, "DFlash-2 feature buffer")?;
+        let features = [
+            alloc_u16(feature_elems, "DFlash-2 feature 0")?,
+            alloc_u16(feature_elems, "DFlash-2 feature 1")?,
+            alloc_u16(feature_elems, "DFlash-2 feature 2")?,
+            alloc_u16(feature_elems, "DFlash-2 feature 3")?,
+            alloc_u16(feature_elems, "DFlash-2 feature 4")?,
+        ];
+        let verify_rows = MAX_VERIFY_TOKENS.max(dcfg.block_size);
+        let verify_elems = checked_elems(verify_rows, self.cfg.n_vocab, "DFlash-2 verify logits")?;
+        let verify_logits = alloc_bytes(verify_elems, 4, "DFlash-2 verify logits")?;
+
+        // Start from a clean drafter context cache on attach.
+        drafter.reset().context("resetting DFlash-2 drafter")?;
+        self.dflash2 = Some(DFlashState {
+            drafter,
+            target_layers,
+            feature_rows,
+            features,
+            verify_logits,
+            verify_rows,
+            pending_feature_inject: false,
+        });
+        Ok(())
+    }
+
+    /// Whether a DFlash-2 drafter is currently attached.
+    pub fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    /// Wait for any pending feature-injection work on the drafter stream.
+    /// `DFlash2Drafter` does not expose a bare stream sync, but `draft_tokens`
+    /// synchronizes its stream before returning; a tiny throwaway draft is only
+    /// executed when switching from speculative mode back to regular decode.
+    fn sync_drafter_stream(&mut self) -> Result<()> {
+        let pending = self
+            .dflash2
+            .as_ref()
+            .map(|s| s.pending_feature_inject)
+            .unwrap_or(false);
+        if !pending {
+            return Ok(());
+        }
+        if self.cfg.max_ctx < 2 {
+            return Ok(());
+        }
+        let state = self.dflash2.as_mut().unwrap();
+        if state.drafter.config().max_draft_tokens() == 0 {
+            state.pending_feature_inject = false;
+            return Ok(());
+        }
+        let pos0 = (self.cfg.max_ctx - 2).min(1);
+        let _ = state
+            .drafter
+            .draft_tokens(0, pos0, 1)
+            .context("synchronizing DFlash-2 stream")?;
+        state.pending_feature_inject = false;
+        Ok(())
+    }
+
+    /// Reset all KV cache buffers, drafter context caches, and sequence
+    /// position tracking.
     pub fn reset_cache(&mut self) -> Result<()> {
+        self.sync_drafter_stream()?;
         self.kv_cache.reset(&self.stream)?;
+        if let Some(state) = self.dflash2.as_mut() {
+            state.drafter.reset()?;
+            state.pending_feature_inject = false;
+        }
         self.current_pos = 0;
         Ok(())
     }
@@ -475,6 +647,15 @@ impl MuseGlimmerModel {
     /// LM head for `n_tokens` tokens whose ids and positions are already in
     /// `self.token_ids` / `self.positions`.
     fn forward_core(&mut self, n_tokens: usize, compute_logits: bool) -> Result<()> {
+        let mode = if compute_logits {
+            LogitsMode::Last
+        } else {
+            LogitsMode::None
+        };
+        self.forward_core_mode(n_tokens, mode)
+    }
+
+    fn forward_core_mode(&mut self, n_tokens: usize, logits_mode: LogitsMode) -> Result<()> {
         let n_embd = self.cfg.n_embd;
         let n_ff = self.cfg.n_ff;
         let n_head = self.cfg.n_head;
@@ -531,6 +712,33 @@ impl MuseGlimmerModel {
 
         for il in 0..self.cfg.n_layer {
             let is_swa = self.cfg.is_swa(il);
+
+            // DFlash-2 target feature extraction: capture the layer input
+            // (`inpL`, i.e. current residual stream self.x before attention)
+            // for every drafter target layer occurrence.
+            if let Some(state) = self.dflash2.as_mut() {
+                ensure!(
+                    u <= state.feature_rows,
+                    "chunk size {u} exceeds DFlash-2 feature buffer rows {}",
+                    state.feature_rows
+                );
+                let copy_bytes = u * n_embd * 2;
+                for k in 0..5 {
+                    if state.target_layers[k] == il {
+                        copy_d2d(
+                            &mut state.features[k],
+                            0,
+                            &self.x,
+                            0,
+                            copy_bytes,
+                            &self.stream,
+                        )
+                        .with_context(|| {
+                            format!("layer {il}: capture DFlash-2 target feature {k}")
+                        })?;
+                    }
+                }
+            }
 
             // 2. `attn_inp` already holds rms_norm(x, layers[il].attn_norm)
             // from the previous layer's fused post-FFN residual kernel (or
@@ -744,7 +952,7 @@ impl MuseGlimmerModel {
                     &self.stream,
                 )
                 .with_context(|| format!("layer {il}: post_ffw residual+next_attn_norm"))?;
-            } else if u == 1 && compute_logits {
+            } else if u == 1 && logits_mode == LogitsMode::Last {
                 residual_add_rms_norm_f16(
                     &self.ffn_inp,
                     &self.proj,
@@ -783,56 +991,107 @@ impl MuseGlimmerModel {
             std::mem::swap(&mut self.x, &mut self.x_next);
         }
 
-        if compute_logits {
-            // 3. Final output_norm (eps=1e-5) on the last token only, LM head.
-            // For single-token decode the final residual kernel above already
-            // produced `last_normed`, eliminating copy_d2d + output_norm.
-            if u > 1 {
-                let row_bytes = n_embd * 2;
-                let last_row_offset = (u - 1) * row_bytes;
-                copy_d2d(
-                    &mut self.last_hidden,
-                    0,
-                    &self.x,
-                    last_row_offset,
-                    row_bytes,
+        match logits_mode {
+            LogitsMode::None => {}
+            LogitsMode::Last => {
+                // 3. Final output_norm (eps=1e-5) on the last token only, LM head.
+                // For single-token decode the final residual kernel above already
+                // produced `last_normed`, eliminating copy_d2d + output_norm.
+                if u > 1 {
+                    let row_bytes = n_embd * 2;
+                    let last_row_offset = (u - 1) * row_bytes;
+                    copy_d2d(
+                        &mut self.last_hidden,
+                        0,
+                        &self.x,
+                        last_row_offset,
+                        row_bytes,
+                        &self.stream,
+                    )
+                    .context("copy last hidden row")?;
+                    rms_norm_f16(
+                        &self.last_hidden,
+                        Some(&self.output_norm),
+                        &mut self.last_normed,
+                        1,
+                        n_embd,
+                        rms_eps,
+                        &self.stream,
+                    )
+                    .context("output_norm")?;
+                }
+                linear_quant_f32(
+                    &self.cublas,
+                    &self.output_weight,
+                    self.output_dtype,
+                    &self.last_normed,
+                    &mut self.logits,
+                    &mut self.scratch,
+                    1,
+                    n_vocab,
+                    n_embd,
                     &self.stream,
                 )
-                .context("copy last hidden row")?;
-                rms_norm_f16(
-                    &self.last_hidden,
-                    Some(&self.output_norm),
-                    &mut self.last_normed,
+                .context("output projection")?;
+                // 4. Logit scale + softcap.
+                logit_scale_softcap_f32(
+                    &mut self.logits,
                     1,
+                    n_vocab,
+                    logit_scale,
+                    softcap,
+                    &self.stream,
+                )
+                .context("logit_scale_softcap")?;
+            }
+            LogitsMode::All => {
+                // Speculative verification batch: output-norm all m tokens,
+                // project all m logits into `verify_logits`, then scale/softcap.
+                ensure!(
+                    self.dflash2.is_some(),
+                    "LogitsMode::All requires an attached DFlash-2 drafter"
+                );
+                let verify_rows = self.dflash2.as_ref().unwrap().verify_rows;
+                ensure!(
+                    u <= verify_rows,
+                    "verify batch size {u} exceeds allocated verify_rows {verify_rows}"
+                );
+                rms_norm_f16(
+                    &self.x,
+                    Some(&self.output_norm),
+                    &mut self.x_next,
+                    u,
                     n_embd,
                     rms_eps,
                     &self.stream,
                 )
-                .context("output_norm")?;
+                .context("output_norm (verify batch)")?;
+                {
+                    let state = self.dflash2.as_mut().unwrap();
+                    linear_quant_f32(
+                        &self.cublas,
+                        &self.output_weight,
+                        self.output_dtype,
+                        &self.x_next,
+                        &mut state.verify_logits,
+                        &mut self.scratch,
+                        u,
+                        n_vocab,
+                        n_embd,
+                        &self.stream,
+                    )
+                    .context("output projection (verify batch)")?;
+                    logit_scale_softcap_f32(
+                        &mut state.verify_logits,
+                        u,
+                        n_vocab,
+                        logit_scale,
+                        softcap,
+                        &self.stream,
+                    )
+                    .context("logit_scale_softcap (verify batch)")?;
+                }
             }
-            linear_quant_f32(
-                &self.cublas,
-                &self.output_weight,
-                self.output_dtype,
-                &self.last_normed,
-                &mut self.logits,
-                &mut self.scratch,
-                1,
-                n_vocab,
-                n_embd,
-                &self.stream,
-            )
-            .context("output projection")?;
-            // 4. Logit scale + softcap.
-            logit_scale_softcap_f32(
-                &mut self.logits,
-                1,
-                n_vocab,
-                logit_scale,
-                softcap,
-                &self.stream,
-            )
-            .context("logit_scale_softcap")?;
         }
 
         Ok(())
@@ -932,6 +1191,23 @@ impl MuseGlimmerModel {
             UBATCH_MAX
         };
 
+        // Ensure any feature injection from a previous speculative step has
+        // finished reading the feature buffers before we overwrite them.
+        self.sync_drafter_stream()?;
+
+        let drafter_info = self.dflash2.as_ref().map(|s| {
+            let c = s.drafter.config();
+            (c.swa_window.max(1), c.max_draft_tokens() > 0)
+        });
+        let inject_dflash = drafter_info.map(|(_, can_draft)| can_draft).unwrap_or(false);
+        let drafter_swa = drafter_info.map(|(w, _)| w).unwrap_or(1);
+        let end_pos_total = start + total;
+        let dflash_tail_start = if inject_dflash {
+            end_pos_total.saturating_sub(drafter_swa)
+        } else {
+            usize::MAX
+        };
+
         let mut offset = 0usize;
         let mut last_logits: Option<Vec<f32>> = None;
 
@@ -946,6 +1222,16 @@ impl MuseGlimmerModel {
                     chunk = chunk.min(swa_safe_chunk);
                 }
             }
+            if inject_dflash {
+                // Keep each injected batch within the drafter's context ring
+                // capacity (positions must be unique modulo drafter_swa) and
+                // split cleanly at the tail-window boundary so only the tail
+                // positions are injected.
+                chunk = chunk.min(drafter_swa);
+                if pos < dflash_tail_start && pos + chunk > dflash_tail_start {
+                    chunk = dflash_tail_start - pos;
+                }
+            }
             chunk = chunk.max(1);
 
             let chunk_tokens = &tokens[offset..offset + chunk];
@@ -954,6 +1240,43 @@ impl MuseGlimmerModel {
 
             let is_last = offset + chunk == total;
             self.forward_core(chunk, is_last)?;
+            if inject_dflash {
+                let chunk_end = pos + chunk;
+                if chunk_end > dflash_tail_start {
+                    // Target stream must finish writing feature buffers before
+                    // the drafter stream reads them.
+                    self.stream.sync()?;
+                    let inject_positions: Vec<i32> =
+                        (pos..chunk_end).map(|p| p as i32).collect();
+                    {
+                        let state = self.dflash2.as_mut().unwrap();
+                        let DFlashState {
+                            drafter,
+                            features,
+                            pending_feature_inject,
+                            ..
+                        } = state;
+                        let feature_refs = [
+                            &features[0],
+                            &features[1],
+                            &features[2],
+                            &features[3],
+                            &features[4],
+                        ];
+                        drafter
+                            .inject_target_features(&feature_refs, &inject_positions)
+                            .with_context(|| {
+                                format!(
+                                    "prefill positions {pos}..{chunk_end}: DFlash-2 feature injection"
+                                )
+                            })?;
+                        *pending_feature_inject = true;
+                    }
+                    // Wait for the drafter to finish reading the feature
+                    // buffers before the next chunk overwrites them.
+                    self.sync_drafter_stream()?;
+                }
+            }
             if is_last {
                 last_logits = Some(self.read_logits()?);
             }
@@ -972,6 +1295,7 @@ impl MuseGlimmerModel {
             "decode position {pos} exceeds max_ctx {}",
             self.cfg.max_ctx
         );
+        self.sync_drafter_stream()?;
         self.upload_token_and_positions(&[token], &[pos])?;
         self.run_decode_forward()?;
         self.current_pos = pos + 1;
@@ -987,6 +1311,7 @@ impl MuseGlimmerModel {
             "decode position {pos} exceeds max_ctx {}",
             self.cfg.max_ctx
         );
+        self.sync_drafter_stream()?;
         self.upload_token_and_positions(&[token], &[pos])?;
         if self.use_cuda_graph {
             self.run_decode_forward()?;
@@ -1001,6 +1326,207 @@ impl MuseGlimmerModel {
         }
         self.current_pos = pos + 1;
         self.read_token_id()
+    }
+
+    /// Batched target forward producing post-softcap logits for every token in
+    /// `tokens` into `self.dflash2.verify_logits` (one call, no graph capture).
+    fn forward_verify_batch(&mut self, tokens: &[u32], positions: &[usize]) -> Result<()> {
+        ensure!(
+            tokens.len() == positions.len(),
+            "verify batch tokens/positions length mismatch"
+        );
+        ensure!(!tokens.is_empty(), "verify batch must not be empty");
+        ensure!(
+            tokens.len() <= UBATCH_MAX,
+            "verify batch size {} exceeds UBATCH_MAX {UBATCH_MAX}",
+            tokens.len()
+        );
+        for (i, &p) in positions.iter().enumerate() {
+            ensure!(
+                p < self.cfg.max_ctx,
+                "verify position[{i}]={p} exceeds max_ctx {}",
+                self.cfg.max_ctx
+            );
+        }
+        self.upload_token_and_positions(tokens, positions)?;
+        self.forward_core_mode(tokens.len(), LogitsMode::All)
+    }
+
+    /// Run one DFlash-2 speculative decoding step starting from `anchor_token`
+    /// at absolute position `pos0`.
+    ///
+    /// Drafts up to `n_draft` tokens, verifies `[anchor, d0..d_{k-1}]` in one
+    /// batched target forward pass, injects the accepted tokens' target-layer
+    /// features into the drafter, advances `current_pos`, and returns all
+    /// newly emitted tokens (accepted drafts plus correction/bonus token).
+    pub fn decode_speculative_step(
+        &mut self,
+        anchor_token: u32,
+        pos0: usize,
+        n_draft: usize,
+    ) -> Result<SpecStepResult> {
+        ensure!(
+            self.dflash2.is_some(),
+            "no DFlash-2 drafter attached; call load_dflash2/attach_dflash2 first"
+        );
+        ensure!(
+            (anchor_token as usize) < self.cfg.n_vocab,
+            "anchor token {anchor_token} out of range for vocab {}",
+            self.cfg.n_vocab
+        );
+        ensure!(
+            pos0 < self.cfg.max_ctx,
+            "speculative position {pos0} exceeds max_ctx {}",
+            self.cfg.max_ctx
+        );
+
+        let req_draft = {
+            let state = self.dflash2.as_ref().unwrap();
+            let max_by_ctx = self.cfg.max_ctx.saturating_sub(pos0).saturating_sub(1);
+            n_draft
+                .min(state.drafter.config().max_draft_tokens())
+                .min(max_by_ctx)
+                .min(state.feature_rows.saturating_sub(1))
+                .min(state.verify_rows.saturating_sub(1))
+        };
+        let will_run_draft = req_draft > 0;
+
+        if !will_run_draft {
+            // No drafter block will execute to synchronize its stream; make
+            // sure a prior feature injection finished before the target
+            // forward below overwrites the feature buffers.
+            self.sync_drafter_stream()?;
+        }
+
+        let drafts = {
+            let state = self.dflash2.as_mut().unwrap();
+            let drafts = state
+                .drafter
+                .draft_tokens(anchor_token, pos0, req_draft)
+                .with_context(|| format!("DFlash-2 draft_tokens at pos0={pos0}"))?;
+            if will_run_draft {
+                // draft_tokens synchronizes its stream before returning.
+                state.pending_feature_inject = false;
+            }
+            drafts
+        };
+        let n_drafted = drafts.len();
+        let m = n_drafted + 1;
+        ensure!(
+            pos0 + m <= self.cfg.max_ctx,
+            "speculative verify batch positions {}..{} exceed max_ctx {}",
+            pos0,
+            pos0 + m,
+            self.cfg.max_ctx
+        );
+
+        // Verification writes K/V for positions pos0..pos0+m-1. Rejected
+        // drafts leave stale entries above next_pos0, which causal attention
+        // never reads; the only requirement is ring headroom (`>= swa_window
+        // + m`) so those writes cannot overwrite active keys `< pos0`.
+        let swa_window = self.cfg.swa_window.max(1);
+        if let Some(min_cap) = (0..self.cfg.n_layer)
+            .filter(|&il| self.cfg.is_swa(il))
+            .map(|il| self.kv_cache.layer(il).capacity)
+            .min()
+        {
+            ensure!(
+                min_cap >= swa_window + m,
+                "SWA ring capacity {min_cap} lacks speculative headroom for verify batch m={m} \
+                 (need >= swa_window {swa_window} + m)"
+            );
+        }
+        {
+            let state = self.dflash2.as_ref().unwrap();
+            ensure!(
+                m <= state.verify_rows,
+                "verify batch size {m} exceeds allocated verify_rows {}",
+                state.verify_rows
+            );
+            ensure!(
+                m <= state.feature_rows,
+                "verify batch size {m} exceeds DFlash-2 feature rows {}",
+                state.feature_rows
+            );
+        }
+
+        let mut batch_tokens = Vec::with_capacity(m);
+        batch_tokens.push(anchor_token);
+        batch_tokens.extend_from_slice(&drafts);
+        let positions: Vec<usize> = (pos0..pos0 + m).collect();
+        self.forward_verify_batch(&batch_tokens, &positions)
+            .with_context(|| format!("DFlash-2 verify batch at pos0={pos0} m={m}"))?;
+
+        // Read back all m verify logit rows (queued on the same stream as the
+        // forward batch, then one sync).
+        let n_vocab = self.cfg.n_vocab;
+        let row_bytes = n_vocab
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("verify logit row byte size overflow"))?;
+        let total_bytes = m
+            .checked_mul(row_bytes)
+            .ok_or_else(|| anyhow::anyhow!("verify logits byte size overflow"))?;
+        let mut bytes = vec![0u8; total_bytes];
+        {
+            let state = self.dflash2.as_ref().unwrap();
+            state
+                .verify_logits
+                .copy_to_host_on(&mut bytes, self.stream.raw())?;
+        }
+        self.stream.sync()?;
+        let mut host_logits = Vec::with_capacity(m * n_vocab);
+        for chunk in bytes.chunks_exact(4) {
+            host_logits.push(f32::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3],
+            ]));
+        }
+        let logit_slices: Vec<&[f32]> = host_logits.chunks_exact(n_vocab).collect();
+        let (emitted, n_accepted) = dflash2::verify_greedy(&drafts, &logit_slices);
+        ensure!(
+            !emitted.is_empty(),
+            "DFlash-2 verify_greedy produced no emitted tokens"
+        );
+        ensure!(
+            n_accepted <= n_drafted,
+            "verify_greedy accepted {n_accepted} of {n_drafted} drafts"
+        );
+
+        // Inject only the accepted prefix (anchor + accepted drafts) target
+        // features: positions pos0 ..= pos0+n_accepted.
+        let n_inject = n_accepted + 1;
+        let inject_positions: Vec<i32> = (pos0..pos0 + n_inject).map(|p| p as i32).collect();
+        {
+            let state = self.dflash2.as_mut().unwrap();
+            let DFlashState {
+                drafter,
+                features,
+                pending_feature_inject,
+                ..
+            } = state;
+            let feature_refs = [
+                &features[0],
+                &features[1],
+                &features[2],
+                &features[3],
+                &features[4],
+            ];
+            drafter
+                .inject_target_features(&feature_refs, &inject_positions)
+                .with_context(|| {
+                    format!(
+                        "DFlash-2 inject accepted features positions {pos0}..{}",
+                        pos0 + n_inject
+                    )
+                })?;
+            *pending_feature_inject = true;
+        }
+
+        self.current_pos = pos0 + n_inject;
+        Ok(SpecStepResult {
+            tokens: emitted,
+            n_drafted,
+            n_accepted,
+        })
     }
 
     /// Byte sizes of the reusable workspaces and KV cache (for test/VRAM
@@ -1031,6 +1557,9 @@ impl MuseGlimmerModel {
             &self.argmax_token,
         ] {
             total += buf.bytes();
+        }
+        if let Some(state) = self.dflash2.as_ref() {
+            total += state.vram_bytes();
         }
         total
     }

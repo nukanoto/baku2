@@ -63,6 +63,18 @@ struct Args {
     /// Global (NoPE) layer KV cache dtype: f16 or q4_1.
     #[arg(long, default_value = "f16")]
     global_kv: String,
+
+    /// Optional DFlash-2 drafter GGUF for native speculative decoding.
+    #[arg(long)]
+    draft: Option<PathBuf>,
+
+    /// Maximum number of draft tokens proposed per speculative step.
+    #[arg(long, default_value_t = 7)]
+    draft_n: usize,
+
+    /// Disable CUDA Graph capture/replay for single-token decode (A/B benchmarking).
+    #[arg(long)]
+    no_cuda_graph: bool,
 }
 
 struct AppState {
@@ -70,6 +82,7 @@ struct AppState {
     tokenizer: BpeTokenizer,
     max_ctx: usize,
     alias: String,
+    draft_n: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,6 +256,80 @@ fn drain_utf8(pending: &mut Vec<u8>) -> String {
 
 fn sse_data(payload: &Value) -> String {
     format!("data: {payload}\n\n")
+}
+
+fn generated_hits_stop(
+    tokenizer: &BpeTokenizer,
+    generated: &[u32],
+    stops: &[String],
+) -> bool {
+    if stops.is_empty() {
+        return false;
+    }
+    earliest_stop(&tokenizer.decode(generated), stops).is_some()
+}
+
+enum StreamEmit {
+    Continue,
+    StopSequence,
+    Disconnected,
+}
+
+/// Decode one token into the SSE stream safely (including split UTF-8),
+/// checking stop sequences as soon as each token is emitted.
+#[allow(clippy::too_many_arguments)]
+async fn stream_emit_token(
+    token: u32,
+    tokenizer: &BpeTokenizer,
+    tx: &mpsc::Sender<String>,
+    id: &str,
+    model_name: &str,
+    created: u64,
+    pending_bytes: &mut Vec<u8>,
+    accumulated: &mut String,
+    emitted_len: &mut usize,
+    stops: &[String],
+) -> StreamEmit {
+    let bytes = tokenizer.decode_token_bytes(token);
+    pending_bytes.extend_from_slice(&bytes);
+    let delta = drain_utf8(pending_bytes);
+    if !delta.is_empty() {
+        accumulated.push_str(&delta);
+    }
+
+    if let Some(stop_pos) = earliest_stop(accumulated, stops) {
+        if stop_pos > *emitted_len {
+            let to_send = accumulated[*emitted_len..stop_pos].to_string();
+            let chunk = build_chunk(
+                id,
+                model_name,
+                created,
+                json!({"content": to_send}),
+                None,
+            );
+            if tx.send(chunk).await.is_err() {
+                return StreamEmit::Disconnected;
+            }
+        }
+        accumulated.truncate(stop_pos);
+        return StreamEmit::StopSequence;
+    }
+
+    if accumulated.len() > *emitted_len {
+        let to_send = accumulated[*emitted_len..].to_string();
+        let chunk = build_chunk(
+            id,
+            model_name,
+            created,
+            json!({"content": to_send}),
+            None,
+        );
+        if tx.send(chunk).await.is_err() {
+            return StreamEmit::Disconnected;
+        }
+        *emitted_len = accumulated.len();
+    }
+    StreamEmit::Continue
 }
 
 fn build_chunk(
@@ -427,29 +514,137 @@ async fn generate_once(
     model.reset_cache().context("reset_cache failed")?;
     let mut logits = model.prefill(prompt_tokens).context("prefill failed")?;
     let mut pos = prompt_len;
-    let mut sampler = Sampler::new(params);
     let mut generated: Vec<u32> = Vec::new();
     let mut finish_reason: &'static str = "length";
+    let eos = state.tokenizer.eos_id();
+    let eot = state.tokenizer.eot_id();
 
-    while generated.len() < max_tokens {
-        let next = sampler.sample(&logits);
-        if next == state.tokenizer.eos_id() || next == state.tokenizer.eot_id() {
-            finish_reason = "stop";
-            break;
+    if params.temperature <= 0.0 {
+        let greedy_params = SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: params.seed,
+        };
+        let mut greedy_sampler = Sampler::new(greedy_params);
+        let first = greedy_sampler.sample(&logits);
+
+        if model.has_dflash2() && state.draft_n > 0 {
+            let mut anchor = first;
+            let mut anchor_emitted = false;
+            'spec: while generated.len() < max_tokens {
+                if anchor == eos || anchor == eot {
+                    finish_reason = "stop";
+                    break;
+                }
+                if !anchor_emitted {
+                    generated.push(anchor);
+                    if generated.len() >= max_tokens {
+                        finish_reason = "length";
+                        break 'spec;
+                    }
+                    if generated_hits_stop(&state.tokenizer, &generated, stops) {
+                        finish_reason = "stop";
+                        break 'spec;
+                    }
+                    if pos >= state.max_ctx {
+                        finish_reason = "length";
+                        break 'spec;
+                    }
+                }
+
+                let res = model
+                    .decode_speculative_step(anchor, pos, state.draft_n)
+                    .with_context(|| format!("speculative decode failed at position {pos}"))?;
+                // `SpecStepResult::tokens` contains the newly emitted tokens
+                // (accepted drafts + bonus/corrected token), excluding anchor.
+                let extras = &res.tokens[..];
+                pos += 1 + res.n_accepted;
+
+                let mut next_anchor = None;
+                for &tok in extras {
+                    if tok == eos || tok == eot {
+                        finish_reason = "stop";
+                        break 'spec;
+                    }
+                    generated.push(tok);
+                    next_anchor = Some(tok);
+                    if generated.len() >= max_tokens {
+                        finish_reason = "length";
+                        break 'spec;
+                    }
+                    if generated_hits_stop(&state.tokenizer, &generated, stops) {
+                        finish_reason = "stop";
+                        break 'spec;
+                    }
+                }
+                match next_anchor {
+                    Some(tok) => {
+                        anchor = tok;
+                        anchor_emitted = true;
+                    }
+                    None => {
+                        finish_reason = "length";
+                        break 'spec;
+                    }
+                }
+                if pos >= state.max_ctx {
+                    finish_reason = "length";
+                    break 'spec;
+                }
+            }
+        } else {
+            let mut next = first;
+            while generated.len() < max_tokens {
+                if next == eos || next == eot {
+                    finish_reason = "stop";
+                    break;
+                }
+                generated.push(next);
+                if generated.len() >= max_tokens {
+                    finish_reason = "length";
+                    break;
+                }
+                if generated_hits_stop(&state.tokenizer, &generated, stops) {
+                    finish_reason = "stop";
+                    break;
+                }
+                if pos >= state.max_ctx {
+                    finish_reason = "length";
+                    break;
+                }
+                next = model
+                    .decode_token_greedy(next, pos)
+                    .with_context(|| format!("decode failed at position {pos}"))?;
+                pos += 1;
+            }
         }
-        generated.push(next);
-        if generated.len() >= max_tokens {
-            finish_reason = "length";
-            break;
+    } else {
+        let mut sampler = Sampler::new(params);
+        while generated.len() < max_tokens {
+            let next = sampler.sample(&logits);
+            if next == eos || next == eot {
+                finish_reason = "stop";
+                break;
+            }
+            generated.push(next);
+            if generated.len() >= max_tokens {
+                finish_reason = "length";
+                break;
+            }
+            if generated_hits_stop(&state.tokenizer, &generated, stops) {
+                finish_reason = "stop";
+                break;
+            }
+            if pos >= state.max_ctx {
+                finish_reason = "length";
+                break;
+            }
+            logits = model
+                .decode_token(next, pos)
+                .with_context(|| format!("decode failed at position {pos}"))?;
+            pos += 1;
         }
-        if pos >= state.max_ctx {
-            finish_reason = "length";
-            break;
-        }
-        logits = model
-            .decode_token(next, pos)
-            .with_context(|| format!("decode failed at position {pos}"))?;
-        pos += 1;
     }
 
     let mut text = state.tokenizer.decode(&generated);
@@ -496,64 +691,208 @@ async fn stream_generation(
         model.reset_cache().context("reset_cache failed")?;
         let mut logits = model.prefill(&prompt_tokens).context("prefill failed")?;
         let mut pos = prompt_len;
-        let mut sampler = Sampler::new(params);
         let mut generated_count = 0usize;
         let mut finish_reason: &'static str = "length";
         let mut pending_bytes: Vec<u8> = Vec::new();
         let mut accumulated = String::new();
         let mut emitted_len = 0usize;
+        let eos = state.tokenizer.eos_id();
+        let eot = state.tokenizer.eot_id();
 
-        while generated_count < max_tokens {
-            let next = sampler.sample(&logits);
-            if next == state.tokenizer.eos_id() || next == state.tokenizer.eot_id() {
-                finish_reason = "stop";
-                break;
-            }
-            generated_count += 1;
+        if params.temperature <= 0.0 {
+            let greedy_params = SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                seed: params.seed,
+            };
+            let mut greedy_sampler = Sampler::new(greedy_params);
+            let first = greedy_sampler.sample(&logits);
 
-            let bytes = state.tokenizer.decode_token_bytes(next);
-            pending_bytes.extend_from_slice(&bytes);
-            let delta = drain_utf8(&mut pending_bytes);
-            if !delta.is_empty() {
-                accumulated.push_str(&delta);
-            }
+            if model.has_dflash2() && state.draft_n > 0 {
+                let mut anchor = first;
+                let mut anchor_emitted = false;
+                'spec: while generated_count < max_tokens {
+                    if anchor == eos || anchor == eot {
+                        finish_reason = "stop";
+                        break;
+                    }
+                    if !anchor_emitted {
+                        generated_count += 1;
+                        match stream_emit_token(
+                            anchor,
+                            &state.tokenizer,
+                            &tx,
+                            &id,
+                            &model_name,
+                            created,
+                            &mut pending_bytes,
+                            &mut accumulated,
+                            &mut emitted_len,
+                            &stops,
+                        )
+                        .await
+                        {
+                            StreamEmit::Continue => {}
+                            StreamEmit::StopSequence => {
+                                finish_reason = "stop";
+                                break 'spec;
+                            }
+                            StreamEmit::Disconnected => return Ok("stop"),
+                        }
+                        if generated_count >= max_tokens {
+                            finish_reason = "length";
+                            break 'spec;
+                        }
+                        if pos >= state.max_ctx {
+                            finish_reason = "length";
+                            break 'spec;
+                        }
+                    }
 
-            if let Some(stop_pos) = earliest_stop(&accumulated, &stops) {
-                if stop_pos > emitted_len {
-                    let to_send = accumulated[emitted_len..stop_pos].to_string();
-                    let chunk =
-                        build_chunk(&id, &model_name, created, json!({"content": to_send}), None);
-                    if tx.send(chunk).await.is_err() {
-                        return Ok("stop");
+                    let res = model
+                        .decode_speculative_step(anchor, pos, state.draft_n)
+                        .with_context(|| format!("speculative decode failed at position {pos}"))?;
+                    // `SpecStepResult::tokens` contains the newly emitted tokens
+                    // (accepted drafts + bonus/corrected token), excluding anchor.
+                    let extras = &res.tokens[..];
+                    pos += 1 + res.n_accepted;
+
+                    let mut next_anchor = None;
+                    for &tok in extras {
+                        if tok == eos || tok == eot {
+                            finish_reason = "stop";
+                            break 'spec;
+                        }
+                        generated_count += 1;
+                        match stream_emit_token(
+                            tok,
+                            &state.tokenizer,
+                            &tx,
+                            &id,
+                            &model_name,
+                            created,
+                            &mut pending_bytes,
+                            &mut accumulated,
+                            &mut emitted_len,
+                            &stops,
+                        )
+                        .await
+                        {
+                            StreamEmit::Continue => {}
+                            StreamEmit::StopSequence => {
+                                finish_reason = "stop";
+                                break 'spec;
+                            }
+                            StreamEmit::Disconnected => return Ok("stop"),
+                        }
+                        next_anchor = Some(tok);
+                        if generated_count >= max_tokens {
+                            finish_reason = "length";
+                            break 'spec;
+                        }
+                    }
+                    match next_anchor {
+                        Some(tok) => {
+                            anchor = tok;
+                            anchor_emitted = true;
+                        }
+                        None => {
+                            finish_reason = "length";
+                            break 'spec;
+                        }
+                    }
+                    if pos >= state.max_ctx {
+                        finish_reason = "length";
+                        break 'spec;
                     }
                 }
-                accumulated.truncate(stop_pos);
-                finish_reason = "stop";
-                break;
-            }
-
-            if accumulated.len() > emitted_len {
-                let to_send = accumulated[emitted_len..].to_string();
-                let chunk =
-                    build_chunk(&id, &model_name, created, json!({"content": to_send}), None);
-                if tx.send(chunk).await.is_err() {
-                    return Ok("stop");
+            } else {
+                let mut next = first;
+                while generated_count < max_tokens {
+                    if next == eos || next == eot {
+                        finish_reason = "stop";
+                        break;
+                    }
+                    generated_count += 1;
+                    match stream_emit_token(
+                        next,
+                        &state.tokenizer,
+                        &tx,
+                        &id,
+                        &model_name,
+                        created,
+                        &mut pending_bytes,
+                        &mut accumulated,
+                        &mut emitted_len,
+                        &stops,
+                    )
+                    .await
+                    {
+                        StreamEmit::Continue => {}
+                        StreamEmit::StopSequence => {
+                            finish_reason = "stop";
+                            break;
+                        }
+                        StreamEmit::Disconnected => return Ok("stop"),
+                    }
+                    if generated_count >= max_tokens {
+                        finish_reason = "length";
+                        break;
+                    }
+                    if pos >= state.max_ctx {
+                        finish_reason = "length";
+                        break;
+                    }
+                    next = model
+                        .decode_token_greedy(next, pos)
+                        .with_context(|| format!("decode failed at position {pos}"))?;
+                    pos += 1;
                 }
-                emitted_len = accumulated.len();
             }
-
-            if generated_count >= max_tokens {
-                finish_reason = "length";
-                break;
+        } else {
+            let mut sampler = Sampler::new(params);
+            while generated_count < max_tokens {
+                let next = sampler.sample(&logits);
+                if next == eos || next == eot {
+                    finish_reason = "stop";
+                    break;
+                }
+                generated_count += 1;
+                match stream_emit_token(
+                    next,
+                    &state.tokenizer,
+                    &tx,
+                    &id,
+                    &model_name,
+                    created,
+                    &mut pending_bytes,
+                    &mut accumulated,
+                    &mut emitted_len,
+                    &stops,
+                )
+                .await
+                {
+                    StreamEmit::Continue => {}
+                    StreamEmit::StopSequence => {
+                        finish_reason = "stop";
+                        break;
+                    }
+                    StreamEmit::Disconnected => return Ok("stop"),
+                }
+                if generated_count >= max_tokens {
+                    finish_reason = "length";
+                    break;
+                }
+                if pos >= state.max_ctx {
+                    finish_reason = "length";
+                    break;
+                }
+                logits = model
+                    .decode_token(next, pos)
+                    .with_context(|| format!("decode failed at position {pos}"))?;
+                pos += 1;
             }
-            if pos >= state.max_ctx {
-                finish_reason = "length";
-                break;
-            }
-            logits = model
-                .decode_token(next, pos)
-                .with_context(|| format!("decode failed at position {pos}"))?;
-            pos += 1;
         }
         Ok(finish_reason)
     }
@@ -617,6 +956,26 @@ async fn main() -> Result<()> {
     let mut model = MuseGlimmerModel::load(&gguf, args.max_ctx, global_kv)
         .context("failed to load Muse Glimmer model")?;
     model.reset_cache().context("failed to reset KV cache")?;
+    if args.no_cuda_graph {
+        model.set_use_cuda_graph(false);
+        tracing::info!("CUDA Graph decode disabled (--no-cuda-graph)");
+    }
+    if let Some(draft_path) = &args.draft {
+        let draft_gguf = GgufFile::open(draft_path)
+            .with_context(|| format!("failed to open drafter GGUF {}", draft_path.display()))?;
+        model
+            .load_dflash2(&draft_gguf)
+            .with_context(|| format!("failed to load DFlash-2 drafter {}", draft_path.display()))?;
+        tracing::info!(
+            "loaded DFlash-2 drafter: {} (draft_n={})",
+            draft_path.display(),
+            args.draft_n
+        );
+    }
+    tracing::info!(
+        "DFlash-2 speculative decoding available: {} (greedy requests with temperature <= 0)",
+        model.has_dflash2()
+    );
     drop(gguf);
 
     let state = Arc::new(AppState {
@@ -624,6 +983,7 @@ async fn main() -> Result<()> {
         tokenizer,
         max_ctx: args.max_ctx,
         alias: args.alias.clone(),
+        draft_n: args.draft_n,
     });
     let app = build_router(state);
 
@@ -730,5 +1090,32 @@ mod tests {
         assert_eq!(parse_global_kv("f16").unwrap(), KvDtype::F16);
         assert_eq!(parse_global_kv("q4_1").unwrap(), KvDtype::Q4_1);
         assert!(parse_global_kv("q8").is_err());
+    }
+
+    #[test]
+    fn server_args_parse_draft_flags() {
+        let args = Args::try_parse_from([
+            "baku2_server",
+            "--model",
+            "/models/model.gguf",
+            "--draft",
+            "/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+            "--draft-n",
+            "5",
+            "--no-cuda-graph",
+            "--global-kv",
+            "q4_1",
+        ])
+        .unwrap();
+        assert_eq!(args.model, PathBuf::from("/models/model.gguf"));
+        assert_eq!(
+            args.draft,
+            Some(PathBuf::from(
+                "/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+            ))
+        );
+        assert_eq!(args.draft_n, 5);
+        assert!(args.no_cuda_graph);
+        assert_eq!(args.global_kv, "q4_1");
     }
 }

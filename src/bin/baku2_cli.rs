@@ -5,12 +5,13 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 
+use baku2::dflash2::DFlash2Config;
 use baku2::gguf::{GgufFile, MetadataValue};
 use baku2::model::MuseGlimmerModel;
 use baku2::sampler::Sampler;
@@ -60,8 +61,21 @@ struct Args {
     #[arg(long, default_value_t = 42)]
     seed: u64,
 
+    /// Optional DFlash-2 drafter GGUF for native speculative decoding.
+    #[arg(long)]
+    draft: Option<PathBuf>,
+
+    /// Maximum number of draft tokens proposed per speculative step.
+    #[arg(long, default_value_t = 7)]
+    draft_n: usize,
+
+    /// Disable CUDA Graph capture/replay for single-token decode (A/B benchmarking).
+    #[arg(long)]
+    no_cuda_graph: bool,
+
     /// Parse the GGUF header, load the tokenizer, print a summary, and exit
-    /// without touching the GPU.
+    /// without touching the GPU. With --draft, also validate the DFlash-2
+    /// drafter metadata and print its config/tensor summary.
     #[arg(long)]
     gguf_header_test: bool,
 }
@@ -191,6 +205,86 @@ fn run_header_test(args: &Args, global_kv: KvDtype) -> Result<()> {
     let ids = tokenizer.encode("Hello", false);
     let decoded = tokenizer.decode(&ids);
     println!("tokenizer_smoke: 'Hello' -> {ids:?} -> {decoded:?}");
+
+    if let Some(draft_path) = &args.draft {
+        print_draft_header(draft_path)?;
+    }
+    Ok(())
+}
+
+fn print_draft_header(path: &Path) -> Result<()> {
+    let gguf = GgufFile::open(path)
+        .with_context(|| format!("failed to open drafter GGUF {}", path.display()))?;
+    let cfg = DFlash2Config::from_gguf(&gguf)
+        .with_context(|| format!("invalid DFlash-2 drafter metadata in {}", path.display()))?;
+
+    println!("--- DFlash-2 drafter ---");
+    println!("draft_file: {}", path.display());
+    println!("draft_gguf_version: {}", gguf.version());
+    println!("draft_alignment: {}", gguf.alignment());
+    println!("draft_tensor_count: {}", gguf.tensor_count());
+    println!("draft_metadata_count: {}", gguf.metadata().len());
+    println!("draft_n_layer: {}", cfg.n_layer);
+    println!("draft_n_embd: {}", cfg.n_embd);
+    println!("draft_n_ff: {}", cfg.n_ff);
+    println!("draft_n_head: {}", cfg.n_head);
+    println!("draft_n_head_kv: {}", cfg.n_head_kv);
+    println!("draft_head_dim: {}", cfg.head_dim);
+    println!("draft_n_vocab: {}", cfg.n_vocab);
+    println!("draft_rms_norm_eps: {}", cfg.rms_norm_eps);
+    println!("draft_rope_theta: {}", cfg.rope_theta);
+    println!("draft_swa_window: {}", cfg.swa_window);
+    println!("draft_block_size: {}", cfg.block_size);
+    println!("draft_conv_kernel_size: {}", cfg.conv_kernel_size);
+    println!("draft_conv_group_size: {}", cfg.conv_group_size);
+    println!("draft_selector_rank: {}", cfg.selector_rank);
+    println!("draft_selector_top_k: {}", cfg.selector_top_k);
+    println!("draft_target_layers: {:?}", cfg.target_layers);
+    println!("draft_mask_token_id: {}", cfg.mask_token_id);
+    println!("draft_logit_scale: {}", cfg.logit_scale);
+    println!("draft_final_logit_softcapping: {}", cfg.final_logit_softcapping);
+    println!("draft_selector_softcap_post: {}", cfg.selector_softcap_post);
+    println!("draft_causal: {}", cfg.causal);
+    println!("draft_fc_in_dim: {}", cfg.fc_in_dim());
+    println!("draft_conv_proj_dim: {}", cfg.conv_proj_dim());
+    println!("draft_max_draft_tokens: {}", cfg.max_draft_tokens());
+
+    println!("--- DFlash-2 drafter tensor summary ---");
+    let mut by_dtype: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    for info in gguf.tensors() {
+        let key = format!("{:?}", info.dtype);
+        let entry = by_dtype.entry(key).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += info.byte_size;
+        total_bytes += info.byte_size;
+    }
+    for (dtype, (count, bytes)) in &by_dtype {
+        println!("draft_dtype {dtype}: {count} tensors, {bytes} bytes");
+    }
+    println!("draft_total_tensor_bytes: {total_bytes}");
+
+    for name in [
+        "fc.weight",
+        "enc.output_norm.weight",
+        "selector_hidden.weight",
+        "selector_predecessor.weight",
+        "selector_successor.weight",
+        "output_norm.weight",
+        "blk.0.attn_conv_base",
+        "blk.0.attn_conv_proj.weight",
+    ] {
+        if let Some(info) = gguf.tensor_info(name) {
+            let dims: Vec<String> = info.dims.iter().map(|d| d.to_string()).collect();
+            println!(
+                "draft_tensor {} dims=[{}] dtype={:?} bytes={}",
+                info.name,
+                dims.join(", "),
+                info.dtype,
+                info.byte_size
+            );
+        }
+    }
     Ok(())
 }
 
@@ -210,6 +304,26 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
     let mut model = MuseGlimmerModel::load(&gguf, args.max_ctx, global_kv)
         .context("failed to load Muse Glimmer model")?;
     model.reset_cache().context("failed to reset KV cache")?;
+    if args.no_cuda_graph {
+        model.set_use_cuda_graph(false);
+        eprintln!("CUDA Graph decode disabled (--no-cuda-graph)");
+    }
+    if let Some(draft_path) = &args.draft {
+        let draft_gguf = GgufFile::open(draft_path)
+            .with_context(|| format!("failed to open drafter GGUF {}", draft_path.display()))?;
+        model
+            .load_dflash2(&draft_gguf)
+            .with_context(|| format!("failed to load DFlash-2 drafter {}", draft_path.display()))?;
+        eprintln!(
+            "loaded DFlash-2 drafter: {} (draft_n={})",
+            draft_path.display(),
+            args.draft_n
+        );
+    }
+    let has_dflash2 = model.has_dflash2();
+    if has_dflash2 && args.temperature > 0.0 {
+        eprintln!("note: DFlash-2 speculative decoding is only used for greedy decoding (--temperature 0)");
+    }
 
     // Encode prompt, leaving room for at least one generated token.
     let mut prompt_tokens = tokenizer.encode(&args.prompt, true);
@@ -255,27 +369,114 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
         top_k: args.top_k,
         seed: args.seed,
     };
-    let mut sampler = Sampler::new(params);
 
     let mut generated: Vec<u32> = Vec::with_capacity(max_new);
     let mut pos = prompt_tokens.len();
     let mut decode_steps = 0usize;
+    let mut total_drafted = 0usize;
+    let mut total_accepted = 0usize;
+    let mut spec_steps = 0usize;
+    let mut used_drafter = false;
     let t_decode = Instant::now();
 
-    while generated.len() < max_new {
-        let next = sampler.sample(&logits);
-        if next == tokenizer.eos_id() || next == tokenizer.eot_id() {
-            break;
+    if args.temperature <= 0.0 {
+        let greedy_params = SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: args.seed,
+        };
+        let mut greedy_sampler = Sampler::new(greedy_params);
+        let first = greedy_sampler.sample(&logits);
+        if has_dflash2 && args.draft_n > 0 {
+            used_drafter = true;
+            let mut anchor = first;
+            let mut anchor_emitted = false;
+            while generated.len() < max_new {
+                if anchor == tokenizer.eos_id() || anchor == tokenizer.eot_id() {
+                    break;
+                }
+                if !anchor_emitted {
+                    generated.push(anchor);
+                    if generated.len() >= max_new || pos >= args.max_ctx {
+                        break;
+                    }
+                }
+                let res = model
+                    .decode_speculative_step(anchor, pos, args.draft_n)
+                    .with_context(|| format!("speculative decode failed at position {pos}"))?;
+                spec_steps += 1;
+                total_drafted += res.n_drafted;
+                total_accepted += res.n_accepted;
+
+                // `SpecStepResult::tokens` contains the newly emitted tokens
+                // (accepted drafts + bonus/corrected token), excluding anchor.
+                let extras = &res.tokens[..];
+                pos += 1 + res.n_accepted;
+
+                let mut stopped = false;
+                let mut next_anchor = None;
+                for &tok in extras {
+                    if tok == tokenizer.eos_id() || tok == tokenizer.eot_id() {
+                        stopped = true;
+                        break;
+                    }
+                    generated.push(tok);
+                    decode_steps += 1;
+                    next_anchor = Some(tok);
+                    if generated.len() >= max_new {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+                match next_anchor {
+                    Some(tok) => {
+                        anchor = tok;
+                        anchor_emitted = true;
+                    }
+                    None => break,
+                }
+                if pos >= args.max_ctx {
+                    break;
+                }
+            }
+        } else {
+            let mut next = first;
+            while generated.len() < max_new {
+                if next == tokenizer.eos_id() || next == tokenizer.eot_id() {
+                    break;
+                }
+                generated.push(next);
+                if generated.len() >= max_new || pos >= args.max_ctx {
+                    break;
+                }
+                next = model
+                    .decode_token_greedy(next, pos)
+                    .with_context(|| format!("decode failed at position {pos}"))?;
+                pos += 1;
+                decode_steps += 1;
+            }
         }
-        generated.push(next);
-        if generated.len() >= max_new || pos >= args.max_ctx {
-            break;
+    } else {
+        let mut sampler = Sampler::new(params);
+        while generated.len() < max_new {
+            let next = sampler.sample(&logits);
+            if next == tokenizer.eos_id() || next == tokenizer.eot_id() {
+                break;
+            }
+            generated.push(next);
+            if generated.len() >= max_new || pos >= args.max_ctx {
+                break;
+            }
+            logits = model
+                .decode_token(next, pos)
+                .with_context(|| format!("decode failed at position {pos}"))?;
+            pos += 1;
+            decode_steps += 1;
         }
-        logits = model
-            .decode_token(next, pos)
-            .with_context(|| format!("decode failed at position {pos}"))?;
-        pos += 1;
-        decode_steps += 1;
     }
     let decode_secs = t_decode.elapsed().as_secs_f64();
     let decode_tps = if decode_steps > 0 && decode_secs > 0.0 {
@@ -293,6 +494,22 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
     println!("generated_tokens: {}", generated.len());
     println!("prefill tok/s: {prefill_tps:.2}");
     println!("decode tok/s: {decode_tps:.2}");
+    if used_drafter {
+        let acceptance = if total_drafted > 0 {
+            total_accepted as f64 / total_drafted as f64 * 100.0
+        } else {
+            0.0
+        };
+        let mean_len = if spec_steps > 0 {
+            1.0 + total_accepted as f64 / spec_steps as f64
+        } else {
+            1.0
+        };
+        println!(
+            "draft acceptance: {:.1}% ({}/{}), mean len: {:.2}",
+            acceptance, total_accepted, total_drafted, mean_len
+        );
+    }
     Ok(())
 }
 
@@ -355,5 +572,33 @@ mod tests {
         assert_eq!(args.top_k, 16);
         assert_eq!(args.seed, 7);
         assert!(args.gguf_header_test);
+        assert_eq!(args.draft, None);
+        assert_eq!(args.draft_n, 7);
+        assert!(!args.no_cuda_graph);
+    }
+
+    #[test]
+    fn cli_args_parse_draft_flags() {
+        let args = Args::try_parse_from([
+            "baku2_cli",
+            "--model",
+            "/models/model.gguf",
+            "--draft",
+            "/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+            "--draft-n",
+            "11",
+            "--no-cuda-graph",
+        ])
+        .unwrap();
+        assert_eq!(args.model, PathBuf::from("/models/model.gguf"));
+        assert_eq!(
+            args.draft,
+            Some(PathBuf::from(
+                "/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+            ))
+        );
+        assert_eq!(args.draft_n, 11);
+        assert!(args.no_cuda_graph);
+        assert!(!args.gguf_header_test);
     }
 }
