@@ -1,6 +1,8 @@
-# baku2 — Dedicated SM86 CUDA Inference Engine for Muse Glimmer 1.5 30B
+# baku2 — Dedicated Rust + SM86 CUDA Inference Engine for Muse Glimmer 1.5 30B
 
-`baku2` is a zero-dependency (C++20 + CUDA 12.8 + cuBLAS/cuBLASLt) inference engine built specifically for **Meta Muse Glimmer 1.5 30B** (GGUF `Q4_K_L`, e.g. `Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf`) on **NVIDIA RTX 3090 (SM86, 24 GiB VRAM)**.
+`baku2` is a dedicated **Rust + raw SM86 CUDA** inference engine built specifically for **Meta Muse Glimmer 1.5 30B** (GGUF `Q4_K_L`, e.g. `Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf`) on **NVIDIA RTX 3090 (SM86, 24 GiB VRAM)**.
+
+All host logic (zero-copy GGUF v3 mmap loader, BPE tokenizer, safe CUDA memory/stream/graph wrappers, hybrid KV cache manager, model execution orchestrator, sampler, CLI, OpenAI-compatible async HTTP server, and test suite) is written in **Rust**. Performance-critical GPU kernels (`kernels/*.cu`) are compiled for `sm_86` via `nvcc` in `build.rs` and statically linked through a minimal `extern "C"` FFI boundary (zero PyTorch / Candle / ggml runtime dependencies).
 
 ---
 
@@ -81,29 +83,31 @@ Total 731 tensors across ONLY 4 GGML types (`Q4_K`: 364, `Q6_K`: 52, `Q8_0`: 2, 
 
 ---
 
-## 2. Architecture & Performance Goals for `baku2`
+## 2. Architecture & Performance Goals for `baku2` (Rust + SM86 CUDA)
 
-1. **Zero-copy GGUF v3 loader + BPE tokenizer** (`src/gguf.*`, `src/tokenizer.*`)
-2. **SM86 CUDA Kernels** (`src/cuda/`):
+1. **Rust Host Core** (`Cargo.toml`, `build.rs`, `src/`):
+   - `src/gguf.rs`: Zero-copy `memmap2` GGUF v3 parser supporting metadata, tensor lookup, and the 4 GGML types used by Muse Glimmer 1.5 (`Q4_K`, `Q6_K`, `Q8_0`, `F32`).
+   - `src/tokenizer.rs`: GPT-2 byte-level BPE tokenizer loaded directly from GGUF (`tokenizer.ggml.tokens`, `tokenizer.ggml.merges`, special tokens `BOS=200000`, `EOS=200001`, `EOT=200008`, `PAD=200018`, `MASK=201818`).
+   - `src/cuda_ffi.rs`: Safe RAII Rust wrappers (`DeviceBuf`, `CudaStream`, `CublasHandle`, `CudaGraph`) over thin `extern "C"` bindings to `libbaku2_cuda.a`.
+   - `src/kv_cache.rs`: Hybrid KV Cache Manager (39 SWA layers in FP16 ring buffer `window=2048` ~100 MiB total; 13 Global layers configurable FP16 or Q4_1).
+   - `src/model.rs`: Full Muse Glimmer 1.5 forward pass orchestrator + optional CUDA Graph capture for single-token decode (`M=1`).
+   - `src/sampler.rs`: Fast Rust sampler (`argmax`, `temperature`, `top_k`, `top_p`).
+2. **SM86 CUDA Kernels** (`kernels/`, compiled via `nvcc -arch=sm_86 -O3` in `build.rs`):
    - **Quantized Linear (`Q4_K`, `Q6_K`, `Q8_0`)**:
      - **Decode (M=1..8)**: Warp-specialized coalesced GEMV kernels directly reading GGML block layouts (`block_q4_K`, `block_q6_K`, `block_q8_0`) with FP32 accumulation & warp shuffle reductions.
-     - **Prefill (M>=16)**: Fast tiled dequantization to FP16 + **cuBLASLt / cuBLAS FP16 Tensor Core HGEMM** (`CUBLAS_COMPUTE_32F` / `CUBLAS_COMPUTE_16F` selectable) AND/OR custom SM86 tiled W4A16 kernel for high prefill throughput on RTX 3090.
+     - **Prefill (M>=16)**: Fast tiled dequantization to FP16 scratch + **cuBLAS FP16 Tensor Core HGEMM** (`cublasGemmEx`, `CUBLAS_COMPUTE_32F`, `CUBLAS_GEMM_DEFAULT_TENSOR_OP`).
    - **Fused Elementwise & Attention Kernels**:
-     - Fused `RMSNorm` (both unweighted and weighted, configurable `eps`).
-     - Fused `ResidualAdd + RMSNorm` (for `post_attention_norm + residual + ffn_norm` and `post_ffw_norm + residual + next attn_norm`).
-     - Fused `QKNorm + NORM-RoPE + KV-Write`.
+     - Fused `RMSNorm` (unweighted for `embd_norm`, weighted with configurable `eps`: `1e-5` vs `1e-8` for post-norms!).
+     - Fused `ResidualAdd + RMSNorm`.
+     - Fused `QKNorm + NORM-RoPE (adjacent pairs (2i, 2i+1), theta=500000, SWA layers only) + KV-Write`.
      - Fused `GateSigmoidMul` (`attn_out * sigmoid(gate)`).
      - Fused `SwiGLU` (`silu(gate) * up`).
-     - **FlashAttention-2 / Split-K FlashDecoding** (SM86) supporting GQA 16:1, causal mask, SWA ring buffer (`window=2048`), and Global KV cache (FP16 + optional Q4_1).
-     - Fused `LogitScaleSoftcap` + GPU sampling (`argmax`, `temperature` / `top_k` / `top_p`).
-   - **CUDA Graph capture** for single-token decode steps (zero CPU dispatch overhead).
-3. **Hybrid KV Cache Manager** (`src/kv_cache.*`):
-   - SWA layers (39): fixed FP16 circular ring buffer (`2048` tokens, ~100 MiB total across all 39 layers).
-   - Global layers (13): configurable `max_ctx`, supporting FP16 and Q4_1 quantized KV cache.
-4. **Executables**:
-   - `baku2_tests`: Comprehensive CPU-reference-checked CUDA unit tests + synthetic mini Muse-Glimmer E2E test + microbenchmarks (**MUST stay under 400 MiB VRAM** so tests can run on `gpu4u` alongside the live serving container!).
-   - `baku2_cli`: Load a GGUF model, run prompt prefill + autoregressive generation, and print exact `prompt tok/s` and `decode tok/s`.
-   - `baku2_server`: Minimal OpenAI-compatible HTTP server (`/health`, `/v1/models`, `/v1/chat/completions` with SSE streaming).
-5. **Docker Build & Test on `gpu4u`**:
-   - `Dockerfile` using `nvidia/cuda:12.8.1-devel-ubuntu24.04` (builder) → `nvidia/cuda:12.8.1-runtime-ubuntu24.04` (runtime), `-DCMAKE_CUDA_ARCHITECTURES=86`.
-   - **CRITICAL**: Never stop or disturb `muse-glimmer-1.5`, `bifrost`, or `bifrost-caddy` on `gpu4u`. Only run `baku2_tests` (<400 MiB VRAM) and real GGUF header-parse verification against `/home/ubuntu/muse-glimmer/models/Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf` (mounted read-only).
+     - **FlashAttention-2 / Split-K FlashDecoding** (SM86) supporting GQA 16:1 (`32/2`), causal mask, SWA ring buffer (`window=2048`), and Global KV cache (FP16 + Q4_1).
+     - Fused `LogitScaleSoftcap` (`20.0 * tanh((logits * 0.1961161345243454) / 20.0)`).
+3. **Binaries & Tests**:
+   - `cargo test --release`: Comprehensive CPU-reference-checked CUDA tests for every kernel + synthetic 4-layer tiny Muse Glimmer model (3 SWA + 1 Global) E2E forward pass vs FP32 Rust reference + microbenchmarks (`Q4_K` GEMV GB/s & GEMM TFLOPS) + real GGUF header parser test (**MUST stay under 350 MiB VRAM** so tests run on `gpu4u` alongside the live serving container!).
+   - `src/bin/baku2_cli.rs`: Load GGUF, tokenize, prefill + decode, print exact `prefill tok/s` and `decode tok/s`.
+   - `src/bin/baku2_server.rs`: Async OpenAI-compatible HTTP server (`axum` + `tokio`: `/health`, `/v1/models`, `/v1/chat/completions` with SSE streaming and non-streaming).
+4. **Docker Build & Test on `gpu4u`**:
+   - `Dockerfile` using `nvidia/cuda:12.8.1-devel-ubuntu24.04` + Rust (`rustup`) → `nvidia/cuda:12.8.1-runtime-ubuntu24.04`, targeting `sm_86`.
+   - **CRITICAL**: Never stop or disturb `muse-glimmer-1.5`, `bifrost`, or `bifrost-caddy` on `gpu4u`. Only run `cargo test` (<350 MiB VRAM) and real GGUF header-parse verification against `/home/ubuntu/muse-glimmer/models/Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf` (mounted read-only).
