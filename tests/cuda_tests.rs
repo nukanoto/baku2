@@ -4,9 +4,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use baku2::cuda_ffi::{
-    attention_f16, gate_sigmoid_mul_f16, linear_quant_f16, linear_quant_f32,
-    logit_scale_softcap_f32, qk_norm_rope_kv_write_f16, residual_add_rms_norm_f16,
-    rms_norm_f16, swiglu_f16, CublasHandle, CudaStream, DeviceBuf,
+    argmax_f32, attention_f16, ffn_gate_up_swiglu_quant_f16, gate_sigmoid_mul_f16,
+    linear_quant_f16, linear_quant_f32, logit_scale_softcap_f32, qk_norm_rope_kv_write_f16,
+    residual_add_rms_norm_f16, rms_norm_f16, swiglu_f16, CublasHandle, CudaStream, DeviceBuf,
 };
 use baku2::model::{LayerWeights, MuseGlimmerModel};
 use baku2::types::{GgmlType, KvDtype, ModelConfig};
@@ -72,8 +72,7 @@ fn read_f32(buf: &DeviceBuf, stream: &CudaStream, elems: usize) -> Vec<f32> {
     bytes_to_f32(&read_bytes(buf, stream, elems * 4))
 }
 
-fn assert_close(actual: &[f32], expected: &[f32], atol: f32, rtol: f32, label: &str) {
-    assert_eq!(
+fn assert_close(actual: &[f32], expected: &[f32], atol: f32, rtol: f32, label: &str) {    assert_eq!(
         actual.len(),
         expected.len(),
         "{label}: length mismatch {} vs {}",
@@ -532,6 +531,97 @@ fn test_quant_linear_gemv_and_gemm() {
 }
 
 #[test]
+fn test_fused_ffn_gate_up_swiglu() {
+    let _g = gpu_guard();
+    let stream = CudaStream::new().unwrap();
+    let cublas = CublasHandle::new().unwrap();
+    cublas.set_stream(&stream).unwrap();
+    let mut scratch = DeviceBuf::alloc(8 << 20).unwrap();
+    let mut rng = StdRng::seed_from_u64(0x1111);
+
+    let n_ff = 256usize;
+    let k_in = 256usize;
+    let max_m = 16usize;
+    let mut gate_tmp = DeviceBuf::alloc(max_m * n_ff * 2).unwrap();
+    let mut up_tmp = DeviceBuf::alloc(max_m * n_ff * 2).unwrap();
+
+    // (Q4_K, Q4_K) exercises the fused dual-GEMV+SwiGLU path for M <= 8 and
+    // the prefill GEMM fallback for M > 8; (Q4_K, Q6_K) exercises the fallback
+    // path for every M.
+    for &(gate_dtype, up_dtype, tag) in &[
+        (GgmlType::Q4K, GgmlType::Q4K, "q4k_q4k"),
+        (GgmlType::Q4K, GgmlType::Q6K, "q4k_q6k"),
+    ] {
+        let gate_raw = match gate_dtype {
+            GgmlType::Q4K => make_q4_k_random(&mut rng, n_ff * k_in, 0.0015),
+            GgmlType::Q6K => make_q6_k_random(&mut rng, n_ff * k_in, 0.0008),
+            _ => unreachable!(),
+        };
+        let up_raw = match up_dtype {
+            GgmlType::Q4K => make_q4_k_random(&mut rng, n_ff * k_in, 0.0015),
+            GgmlType::Q6K => make_q6_k_random(&mut rng, n_ff * k_in, 0.0008),
+            _ => unreachable!(),
+        };
+        let gate_cpu = match gate_dtype {
+            GgmlType::Q4K => dequant_q4_k(&gate_raw, n_ff * k_in),
+            GgmlType::Q6K => dequant_q6_k(&gate_raw, n_ff * k_in),
+            _ => unreachable!(),
+        };
+        let up_cpu = match up_dtype {
+            GgmlType::Q4K => dequant_q4_k(&up_raw, n_ff * k_in),
+            GgmlType::Q6K => dequant_q6_k(&up_raw, n_ff * k_in),
+            _ => unreachable!(),
+        };
+        let gate_dev = DeviceBuf::from_slice(&gate_raw).unwrap();
+        let up_dev = DeviceBuf::from_slice(&up_raw).unwrap();
+
+        for &m in &[1usize, 4usize, 16usize] {
+            let x_host: Vec<f32> = (0..m * k_in)
+                .map(|i| ((i * 23 + 5) % 97) as f32 / 48.0 - 1.0)
+                .collect();
+            let x_bytes = bytes_f16(&x_host);
+            let x_dev = DeviceBuf::from_slice(&x_bytes).unwrap();
+            let mut out_dev = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+            ffn_gate_up_swiglu_quant_f16(
+                &cublas,
+                &gate_dev,
+                gate_dtype,
+                &up_dev,
+                up_dtype,
+                &x_dev,
+                &mut out_dev,
+                Some(&mut gate_tmp),
+                Some(&mut up_tmp),
+                &mut scratch,
+                m,
+                n_ff,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+            let gpu = read_f16(&out_dev, &stream, m * n_ff);
+            let x_f16 = bytes_to_f16(&x_bytes);
+            let mut reference = Vec::with_capacity(m * n_ff);
+            for row in 0..m {
+                let xr = &x_f16[row * k_in..(row + 1) * k_in];
+                let fg = cpu_linear(xr, &gate_cpu, n_ff, k_in);
+                let fu = cpu_linear(xr, &up_cpu, n_ff, k_in);
+                for (g, u) in fg.into_iter().zip(fu) {
+                    reference.push((g * sigmoid(g)) * u);
+                }
+            }
+            assert_close(
+                &gpu,
+                &reference,
+                2e-2,
+                2e-2,
+                &format!("ffn_gate_up_swiglu [{tag}] M={m}"),
+            );
+        }
+    }
+}
+
+#[test]
 fn test_rms_norm_and_fused_residual() {
     let _g = gpu_guard();
     let stream = CudaStream::new().unwrap();
@@ -642,7 +732,7 @@ fn test_qk_norm_rope_swa_attention_wraparound() {
     let n_head_kv = 2usize;
     let head_dim = 64usize;
     let swa_window = 8usize;
-    let max_ctx = 64usize;
+    let max_ctx = swa_window;
     let theta = 500_000.0f32;
     let eps = 1e-5f32;
     let attn_scale = 1.0 / (head_dim as f32).sqrt();
@@ -1429,7 +1519,7 @@ fn build_tiny_model(seed: u64, global_dtype: KvDtype) -> (MuseGlimmerModel, CpuM
         let attn_output_raw = make_q4_k_random(&mut rng, n_embd * q_dim, 0.0015);
         let ffn_gate_raw = make_q4_k_random(&mut rng, n_ff * n_embd, 0.0015);
         let ffn_up_raw = make_q4_k_random(&mut rng, n_ff * n_embd, 0.0015);
-        let ffn_down_raw = make_q6_k_random(&mut rng, n_embd * n_ff, 0.0008);
+        let ffn_down_raw = make_q6_k_random(&mut rng, n_embd * n_ff, 0.008);
 
         let attn_q_cpu = dequant_q4_k(&attn_q_raw, q_dim * n_embd);
         let attn_k_cpu = dequant_q4_k(&attn_k_raw, kv_dim * n_embd);
@@ -1511,10 +1601,11 @@ fn run_tiny_e2e(global_dtype: KvDtype, seed: u64, tol: f32) {
     let (mut model, mut cpu) = build_tiny_model(seed, global_dtype);
     let cfg = model.config().clone();
     assert_eq!(cfg.n_layer, 4);
-    // 3 SWA layers * 16 slots + 1 Global layer * 64 slots.
+    // 3 SWA layers * swa_ring_cap (min(16+64, 64)=64) slots + 1 Global layer * 64 slots.
+    let swa_cap = (cfg.swa_window + cfg.max_ctx.min(512)).min(cfg.max_ctx);
     let expected_kv_bytes = match global_dtype {
-        KvDtype::F16 => 3 * 2 * 16 * 2 * 64 * 2 + 2 * 64 * 2 * 64 * 2,
-        KvDtype::Q4_1 => 3 * 2 * 16 * 2 * 64 * 2 + 2 * 64 * 2 * (64 / 32) * 20,
+        KvDtype::F16 => 3 * 2 * swa_cap * 2 * 64 * 2 + 2 * 64 * 2 * 64 * 2,
+        KvDtype::Q4_1 => 3 * 2 * swa_cap * 2 * 64 * 2 + 2 * 64 * 2 * (64 / 32) * 20,
     };
     assert_eq!(
         model.kv_cache_vram_bytes(),
@@ -1527,7 +1618,9 @@ fn run_tiny_e2e(global_dtype: KvDtype, seed: u64, tol: f32) {
     );
 
     let mut rng = StdRng::seed_from_u64(seed ^ 0xABCD);
-    let n_prefill = 10usize;
+    // Prefill 24 tokens (> swa_window=16) in a single multi-token chunk to verify
+    // batched prefill past the SWA window boundary!
+    let n_prefill = 24usize;
     let prefill_tokens: Vec<u32> = (0..n_prefill)
         .map(|_| rng.gen_range(0..cfg.n_vocab as u32))
         .collect();
@@ -1600,118 +1693,424 @@ fn test_tiny_muse_glimmer_e2e_q4_1_global() {
     run_tiny_e2e(KvDtype::Q4_1, 0x7007, 0.6);
 }
 
+#[test]
+fn test_tiny_muse_glimmer_cuda_graph_decode() {
+    let _g = gpu_guard();
+    let (mut model, mut cpu) = build_tiny_model(0x8008, KvDtype::F16);
+    assert!(
+        model.cuda_graph_enabled(),
+        "single-token CUDA Graph decode must default to enabled for 4-layer model"
+    );
+    let cfg = model.config().clone();
+
+    let mut rng = StdRng::seed_from_u64(0x8008 ^ 0x5555);
+    let n_prefill = 10usize;
+    let prefill_tokens: Vec<u32> = (0..n_prefill)
+        .map(|_| rng.gen_range(0..cfg.n_vocab as u32))
+        .collect();
+    // 20 decode steps push positions 10..29 past swa_window=16 to verify
+    // SWA ring wrap-around under CUDA Graph replay.
+    let decode_tokens: Vec<u32> = (0..20)
+        .map(|step| ((step * 37 + 11) % cfg.n_vocab) as u32)
+        .collect();
+
+    // CPU sequential reference for every prefill/decode position.
+    let mut cpu_prefill_logits = Vec::new();
+    for (pos, &tok) in prefill_tokens.iter().enumerate() {
+        cpu_prefill_logits = cpu.forward_token(tok, pos);
+    }
+    let mut cpu_decode_logits = Vec::new();
+    for (step, &tok) in decode_tokens.iter().enumerate() {
+        cpu_decode_logits.push(cpu.forward_token(tok, n_prefill + step));
+    }
+
+    // Eager (CUDA Graph disabled) reference pass.
+    model.set_use_cuda_graph(false);
+    assert!(!model.cuda_graph_enabled());
+    model.reset_cache().unwrap();
+    let eager_prefill = model.prefill(&prefill_tokens).unwrap();
+    assert_close(
+        &eager_prefill,
+        &cpu_prefill_logits,
+        0.05,
+        0.05,
+        "eager prefill vs CPU",
+    );
+    let mut eager_logits: Vec<Vec<f32>> = Vec::new();
+    for (step, &tok) in decode_tokens.iter().enumerate() {
+        let pos = n_prefill + step;
+        let logits = model.decode_token(tok, pos).unwrap();
+        assert_close(
+            &logits,
+            &cpu_decode_logits[step],
+            0.25,
+            0.25,
+            &format!("eager decode vs CPU step {step} pos {pos}"),
+        );
+        eager_logits.push(logits);
+    }
+    assert!(
+        !model.cuda_graph_captured(),
+        "eager decode must not capture a graph"
+    );
+
+    // Graph-enabled greedy decode: the first step captures the graph (forward +
+    // GPU argmax), subsequent steps replay the same graph at new positions.
+    model.set_use_cuda_graph(true);
+    assert!(model.cuda_graph_enabled());
+    model.reset_cache().unwrap();
+    let graph_prefill = model.prefill(&prefill_tokens).unwrap();
+    assert_close(
+        &graph_prefill,
+        &eager_prefill,
+        1e-2,
+        1e-2,
+        "graph-mode prefill vs eager",
+    );
+    for (step, &tok) in decode_tokens.iter().enumerate() {
+        let pos = n_prefill + step;
+        let token_id = model.decode_token_greedy(tok, pos).unwrap();
+        assert!(
+            model.cuda_graph_captured(),
+            "decode_token_greedy must have captured the decode graph by step {step}"
+        );
+        let expected = eager_logits[step]
+            .iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                if v > bv {
+                    (i, v)
+                } else {
+                    (bi, bv)
+                }
+            })
+            .0 as u32;
+        assert_eq!(
+            token_id, expected,
+            "CUDA Graph greedy argmax mismatch at step {step} pos {pos}"
+        );
+    }
+
+    // Graph-enabled decode_token (same captured graph, full logits) must match
+    // both eager logits and the CPU reference across every wrapped position.
+    model.reset_cache().unwrap();
+    let graph_prefill_again = model.prefill(&prefill_tokens).unwrap();
+    assert_close(
+        &graph_prefill_again,
+        &eager_prefill,
+        1e-2,
+        1e-2,
+        "graph-mode second prefill vs eager",
+    );
+    for (step, &tok) in decode_tokens.iter().enumerate() {
+        let pos = n_prefill + step;
+        let logits = model.decode_token(tok, pos).unwrap();
+        assert_close(
+            &logits,
+            &eager_logits[step],
+            1e-2,
+            1e-2,
+            &format!("CUDA Graph decode vs eager step {step} pos {pos}"),
+        );
+        assert_close(
+            &logits,
+            &cpu_decode_logits[step],
+            0.25,
+            0.25,
+            &format!("CUDA Graph decode vs CPU step {step} pos {pos}"),
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Microbenchmark: Q4_K GEMV GB/s and Q4_K GEMM (M=512) TFLOPS
 // ---------------------------------------------------------------------------
 
+fn bench_gemv_gbps(
+    stream: &CudaStream,
+    cublas: &CublasHandle,
+    dtype: GgmlType,
+    n_out: usize,
+    k_in: usize,
+    iters: usize,
+) -> f64 {
+    let n_elems = n_out * k_in;
+    let weight_bytes = dtype.tensor_bytes(n_elems);
+    let w_dev = DeviceBuf::from_slice(&vec![0x20u8; weight_bytes]).unwrap();
+    let x_dev = DeviceBuf::from_slice(&bytes_f16(&vec![0.125f32; k_in])).unwrap();
+    let mut y_dev = DeviceBuf::alloc(n_out * 2).unwrap();
+    // GEMV (M <= 8) does not touch the scratch buffer, but the wrapper takes one.
+    let mut scratch = DeviceBuf::alloc(1 << 20).unwrap();
+
+    for _ in 0..3 {
+        linear_quant_f16(
+            cublas,
+            &w_dev,
+            dtype,
+            &x_dev,
+            &mut y_dev,
+            &mut scratch,
+            1,
+            n_out,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        linear_quant_f16(
+            cublas,
+            &w_dev,
+            dtype,
+            &x_dev,
+            &mut y_dev,
+            &mut scratch,
+            1,
+            n_out,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let secs = t0.elapsed().as_secs_f64();
+    (weight_bytes as f64 * iters as f64) / secs / 1e9
+}
+
 #[test]
 fn test_q4k_microbenchmark() {
     let _g = gpu_guard();
-    let n_out = 4096usize;
-    let k_in = 4096usize;
-    let m = 512usize;
-    let mut rng = StdRng::seed_from_u64(0xBEEF);
-
-    let w_bytes = make_q4_k_random(&mut rng, n_out * k_in, 0.001);
-    let w_dev = DeviceBuf::from_slice(&w_bytes).unwrap();
-
-    let x_host: Vec<f32> = (0..m * k_in)
-        .map(|i| ((i * 29 + 17) % 199) as f32 / 99.0 - 1.0)
-        .collect();
-    let x_bytes = bytes_f16(&x_host);
-    let x_dev = DeviceBuf::from_slice(&x_bytes).unwrap();
-
-    let x1_bytes = bytes_f16(&x_host[..k_in]);
-    let x1_dev = DeviceBuf::from_slice(&x1_bytes).unwrap();
-
-    let mut y_dev = DeviceBuf::alloc(m * n_out * 2).unwrap();
-    let mut y1_dev = DeviceBuf::alloc(n_out * 2).unwrap();
-    let mut scratch = DeviceBuf::alloc(64 << 20).unwrap();
-
     let stream = CudaStream::new().unwrap();
     let cublas = CublasHandle::new().unwrap();
     cublas.set_stream(&stream).unwrap();
 
-    // Warm up both paths.
-    for _ in 0..3 {
-        linear_quant_f16(
-            &cublas,
-            &w_dev,
-            GgmlType::Q4K,
-            &x1_dev,
-            &mut y1_dev,
-            &mut scratch,
-            1,
-            n_out,
-            k_in,
-            &stream,
-        )
-        .unwrap();
-        linear_quant_f16(
-            &cublas,
-            &w_dev,
-            GgmlType::Q4K,
-            &x_dev,
-            &mut y_dev,
-            &mut scratch,
-            m,
-            n_out,
-            k_in,
-            &stream,
-        )
-        .unwrap();
+    // 1. Q4_K GEMV 4096x4096 (M=1).
+    {
+        let n_out = 4096usize;
+        let k_in = 4096usize;
+        let gbps = bench_gemv_gbps(&stream, &cublas, GgmlType::Q4K, n_out, k_in, 200);
+        println!(
+            "[baku2 benchmark] Q4_K GEMV (n_out={n_out}, k_in={k_in}, M=1): {gbps:.1} GB/s"
+        );
+        assert!(gbps.is_finite() && gbps > 0.0);
     }
-    stream.sync().unwrap();
 
-    let gemv_iters = 200usize;
-    let t0 = Instant::now();
-    for _ in 0..gemv_iters {
-        linear_quant_f16(
-            &cublas,
-            &w_dev,
-            GgmlType::Q4K,
-            &x1_dev,
-            &mut y1_dev,
-            &mut scratch,
-            1,
-            n_out,
-            k_in,
-            &stream,
-        )
-        .unwrap();
+    // 2. Q4_K GEMV 6656x6656 (M=1).
+    {
+        let n_out = 6656usize;
+        let k_in = 6656usize;
+        let gbps = bench_gemv_gbps(&stream, &cublas, GgmlType::Q4K, n_out, k_in, 200);
+        println!(
+            "[baku2 benchmark] Q4_K GEMV (n_out={n_out}, k_in={k_in}, M=1): {gbps:.1} GB/s"
+        );
+        assert!(gbps.is_finite() && gbps > 0.0);
     }
-    stream.sync().unwrap();
-    let gemv_secs = t0.elapsed().as_secs_f64();
-    let gemv_gbps = (w_bytes.len() as f64 * gemv_iters as f64) / gemv_secs / 1e9;
 
-    let gemm_iters = 30usize;
-    stream.sync().unwrap();
-    let t1 = Instant::now();
-    for _ in 0..gemm_iters {
-        linear_quant_f16(
-            &cublas,
-            &w_dev,
-            GgmlType::Q4K,
-            &x_dev,
-            &mut y_dev,
-            &mut scratch,
-            m,
-            n_out,
-            k_in,
-            &stream,
-        )
-        .unwrap();
+    // 3. Q6_K GEMV exact ffn_down shape 6656x19968 (M=1).
+    {
+        let n_out = 6656usize;
+        let k_in = 19968usize;
+        let gbps = bench_gemv_gbps(&stream, &cublas, GgmlType::Q6K, n_out, k_in, 100);
+        println!(
+            "[baku2 benchmark] Q6_K GEMV ffn_down (n_out={n_out}, k_in={k_in}, M=1): {gbps:.1} GB/s"
+        );
+        assert!(gbps.is_finite() && gbps > 0.0);
     }
-    stream.sync().unwrap();
-    let gemm_secs = t1.elapsed().as_secs_f64();
-    let gemm_flops = 2.0 * (m as f64) * (n_out as f64) * (k_in as f64);
-    let gemm_tflops = gemm_flops * gemm_iters as f64 / gemm_secs / 1e12;
 
-    println!(
-        "[baku2 benchmark] Q4_K GEMV (n_out={n_out}, k_in={k_in}): {gemv_gbps:.1} GB/s | Q4_K GEMM (M={m}, n_out={n_out}, k_in={k_in}): {gemm_tflops:.2} TFLOPS"
-    );
-    assert!(gemv_gbps > 0.0 && gemv_gbps.is_finite());
-    assert!(gemm_tflops > 0.0 && gemm_tflops.is_finite());
+    // 4. Q8_0 GEMV scaled lm_head shape 8192x6656 (M=1, <60 MiB weight).
+    {
+        let n_out = 8192usize;
+        let k_in = 6656usize;
+        let gbps = bench_gemv_gbps(&stream, &cublas, GgmlType::Q8_0, n_out, k_in, 100);
+        println!(
+            "[baku2 benchmark] Q8_0 GEMV lm_head-scaled (n_out={n_out}, k_in={k_in}, M=1): {gbps:.1} GB/s"
+        );
+        assert!(gbps.is_finite() && gbps > 0.0);
+    }
+
+    // 5. Fused FFN Gate+Up+SwiGLU (n_ff=8192, k_in=4096, M=1).
+    {
+        let n_ff = 8192usize;
+        let k_in = 4096usize;
+        let gate_len = GgmlType::Q4K.tensor_bytes(n_ff * k_in);
+        let up_len = GgmlType::Q4K.tensor_bytes(n_ff * k_in);
+        let gate_dev = DeviceBuf::from_slice(&vec![0x20u8; gate_len]).unwrap();
+        let up_dev = DeviceBuf::from_slice(&vec![0x20u8; up_len]).unwrap();
+        let x_dev = DeviceBuf::from_slice(&bytes_f16(&vec![0.125f32; k_in])).unwrap();
+        let mut out_dev = DeviceBuf::alloc(n_ff * 2).unwrap();
+        let mut gate_tmp = DeviceBuf::alloc(n_ff * 2).unwrap();
+        let mut up_tmp = DeviceBuf::alloc(n_ff * 2).unwrap();
+        let mut scratch = DeviceBuf::alloc(1 << 20).unwrap();
+
+        for _ in 0..3 {
+            ffn_gate_up_swiglu_quant_f16(
+                &cublas,
+                &gate_dev,
+                GgmlType::Q4K,
+                &up_dev,
+                GgmlType::Q4K,
+                &x_dev,
+                &mut out_dev,
+                Some(&mut gate_tmp),
+                Some(&mut up_tmp),
+                &mut scratch,
+                1,
+                n_ff,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+        }
+        stream.sync().unwrap();
+
+        let iters = 100usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            ffn_gate_up_swiglu_quant_f16(
+                &cublas,
+                &gate_dev,
+                GgmlType::Q4K,
+                &up_dev,
+                GgmlType::Q4K,
+                &x_dev,
+                &mut out_dev,
+                Some(&mut gate_tmp),
+                Some(&mut up_tmp),
+                &mut scratch,
+                1,
+                n_ff,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+        }
+        stream.sync().unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        let effective_gbps = ((gate_len + up_len) as f64 * iters as f64) / secs / 1e9;
+        println!(
+            "[baku2 benchmark] Fused FFN Gate+Up+SwiGLU (n_ff={n_ff}, k_in={k_in}, M=1): {effective_gbps:.1} GB/s effective"
+        );
+        assert!(effective_gbps.is_finite() && effective_gbps > 0.0);
+    }
+
+    // 6. Q4_K GEMM M=512, 4096x4096.
+    {
+        let n_out = 4096usize;
+        let k_in = 4096usize;
+        let m = 512usize;
+        let w_len = GgmlType::Q4K.tensor_bytes(n_out * k_in);
+        let w_dev = DeviceBuf::from_slice(&vec![0x20u8; w_len]).unwrap();
+        let x_host: Vec<f32> = (0..m * k_in)
+            .map(|i| ((i * 29 + 17) % 199) as f32 / 99.0 - 1.0)
+            .collect();
+        let x_dev = DeviceBuf::from_slice(&bytes_f16(&x_host)).unwrap();
+        let mut y_dev = DeviceBuf::alloc(m * n_out * 2).unwrap();
+        let mut scratch = DeviceBuf::alloc(64 << 20).unwrap();
+
+        for _ in 0..3 {
+            linear_quant_f16(
+                &cublas,
+                &w_dev,
+                GgmlType::Q4K,
+                &x_dev,
+                &mut y_dev,
+                &mut scratch,
+                m,
+                n_out,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+        }
+        stream.sync().unwrap();
+
+        let iters = 30usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            linear_quant_f16(
+                &cublas,
+                &w_dev,
+                GgmlType::Q4K,
+                &x_dev,
+                &mut y_dev,
+                &mut scratch,
+                m,
+                n_out,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+        }
+        stream.sync().unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        let flops = 2.0 * (m as f64) * (n_out as f64) * (k_in as f64);
+        let tflops = flops * iters as f64 / secs / 1e12;
+        println!(
+            "[baku2 benchmark] Q4_K GEMM (M={m}, n_out={n_out}, k_in={k_in}): {tflops:.2} TFLOPS"
+        );
+        assert!(tflops.is_finite() && tflops > 0.0);
+    }
+
+    // 7. GPU argmax correctness + latency at n_vocab=202048.
+    {
+        let n_vocab = 202_048usize;
+        let base: Vec<f32> = (0..n_vocab)
+            .map(|i| -0.5 - (((i * 2_654_435_761usize) & 1023) as f32) / 2048.0)
+            .collect();
+        let mut out_dev = DeviceBuf::alloc(4).unwrap();
+
+        for &target in &[0usize, 123_456usize, n_vocab - 1] {
+            let mut host = base.clone();
+            host[target] = 3.25;
+            let logits_dev = DeviceBuf::from_slice(&bytes_f32(&host)).unwrap();
+            argmax_f32(&logits_dev, n_vocab, &mut out_dev, &stream).unwrap();
+            let bytes = read_bytes(&out_dev, &stream, 4);
+            let id = i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(id as usize, target, "argmax mismatch for target {target}");
+        }
+
+        // Ties must resolve to the lowest token index.
+        {
+            let mut host = base.clone();
+            host[100] = 9.0;
+            host[5000] = 9.0;
+            let logits_dev = DeviceBuf::from_slice(&bytes_f32(&host)).unwrap();
+            argmax_f32(&logits_dev, n_vocab, &mut out_dev, &stream).unwrap();
+            let bytes = read_bytes(&out_dev, &stream, 4);
+            let id = i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(id, 100, "argmax tie should select lowest index");
+        }
+
+        let mut host = base;
+        host[200_123] = 5.0;
+        let logits_dev = DeviceBuf::from_slice(&bytes_f32(&host)).unwrap();
+        for _ in 0..20 {
+            argmax_f32(&logits_dev, n_vocab, &mut out_dev, &stream).unwrap();
+        }
+        stream.sync().unwrap();
+
+        let iters = 2000usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            argmax_f32(&logits_dev, n_vocab, &mut out_dev, &stream).unwrap();
+        }
+        stream.sync().unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        let latency_us = secs / iters as f64 * 1e6;
+        let bytes = read_bytes(&out_dev, &stream, 4);
+        let id = i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        assert_eq!(id, 200_123);
+        println!(
+            "[baku2 benchmark] argmax_f32 (n_vocab={n_vocab}): {latency_us:.2} us/call"
+        );
+        assert!(
+            latency_us.is_finite() && latency_us > 0.0 && latency_us < 1000.0,
+            "unexpected argmax latency {latency_us} us"
+        );
+    }
 }
 
 // Keep bytemuck referenced explicitly in case the CUDA build lacks the feature

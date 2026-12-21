@@ -225,7 +225,8 @@ __global__ void qk_norm_rope_kv_write_f16_kernel(
         const int kh = h;
         const bool write_ok = is_swa != 0 || (max_ctx > 0 && pos >= 0 && pos < max_ctx);
         if (write_ok) {
-            const size_t slot = (is_swa != 0) ? static_cast<size_t>(pos % swa_window)
+            const int ring_cap = (max_ctx > swa_window) ? max_ctx : swa_window;
+            const size_t slot = (is_swa != 0) ? static_cast<size_t>(pos % ring_cap)
                                               : static_cast<size_t>(pos);
             float vv = 0.0f;
             if (v != nullptr) {
@@ -540,6 +541,147 @@ int baku2_logit_scale_softcap_f32(
     logit_scale_softcap_kernel<<<blocks, kElemBlock, 0,
                                  reinterpret_cast<cudaStream_t>(stream)>>>(
         logits, n, scale, softcap);
+    return static_cast<int>(cudaGetLastError());
+}
+
+}  // extern "C"
+
+// ===========================================================================
+// GPU argmax over logits[n_vocab] -> *out_token_dev
+// ---------------------------------------------------------------------------
+// Two-stage block/warp reduction. Intermediate per-block maxima live in
+// static device globals (zero runtime cudaMalloc, safe for CUDA Graph capture).
+// ===========================================================================
+
+namespace {
+
+constexpr int kArgmaxBlockThreads = 256;
+constexpr int kArgmaxWarps = kArgmaxBlockThreads / 32;
+constexpr int kArgmaxMaxBlocks = 256;
+constexpr int kArgmaxIdxMax = 2147483647;
+
+__device__ float g_baku2_argmax_val[kArgmaxMaxBlocks];
+__device__ int32_t g_baku2_argmax_idx[kArgmaxMaxBlocks];
+
+__device__ __forceinline__ void baku2_argmax_warp_reduce(float& val, int& idx) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float other_val = __shfl_down_sync(0xffffffffu, val, off);
+        const int other_idx = __shfl_down_sync(0xffffffffu, idx, off);
+        if (other_val > val || (other_val == val && other_idx < idx)) {
+            val = other_val;
+            idx = other_idx;
+        }
+    }
+}
+
+__global__ void baku2_argmax_stage1_kernel(
+    const float* __restrict__ logits,
+    int n_vocab,
+    int elems_per_block) {
+    __shared__ float sh_val[kArgmaxWarps];
+    __shared__ int sh_idx[kArgmaxWarps];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int block_start = static_cast<int>(blockIdx.x) * elems_per_block;
+    int block_end = block_start + elems_per_block;
+    if (block_end > n_vocab) block_end = n_vocab;
+
+    float best_val = -INFINITY;
+    int best_idx = kArgmaxIdxMax;
+    for (int i = block_start + tid; i < block_end; i += kArgmaxBlockThreads) {
+        const float v = logits[i];
+        if (v > best_val || (v == best_val && i < best_idx)) {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+
+    baku2_argmax_warp_reduce(best_val, best_idx);
+    if (lane == 0) {
+        sh_val[warp] = best_val;
+        sh_idx[warp] = best_idx;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        best_val = (lane < kArgmaxWarps) ? sh_val[lane] : -INFINITY;
+        best_idx = (lane < kArgmaxWarps) ? sh_idx[lane] : kArgmaxIdxMax;
+        baku2_argmax_warp_reduce(best_val, best_idx);
+        if (lane == 0) {
+            g_baku2_argmax_val[blockIdx.x] = best_val;
+            g_baku2_argmax_idx[blockIdx.x] = best_idx;
+        }
+    }
+}
+
+__global__ void baku2_argmax_stage2_kernel(
+    int num_blocks,
+    int32_t* __restrict__ out_token_dev) {
+    __shared__ float sh_val[kArgmaxWarps];
+    __shared__ int sh_idx[kArgmaxWarps];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    float best_val = -INFINITY;
+    int best_idx = kArgmaxIdxMax;
+    for (int i = tid; i < num_blocks; i += kArgmaxBlockThreads) {
+        const float v = g_baku2_argmax_val[i];
+        const int idx = g_baku2_argmax_idx[i];
+        if (v > best_val || (v == best_val && idx < best_idx)) {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+
+    baku2_argmax_warp_reduce(best_val, best_idx);
+    if (lane == 0) {
+        sh_val[warp] = best_val;
+        sh_idx[warp] = best_idx;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        best_val = (lane < kArgmaxWarps) ? sh_val[lane] : -INFINITY;
+        best_idx = (lane < kArgmaxWarps) ? sh_idx[lane] : kArgmaxIdxMax;
+        baku2_argmax_warp_reduce(best_val, best_idx);
+        if (lane == 0) {
+            *out_token_dev = static_cast<int32_t>(best_idx);
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+int baku2_argmax_f32(
+    const float* logits,
+    int n_vocab,
+    int32_t* out_token_dev,
+    void* stream) {
+    if (n_vocab <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    if (logits == nullptr || out_token_dev == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    int num_blocks = (n_vocab + 511) / 512;
+    if (num_blocks < 1) num_blocks = 1;
+    if (num_blocks > kArgmaxMaxBlocks) num_blocks = kArgmaxMaxBlocks;
+    const int elems_per_block = (n_vocab + num_blocks - 1) / num_blocks;
+
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    baku2_argmax_stage1_kernel<<<num_blocks, kArgmaxBlockThreads, 0, s>>>(
+        logits, n_vocab, elems_per_block);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    baku2_argmax_stage2_kernel<<<1, kArgmaxBlockThreads, 0, s>>>(
+        num_blocks, out_token_dev);
     return static_cast<int>(cudaGetLastError());
 }
 

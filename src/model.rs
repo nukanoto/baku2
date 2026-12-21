@@ -3,10 +3,10 @@
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::cuda_ffi::{
-    attention_f16, copy_d2d, embed_lookup_q8_0, gate_sigmoid_mul_f16, linear_quant_f16,
-    linear_quant_f32, logit_scale_softcap_f32, qk_norm_rope_kv_write_f16,
-    residual_add_rms_norm_f16, rms_norm_f16, swiglu_f16, CublasHandle, CudaGraph, CudaStream,
-    DeviceBuf,
+    argmax_f32, attention_f16, copy_d2d, embed_lookup_q8_0, ffn_gate_up_swiglu_quant_f16,
+    gate_sigmoid_mul_f16, linear_quant_f16, linear_quant_f32, logit_scale_softcap_f32,
+    qk_norm_rope_kv_write_f16, residual_add_rms_norm_f16, rms_norm_f16, CublasHandle, CudaGraph,
+    CudaStream, DeviceBuf,
 };
 use crate::gguf::GgufFile;
 use crate::kv_cache::HybridKvCache;
@@ -166,6 +166,7 @@ pub struct MuseGlimmerModel {
     last_hidden: DeviceBuf,
     last_normed: DeviceBuf,
     logits: DeviceBuf,
+    argmax_token: DeviceBuf,
 
     current_pos: usize,
     use_cuda_graph: bool,
@@ -370,6 +371,10 @@ impl MuseGlimmerModel {
         let last_hidden = alloc_u16(n_embd, "last_hidden")?;
         let last_normed = alloc_u16(n_embd, "last_normed")?;
         let logits = alloc_bytes(n_vocab, 4, "logits")?;
+        let argmax_token = DeviceBuf::alloc(4).context("allocating argmax output")?;
+        // CUDA Graph capture is safe for even layer counts because the hidden
+        // buffer swap parity returns to the same buffer pointers each pass.
+        let default_use_cuda_graph = cfg.n_layer % 2 == 0;
 
         Ok(Self {
             cfg,
@@ -402,8 +407,9 @@ impl MuseGlimmerModel {
             last_hidden,
             last_normed,
             logits,
+            argmax_token,
             current_pos: 0,
-            use_cuda_graph: false,
+            use_cuda_graph: default_use_cuda_graph,
             graph: CudaGraph::new(),
         })
     }
@@ -420,10 +426,22 @@ impl MuseGlimmerModel {
         self.kv_cache.vram_bytes()
     }
 
-    /// Enable single-token CUDA Graph capture/replay for [`Self::decode_token`].
-    /// Requires an even layer count (Muse Glimmer 1.5 has 52 layers).
+    /// Enable single-token CUDA Graph capture/replay for [`Self::decode_token`]
+    /// and [`Self::decode_token_greedy`]. Enabled by default on even-layer
+    /// models (Muse Glimmer 1.5 has 52 layers); requires an even layer count so
+    /// the alternating hidden buffers return to the same pointers each pass.
     pub fn set_use_cuda_graph(&mut self, enabled: bool) {
         self.use_cuda_graph = enabled && self.cfg.n_layer % 2 == 0;
+    }
+
+    /// Whether single-token CUDA Graph capture/replay is currently enabled.
+    pub fn cuda_graph_enabled(&self) -> bool {
+        self.use_cuda_graph
+    }
+
+    /// Whether a decode graph has already been captured.
+    pub fn cuda_graph_captured(&self) -> bool {
+        self.graph.is_captured()
     }
 
     /// Reset all KV cache buffers and sequence position tracking.
@@ -477,17 +495,19 @@ impl MuseGlimmerModel {
         ensure!(u > 0 && u <= UBATCH_MAX, "invalid chunk size {u}");
 
         // 1. Embedding lookup, then unweighted embedding RMS norm (eps=1e-5).
+        // The normed residual lives in `self.x`; the initial per-layer
+        // attention pre-norm (layer 0) is computed once here.
         embed_lookup_q8_0(
             &self.tok_embd,
             &self.token_ids,
-            &mut self.attn_inp,
+            &mut self.x_next,
             u,
             n_embd,
             &self.stream,
         )
         .context("embedding lookup")?;
         rms_norm_f16(
-            &self.attn_inp,
+            &self.x_next,
             None,
             &mut self.x,
             u,
@@ -496,21 +516,25 @@ impl MuseGlimmerModel {
             &self.stream,
         )
         .context("unweighted embd_norm")?;
-
-        for il in 0..self.cfg.n_layer {
-            let is_swa = self.cfg.is_swa(il);
-
-            // 2. Attention pre-norm (eps=1e-5).
+        if self.cfg.n_layer > 0 {
             rms_norm_f16(
                 &self.x,
-                Some(&self.layers[il].attn_norm),
+                Some(&self.layers[0].attn_norm),
                 &mut self.attn_inp,
                 u,
                 n_embd,
                 rms_eps,
                 &self.stream,
             )
-            .with_context(|| format!("layer {il}: attn_norm"))?;
+            .context("layer 0: attn_norm")?;
+        }
+
+        for il in 0..self.cfg.n_layer {
+            let is_swa = self.cfg.is_swa(il);
+
+            // 2. `attn_inp` already holds rms_norm(x, layers[il].attn_norm)
+            // from the previous layer's fused post-FFN residual kernel (or
+            // the pre-loop norm above for layer 0).
 
             // Q/K/V projections.
             linear_quant_f16(
@@ -558,6 +582,7 @@ impl MuseGlimmerModel {
                 let layer_w = &self.layers[il];
                 let cache = self.kv_cache.layer_mut(il);
                 let kv_is_q4_1 = cache.is_q4_1();
+                let ring_or_max = if is_swa { cache.capacity } else { max_ctx };
                 qk_norm_rope_kv_write_f16(
                     &mut self.q,
                     &mut self.k,
@@ -576,7 +601,7 @@ impl MuseGlimmerModel {
                     head_dim,
                     is_swa,
                     swa_window,
-                    max_ctx,
+                    ring_or_max,
                     rope_theta,
                     rms_eps,
                     &self.stream,
@@ -588,6 +613,7 @@ impl MuseGlimmerModel {
             {
                 let cache = self.kv_cache.layer(il);
                 let kv_is_q4_1 = cache.is_q4_1();
+                let ring_or_max = if is_swa { cache.capacity } else { max_ctx };
                 attention_f16(
                     &self.q,
                     cache.k_f16.as_ref(),
@@ -603,7 +629,7 @@ impl MuseGlimmerModel {
                     head_dim,
                     is_swa,
                     swa_window,
-                    max_ctx,
+                    ring_or_max,
                     attn_scale,
                     &self.stream,
                 )
@@ -662,41 +688,26 @@ impl MuseGlimmerModel {
             )
             .with_context(|| format!("layer {il}: post_attention residual+norm"))?;
 
-            // FFN gate/up projections, SwiGLU, down projection.
-            linear_quant_f16(
+            // Fused FFN gate + up quantized linear + SwiGLU (subagent A
+            // dual-GEMV+SwiGLU for M <= 8, prefill GEMM path for M > 8), then
+            // down projection.
+            ffn_gate_up_swiglu_quant_f16(
                 &self.cublas,
                 &self.layers[il].ffn_gate,
                 self.layers[il].ffn_gate_dtype,
-                &self.ffn_normed,
-                &mut self.ffn_gate,
-                &mut self.scratch,
-                u,
-                n_ff,
-                n_embd,
-                &self.stream,
-            )
-            .with_context(|| format!("layer {il}: ffn_gate"))?;
-            linear_quant_f16(
-                &self.cublas,
                 &self.layers[il].ffn_up,
                 self.layers[il].ffn_up_dtype,
                 &self.ffn_normed,
-                &mut self.ffn_up,
+                &mut self.ffn_act,
+                Some(&mut self.ffn_gate),
+                Some(&mut self.ffn_up),
                 &mut self.scratch,
                 u,
                 n_ff,
                 n_embd,
                 &self.stream,
             )
-            .with_context(|| format!("layer {il}: ffn_up"))?;
-            swiglu_f16(
-                &self.ffn_gate,
-                &self.ffn_up,
-                &mut self.ffn_act,
-                u * n_ff,
-                &self.stream,
-            )
-            .with_context(|| format!("layer {il}: swiglu"))?;
+            .with_context(|| format!("layer {il}: ffn_gate_up_swiglu"))?;
             linear_quant_f16(
                 &self.cublas,
                 &self.layers[il].ffn_down,
@@ -711,21 +722,59 @@ impl MuseGlimmerModel {
             )
             .with_context(|| format!("layer {il}: ffn_down"))?;
 
-            // Fused post_ffw_norm (eps=1e-8) + residual -> next x.
-            residual_add_rms_norm_f16(
-                &self.ffn_inp,
-                &self.proj,
-                &self.layers[il].post_ffw_norm,
-                post_eps,
-                None,
-                0.0,
-                &mut self.x_next,
-                None,
-                u,
-                n_embd,
-                &self.stream,
-            )
-            .with_context(|| format!("layer {il}: post_ffw residual+norm"))?;
+            // Fused post_ffw_norm (eps=1e-8) + residual, fused with the next
+            // RMSNorm so each layer needs no separate attention pre-norm:
+            //  * non-final layers: next_norm = layers[il+1].attn_norm -> attn_inp
+            //  * final layer with a single token (decode): next_norm =
+            //    output_norm -> last_normed (skips copy_d2d + output_norm!)
+            //  * final prefill layer: no next norm; the last token is extracted
+            //    and output-normed below.
+            if il + 1 < self.cfg.n_layer {
+                residual_add_rms_norm_f16(
+                    &self.ffn_inp,
+                    &self.proj,
+                    &self.layers[il].post_ffw_norm,
+                    post_eps,
+                    Some(&self.layers[il + 1].attn_norm),
+                    rms_eps,
+                    &mut self.x_next,
+                    Some(&mut self.attn_inp),
+                    u,
+                    n_embd,
+                    &self.stream,
+                )
+                .with_context(|| format!("layer {il}: post_ffw residual+next_attn_norm"))?;
+            } else if u == 1 && compute_logits {
+                residual_add_rms_norm_f16(
+                    &self.ffn_inp,
+                    &self.proj,
+                    &self.layers[il].post_ffw_norm,
+                    post_eps,
+                    Some(&self.output_norm),
+                    rms_eps,
+                    &mut self.x_next,
+                    Some(&mut self.last_normed),
+                    u,
+                    n_embd,
+                    &self.stream,
+                )
+                .with_context(|| format!("layer {il}: post_ffw residual+output_norm"))?;
+            } else {
+                residual_add_rms_norm_f16(
+                    &self.ffn_inp,
+                    &self.proj,
+                    &self.layers[il].post_ffw_norm,
+                    post_eps,
+                    None,
+                    0.0,
+                    &mut self.x_next,
+                    None,
+                    u,
+                    n_embd,
+                    &self.stream,
+                )
+                .with_context(|| format!("layer {il}: post_ffw residual+norm"))?;
+            }
 
             // Alternate hidden buffers between layers. For every even layer
             // count (4, 52, ...) `self.x` ends up pointing at the same buffer
@@ -736,27 +785,31 @@ impl MuseGlimmerModel {
 
         if compute_logits {
             // 3. Final output_norm (eps=1e-5) on the last token only, LM head.
-            let row_bytes = n_embd * 2;
-            let last_row_offset = (u - 1) * row_bytes;
-            copy_d2d(
-                &mut self.last_hidden,
-                0,
-                &self.x,
-                last_row_offset,
-                row_bytes,
-                &self.stream,
-            )
-            .context("copy last hidden row")?;
-            rms_norm_f16(
-                &self.last_hidden,
-                Some(&self.output_norm),
-                &mut self.last_normed,
-                1,
-                n_embd,
-                rms_eps,
-                &self.stream,
-            )
-            .context("output_norm")?;
+            // For single-token decode the final residual kernel above already
+            // produced `last_normed`, eliminating copy_d2d + output_norm.
+            if u > 1 {
+                let row_bytes = n_embd * 2;
+                let last_row_offset = (u - 1) * row_bytes;
+                copy_d2d(
+                    &mut self.last_hidden,
+                    0,
+                    &self.x,
+                    last_row_offset,
+                    row_bytes,
+                    &self.stream,
+                )
+                .context("copy last hidden row")?;
+                rms_norm_f16(
+                    &self.last_hidden,
+                    Some(&self.output_norm),
+                    &mut self.last_normed,
+                    1,
+                    n_embd,
+                    rms_eps,
+                    &self.stream,
+                )
+                .context("output_norm")?;
+            }
             linear_quant_f32(
                 &self.cublas,
                 &self.output_weight,
@@ -787,8 +840,9 @@ impl MuseGlimmerModel {
 
     fn read_logits(&self) -> Result<Vec<f32>> {
         let n_vocab = self.cfg.n_vocab;
-        self.stream.sync()?;
         let mut bytes = vec![0u8; n_vocab * 4];
+        // Queue the D2H copy on the same stream after the forward kernels and
+        // synchronize once; stream order guarantees the bytes are ready.
         self.logits.copy_to_host_on(&mut bytes, self.stream.raw())?;
         self.stream.sync()?;
         let mut out = Vec::with_capacity(n_vocab);
@@ -796,6 +850,52 @@ impl MuseGlimmerModel {
             out.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         Ok(out)
+    }
+
+    /// Read the 4-byte GPU argmax result (single D2H copy + one stream sync).
+    fn read_token_id(&self) -> Result<u32> {
+        let mut bytes = [0u8; 4];
+        self.argmax_token
+            .copy_to_host_on(&mut bytes, self.stream.raw())?;
+        self.stream.sync()?;
+        let id = i32::from_ne_bytes(bytes);
+        ensure!(
+            id >= 0 && (id as usize) < self.cfg.n_vocab,
+            "GPU argmax returned invalid token id {id}"
+        );
+        Ok(id as u32)
+    }
+
+    /// Run a single-token decode step (forward + logit softcap, plus argmax
+    /// inside the graph so both decode APIs share the same captured graph).
+    fn run_decode_forward(&mut self) -> Result<()> {
+        if self.use_cuda_graph {
+            if !self.graph.is_captured() {
+                self.graph.begin_capture(&self.stream)?;
+                // Capture forward pass + GPU argmax together so the single
+                // graph supports both logits and greedy decode; token_ids and
+                // positions are read from device buffers updated before launch.
+                let capture_res = self.forward_core(1, true).and_then(|_| {
+                    argmax_f32(
+                        &self.logits,
+                        self.cfg.n_vocab,
+                        &mut self.argmax_token,
+                        &self.stream,
+                    )
+                });
+                if let Err(err) = capture_res {
+                    // Attempt to end capture so the stream is left in a valid
+                    // state; propagate the original error.
+                    let _ = self.graph.end_capture(&self.stream);
+                    return Err(err);
+                }
+                self.graph.end_capture(&self.stream)?;
+            }
+            self.graph.launch(&self.stream)?;
+        } else {
+            self.forward_core(1, true)?;
+        }
+        Ok(())
     }
 
     /// Prefill `tokens` starting from the model's current sequence position
@@ -820,6 +920,17 @@ impl MuseGlimmerModel {
         );
         let has_swa = (0..self.cfg.n_layer).any(|il| self.cfg.is_swa(il));
         let swa_window = self.cfg.swa_window.max(1);
+        // Safe chunk size when SWA ring buffer has headroom `ring_cap - swa_window + 1`.
+        let swa_safe_chunk = if has_swa {
+            let ring_cap = (0..self.cfg.n_layer)
+                .filter(|&il| self.cfg.is_swa(il))
+                .map(|il| self.kv_cache.layer(il).capacity)
+                .min()
+                .unwrap_or(swa_window);
+            (ring_cap.saturating_sub(swa_window) + 1).max(1)
+        } else {
+            UBATCH_MAX
+        };
 
         let mut offset = 0usize;
         let mut last_logits: Option<Vec<f32>> = None;
@@ -830,9 +941,9 @@ impl MuseGlimmerModel {
             let mut chunk = remaining.min(UBATCH_MAX);
             if has_swa {
                 if pos < swa_window {
-                    chunk = chunk.min(swa_window - pos);
+                    chunk = chunk.min((swa_window - pos).max(swa_safe_chunk));
                 } else {
-                    chunk = 1;
+                    chunk = chunk.min(swa_safe_chunk);
                 }
             }
             chunk = chunk.max(1);
@@ -862,25 +973,34 @@ impl MuseGlimmerModel {
             self.cfg.max_ctx
         );
         self.upload_token_and_positions(&[token], &[pos])?;
-
-        if self.use_cuda_graph {
-            if !self.graph.is_captured() {
-                self.graph.begin_capture(&self.stream)?;
-                let capture_res = self.forward_core(1, true);
-                if let Err(err) = capture_res {
-                    // Attempt to end capture so the stream is left in a valid
-                    // state; propagate the original error.
-                    let _ = self.graph.end_capture(&self.stream);
-                    return Err(err);
-                }
-                self.graph.end_capture(&self.stream)?;
-            }
-            self.graph.launch(&self.stream)?;
-        } else {
-            self.forward_core(1, true)?;
-        }
+        self.run_decode_forward()?;
         self.current_pos = pos + 1;
         self.read_logits()
+    }
+
+    /// Greedy single-token decode: runs the same forward/graph as
+    /// [`Self::decode_token`], computes argmax on the GPU, and copies only 4
+    /// bytes back to the host instead of the full vocabulary logits.
+    pub fn decode_token_greedy(&mut self, token: u32, pos: usize) -> Result<u32> {
+        ensure!(
+            pos < self.cfg.max_ctx,
+            "decode position {pos} exceeds max_ctx {}",
+            self.cfg.max_ctx
+        );
+        self.upload_token_and_positions(&[token], &[pos])?;
+        if self.use_cuda_graph {
+            self.run_decode_forward()?;
+        } else {
+            self.forward_core(1, true)?;
+            argmax_f32(
+                &self.logits,
+                self.cfg.n_vocab,
+                &mut self.argmax_token,
+                &self.stream,
+            )?;
+        }
+        self.current_pos = pos + 1;
+        self.read_token_id()
     }
 
     /// Byte sizes of the reusable workspaces and KV cache (for test/VRAM
@@ -908,6 +1028,7 @@ impl MuseGlimmerModel {
             &self.last_hidden,
             &self.last_normed,
             &self.logits,
+            &self.argmax_token,
         ] {
             total += buf.bytes();
         }

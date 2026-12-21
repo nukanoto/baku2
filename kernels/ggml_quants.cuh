@@ -40,7 +40,13 @@ struct block_q8_0 {
 struct block_q4_1 {
     uint16_t d;          // fp16 scale
     uint16_t m;          // fp16 min
-    uint8_t qs[16];      // 4-bit quants (low nibble / high nibble)
+    uint8_t qs[16];      // 4-bit quants (low half / high half nibbles)
+};
+
+struct block_q8_1 {
+    uint16_t d;          // fp16 delta = amax / 127
+    uint16_t s;          // fp16 d * sum(qs)
+    int8_t qs[32];       // 8-bit quants
 };
 
 #pragma pack(pop)
@@ -49,6 +55,7 @@ static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be 144 bytes");
 static_assert(sizeof(block_q6_K) == 210, "block_q6_K must be 210 bytes");
 static_assert(sizeof(block_q8_0) == 34, "block_q8_0 must be 34 bytes");
 static_assert(sizeof(block_q4_1) == 20, "block_q4_1 must be 20 bytes");
+static_assert(sizeof(block_q8_1) == 36, "block_q8_1 must be 36 bytes");
 
 // ---------------------------------------------------------------------------
 // fp16 <-> fp32 bit-pattern helpers (buffers are passed as uint16_t*)

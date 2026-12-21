@@ -100,6 +100,31 @@ mod raw {
             stream: *mut c_void,
         ) -> i32;
 
+        pub fn baku2_ffn_gate_up_swiglu_quant_f16(
+            cublas_handle: *mut c_void,
+            w_gate: *const c_void,
+            gate_dtype: i32,
+            w_up: *const c_void,
+            up_dtype: i32,
+            x_f16: *const u16,
+            out_f16: *mut u16,
+            gate_tmp_f16: *mut u16,
+            up_tmp_f16: *mut u16,
+            scratch_f16: *mut u16,
+            scratch_bytes: usize,
+            m: i32,
+            n_ff: i32,
+            k_in: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_argmax_f32(
+            logits: *const f32,
+            n_vocab: i32,
+            out_token_dev: *mut i32,
+            stream: *mut c_void,
+        ) -> i32;
+
         pub fn baku2_rms_norm_f16(
             x: *const u16,
             weight_or_null: *const f32,
@@ -337,6 +362,35 @@ mod raw {
             m: i32,
             n_out: i32,
             k_in: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_ffn_gate_up_swiglu_quant_f16(
+            cublas_handle: *mut c_void,
+            w_gate: *const c_void,
+            gate_dtype: i32,
+            w_up: *const c_void,
+            up_dtype: i32,
+            x_f16: *const u16,
+            out_f16: *mut u16,
+            gate_tmp_f16: *mut u16,
+            up_tmp_f16: *mut u16,
+            scratch_f16: *mut u16,
+            scratch_bytes: usize,
+            m: i32,
+            n_ff: i32,
+            k_in: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_argmax_f32(
+            logits: *const f32,
+            n_vocab: i32,
+            out_token_dev: *mut i32,
             stream: *mut c_void,
         ) -> i32 {
             NO_CUDA
@@ -1133,6 +1187,74 @@ pub fn attention_f16(
             swa_window_i,
             max_ctx_i,
             attn_scale,
+            stream.raw(),
+        )
+    })
+}
+
+/// Fused FFN gate + up quantized linear + SwiGLU:
+/// `out_f16[m, n_ff] = silu(x @ w_gate^T) * (x @ w_up^T)`.
+#[allow(clippy::too_many_arguments)]
+pub fn ffn_gate_up_swiglu_quant_f16(
+    cublas_handle: &CublasHandle,
+    w_gate: &DeviceBuf,
+    gate_dtype: GgmlType,
+    w_up: &DeviceBuf,
+    up_dtype: GgmlType,
+    x_f16: &DeviceBuf,
+    out_f16: &mut DeviceBuf,
+    gate_tmp_f16: Option<&mut DeviceBuf>,
+    up_tmp_f16: Option<&mut DeviceBuf>,
+    scratch_f16: &mut DeviceBuf,
+    m: usize,
+    n_ff: usize,
+    k_in: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let m_i = as_i32(m, "m")?;
+    let n_ff_i = as_i32(n_ff, "n_ff")?;
+    let k_in_i = as_i32(k_in, "k_in")?;
+    let gate_tmp_ptr = gate_tmp_f16
+        .map(|b| b.as_ptr() as *mut u16)
+        .unwrap_or(null_mut());
+    let up_tmp_ptr = up_tmp_f16
+        .map(|b| b.as_ptr() as *mut u16)
+        .unwrap_or(null_mut());
+    check(unsafe {
+        raw::baku2_ffn_gate_up_swiglu_quant_f16(
+            cublas_handle.raw(),
+            w_gate.as_ptr(),
+            gate_dtype as i32,
+            w_up.as_ptr(),
+            up_dtype as i32,
+            x_f16.as_ptr() as *const u16,
+            out_f16.as_mut_ptr() as *mut u16,
+            gate_tmp_ptr,
+            up_tmp_ptr,
+            scratch_f16.as_mut_ptr() as *mut u16,
+            scratch_f16.bytes(),
+            m_i,
+            n_ff_i,
+            k_in_i,
+            stream.raw(),
+        )
+    })
+}
+
+/// GPU argmax over `logits[n_vocab]`; writes the winning token id (i32) into
+/// `out_token_dev`.
+pub fn argmax_f32(
+    logits: &DeviceBuf,
+    n_vocab: usize,
+    out_token_dev: &mut DeviceBuf,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_vocab_i = as_i32(n_vocab, "n_vocab")?;
+    check(unsafe {
+        raw::baku2_argmax_f32(
+            logits.as_ptr() as *const f32,
+            n_vocab_i,
+            out_token_dev.as_mut_ptr() as *mut i32,
             stream.raw(),
         )
     })

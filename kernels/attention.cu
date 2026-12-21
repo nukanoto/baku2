@@ -86,8 +86,9 @@ __global__ void attention_warp_kernel(
     const int blocks_per_head = head_dim >> 5;
 
     if (start <= end) {
+        const int ring_cap = (max_ctx > swa_window) ? max_ctx : swa_window;
         int kpos = start;
-        int slot = IS_SWA ? (kpos % swa_window) : kpos;
+        int slot = IS_SWA ? (kpos % ring_cap) : kpos;
         for (; kpos <= end; ++kpos) {
             float score = 0.0f;
             float vv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -156,7 +157,7 @@ __global__ void attention_warp_kernel(
             }
 
             if constexpr (IS_SWA) {
-                if (++slot >= swa_window) slot = 0;
+                if (++slot >= ring_cap) slot = 0;
             } else {
                 ++slot;
             }
@@ -240,10 +241,11 @@ __global__ void attention_decode_partial_kernel(
     const int blocks_per_head = head_dim >> 5;
 
     if (wstart <= wend && wstart <= end && wend >= start) {
+        const int ring_cap = (max_ctx > swa_window) ? max_ctx : swa_window;
         const int ws = max(wstart, start);
         const int we = min(wend, end);
         int kpos = ws;
-        int slot = IS_SWA ? (kpos % swa_window) : kpos;
+        int slot = IS_SWA ? (kpos % ring_cap) : kpos;
         for (; kpos <= we; ++kpos) {
             float score = 0.0f;
             float vv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -310,7 +312,7 @@ __global__ void attention_decode_partial_kernel(
             }
 
             if constexpr (IS_SWA) {
-                if (++slot >= swa_window) slot = 0;
+                if (++slot >= ring_cap) slot = 0;
             } else {
                 ++slot;
             }

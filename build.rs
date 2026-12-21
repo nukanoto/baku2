@@ -35,11 +35,13 @@ fn main() {
 
     let kernel_files = [
         "kernels/baku2_cuda.h",
+        "kernels/dflash2_cuda.h",
         "kernels/ggml_quants.cuh",
         "kernels/runtime.cu",
         "kernels/quant_gemm.cu",
         "kernels/ops.cu",
         "kernels/attention.cu",
+        "kernels/dflash2.cu",
     ];
     for f in kernel_files {
         println!("cargo:rerun-if-changed={f}");
@@ -51,7 +53,7 @@ fn main() {
         return;
     };
 
-    let cu_sources = ["runtime", "quant_gemm", "ops", "attention"];
+    let cu_sources = ["runtime", "quant_gemm", "ops", "attention", "dflash2"];
     let mut objects = Vec::new();
 
     for name in cu_sources {
@@ -61,6 +63,7 @@ fn main() {
             .arg("-arch=sm_86")
             .arg("-O3")
             .arg("--use_fast_math")
+            .arg("--extra-device-vectorization")
             .arg("-std=c++17")
             .arg("-Xcompiler")
             .arg("-fPIC")

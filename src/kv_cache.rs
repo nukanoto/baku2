@@ -36,7 +36,11 @@ pub struct LayerKvCache {
 
 impl LayerKvCache {
     fn new_swa(cfg: &ModelConfig) -> Result<Self> {
-        let capacity = cfg.swa_window.max(1);
+        // Extra ring headroom allows full multi-token prefill chunks (up to
+        // min(512, max_ctx)) past `swa_window` without overwriting keys still
+        // needed by earlier queries in the same chunk.
+        let extra = cfg.max_ctx.min(512);
+        let capacity = (cfg.swa_window.max(1) + extra).min(cfg.max_ctx.max(cfg.swa_window.max(1)));
         let bytes = capacity
             .checked_mul(cfg.n_head_kv)
             .and_then(|v| v.checked_mul(cfg.head_dim))
