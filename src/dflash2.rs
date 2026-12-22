@@ -7,11 +7,11 @@
 //! * **Encoder / injection** (`inject_target_features`): concatenates the five
 //!   target-layer feature buffers `[token, 5 * n_embd]` -> `fc` (Q4_K) ->
 //!   `enc.output_norm` (RMSNorm eps=1e-5) -> per-drafter-layer K/V projection
-//!   -> per-head K RMSNorm + NORM RoPE -> writes into each layer's FP16 SWA
+//!   -> per-head K RMSNorm + NEOX RoPE -> writes into each layer's FP16 SWA
 //!   context ring buffer at slot `pos % swa_window`.
 //! * **Draft block decode** (`draft_tokens`): embeds `[anchor, MASK, ...]` with
 //!   the target model's shared Q8_0 token embeddings, runs the 5 drafter layers
-//!   (RMSNorm -> dynamic 2-tap conv -> Q/K/V -> QK-norm + NORM RoPE ->
+//!   (RMSNorm -> dynamic 2-tap conv -> Q/K/V -> QK-norm + NEOX RoPE ->
 //!   non-causal SWA GQA attention -> output projection -> dynamic conv ->
 //!   residual -> FFN SwiGLU with dynamic convs -> residual), applies the
 //!   drafter `output_norm`, projects through the target's shared LM head, and
@@ -28,7 +28,8 @@ use std::ptr::null_mut;
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::cuda_ffi::{
-    self, logit_scale_softcap_f32, rms_norm_f16, swiglu_f16, CublasHandle, CudaStream, DeviceBuf,
+    self, ffn_gate_up_swiglu_quant_f16, logit_scale_softcap_f32, rms_norm_f16, CublasHandle,
+    CudaStream, DeviceBuf,
 };
 use crate::gguf::{GgufFile, MetadataValue};
 use crate::types::GgmlType;
@@ -395,10 +396,13 @@ fn alloc_i32(elems: usize, what: &str) -> Result<DeviceBuf> {
     DeviceBuf::alloc(bytes).with_context(|| format!("allocating {what} ({bytes} bytes)"))
 }
 
-fn upload_i32(buf: &mut DeviceBuf, data: &[i32], stream: &CudaStream) -> Result<()> {
+fn copy_i32_to_device(
+    buf: &mut DeviceBuf,
+    data: &[i32],
+    stream: &CudaStream,
+) -> Result<()> {
     let bytes: &[u8] = bytemuck::cast_slice(data);
     buf.copy_from_host_on(bytes, stream.raw())?;
-    stream.sync()?;
     Ok(())
 }
 
@@ -1243,8 +1247,11 @@ impl DFlash2Drafter {
         }
         self.ensure_inject_capacity(n_tokens)?;
 
-        upload_i32(&mut self.inject_positions, positions, &self.stream)
+        copy_i32_to_device(&mut self.inject_positions, positions, &self.stream)
             .context("uploading injection positions")?;
+        // Ensure the pageable host `positions` slice is fully consumed before
+        // it can be dropped by the caller (single sync per injection call).
+        self.stream.sync()?;
 
         // 1. Pack 5 target feature buffers -> [n_tokens, 5*n_embd] FP16.
         let rc = unsafe {
@@ -1262,10 +1269,8 @@ impl DFlash2Drafter {
         };
         check_cuda(rc, "baku2_dflash2_concat_features_f16")?;
 
-        // 2. fc projection (Q4_K). The existing quant GEMV path caps K at
-        // 32768 and fc_in is 33280, so route small batches through the GEMM
-        // path with 9 rows (buffers are allocated with at least 9 rows).
-        let m_call = if n_tokens <= 8 { 9 } else { n_tokens };
+        // 2. fc projection (Q4_K). Track 1's GEMV path now supports k_in up to
+        // 65536 (fc_in = 5 * 6656 = 33280), so use the true batch size directly.
         cuda_ffi::linear_quant_f16(
             &self.cublas,
             &self.fc_weight,
@@ -1273,7 +1278,7 @@ impl DFlash2Drafter {
             &self.features_f16,
             &mut self.fc_out_f16,
             &mut self.scratch,
-            m_call,
+            n_tokens,
             n_embd,
             fc_in,
             &self.stream,
@@ -1399,8 +1404,11 @@ impl DFlash2Drafter {
             tokens_host.push(cfg.mask_token_id as i32);
             positions_host.push(pos0_i + i as i32);
         }
-        upload_i32(&mut self.d_tokens, &tokens_host, &self.stream)?;
-        upload_i32(&mut self.d_positions, &positions_host, &self.stream)?;
+        copy_i32_to_device(&mut self.d_tokens, &tokens_host, &self.stream)?;
+        copy_i32_to_device(&mut self.d_positions, &positions_host, &self.stream)?;
+        // One sync covers both host->device copies before local host Vecs are
+        // dropped and the downstream kernels consume the device data.
+        self.stream.sync()?;
 
         // Embedding lookup using the target model's shared Q8_0 token_embd.
         let rc = unsafe {
@@ -1506,7 +1514,7 @@ impl DFlash2Drafter {
             )
             .with_context(|| format!("DFlash-2 layer {il} attn_v"))?;
 
-            // QK-norm + NORM RoPE (all DFlash-2 layers use RoPE).
+            // QK-norm + NEOX RoPE (all DFlash-2 layers use NEOX RoPE).
             let rc = unsafe {
                 raw::baku2_dflash_qk_norm_rope_f16(
                     self.q.as_mut_ptr() as *mut u16,
@@ -1633,41 +1641,24 @@ impl DFlash2Drafter {
             };
             check_cuda(rc, "baku2_dflash_dynamic_conv_f16 (ffn side 0)")?;
 
-            // FFN gate/up projections + SwiGLU + down projection.
-            cuda_ffi::linear_quant_f16(
+            // Fused FFN gate/up quantized linear + SwiGLU, then down projection.
+            ffn_gate_up_swiglu_quant_f16(
                 &self.cublas,
                 &layer.ffn_gate,
                 layer.ffn_gate_dtype,
-                &self.conv_tmp,
-                &mut self.ffn_gate,
-                &mut self.scratch,
-                n_block,
-                n_ff,
-                n_embd,
-                &self.stream,
-            )
-            .with_context(|| format!("DFlash-2 layer {il} ffn_gate"))?;
-            cuda_ffi::linear_quant_f16(
-                &self.cublas,
                 &layer.ffn_up,
                 layer.ffn_up_dtype,
                 &self.conv_tmp,
-                &mut self.ffn_up,
+                &mut self.ffn_act,
+                Some(&mut self.ffn_gate),
+                Some(&mut self.ffn_up),
                 &mut self.scratch,
                 n_block,
                 n_ff,
                 n_embd,
                 &self.stream,
             )
-            .with_context(|| format!("DFlash-2 layer {il} ffn_up"))?;
-            swiglu_f16(
-                &self.ffn_gate,
-                &self.ffn_up,
-                &mut self.ffn_act,
-                n_block * n_ff,
-                &self.stream,
-            )
-            .with_context(|| format!("DFlash-2 layer {il} swiglu"))?;
+            .with_context(|| format!("DFlash-2 layer {il} ffn_gate_up_swiglu"))?;
             cuda_ffi::linear_quant_f16(
                 &self.cublas,
                 &layer.ffn_down,

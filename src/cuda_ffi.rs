@@ -125,6 +125,14 @@ mod raw {
             stream: *mut c_void,
         ) -> i32;
 
+        pub fn baku2_argmax_batch_f32(
+            logits: *const f32,
+            n_rows: i32,
+            n_vocab: i32,
+            out_idx_dev: *mut i32,
+            stream: *mut c_void,
+        ) -> i32;
+
         pub fn baku2_rms_norm_f16(
             x: *const u16,
             weight_or_null: *const f32,
@@ -391,6 +399,16 @@ mod raw {
             logits: *const f32,
             n_vocab: i32,
             out_token_dev: *mut i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_argmax_batch_f32(
+            logits: *const f32,
+            n_rows: i32,
+            n_vocab: i32,
+            out_idx_dev: *mut i32,
             stream: *mut c_void,
         ) -> i32 {
             NO_CUDA
@@ -1255,6 +1273,28 @@ pub fn argmax_f32(
             logits.as_ptr() as *const f32,
             n_vocab_i,
             out_token_dev.as_mut_ptr() as *mut i32,
+            stream.raw(),
+        )
+    })
+}
+
+/// Batched GPU argmax over `logits[n_rows, n_vocab]`; writes row argmax token
+/// ids (i32) into `out_ids_dev[0..n_rows]`.
+pub fn argmax_batch_f32(
+    logits: &DeviceBuf,
+    n_rows: usize,
+    n_vocab: usize,
+    out_ids_dev: &mut DeviceBuf,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_rows_i = as_i32(n_rows, "n_rows")?;
+    let n_vocab_i = as_i32(n_vocab, "n_vocab")?;
+    check(unsafe {
+        raw::baku2_argmax_batch_f32(
+            logits.as_ptr() as *const f32,
+            n_rows_i,
+            n_vocab_i,
+            out_ids_dev.as_mut_ptr() as *mut i32,
             stream.raw(),
         )
     })

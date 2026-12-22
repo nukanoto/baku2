@@ -3,12 +3,12 @@
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::cuda_ffi::{
-    argmax_f32, attention_f16, copy_d2d, embed_lookup_q8_0, ffn_gate_up_swiglu_quant_f16,
-    gate_sigmoid_mul_f16, linear_quant_f16, linear_quant_f32, logit_scale_softcap_f32,
-    qk_norm_rope_kv_write_f16, residual_add_rms_norm_f16, rms_norm_f16, CublasHandle, CudaGraph,
-    CudaStream, DeviceBuf,
+    argmax_batch_f32, argmax_f32, attention_f16, copy_d2d, embed_lookup_q8_0,
+    ffn_gate_up_swiglu_quant_f16, gate_sigmoid_mul_f16, linear_quant_f16, linear_quant_f32,
+    logit_scale_softcap_f32, qk_norm_rope_kv_write_f16, residual_add_rms_norm_f16, rms_norm_f16,
+    CublasHandle, CudaGraph, CudaStream, DeviceBuf,
 };
-use crate::dflash2::{self, DFlash2Drafter};
+use crate::dflash2::DFlash2Drafter;
 use crate::gguf::GgufFile;
 use crate::kv_cache::HybridKvCache;
 use crate::types::{GgmlType, KvDtype, ModelConfig};
@@ -45,6 +45,8 @@ struct DFlashState {
     /// Reusable batched verify logits (F32 `[verify_rows, n_vocab]`).
     verify_logits: DeviceBuf,
     verify_rows: usize,
+    /// Reusable batched argmax token ids (I32 `[verify_rows]`).
+    verify_argmax_ids: DeviceBuf,
     /// True when feature injection was enqueued on the drafter stream and the
     /// drafter stream has not yet been synchronized since.
     pending_feature_inject: bool,
@@ -52,7 +54,7 @@ struct DFlashState {
 
 impl DFlashState {
     fn vram_bytes(&self) -> usize {
-        let mut total = self.verify_logits.bytes();
+        let mut total = self.verify_logits.bytes() + self.verify_argmax_ids.bytes();
         for f in &self.features {
             total += f.bytes();
         }
@@ -560,6 +562,7 @@ impl MuseGlimmerModel {
         let verify_rows = MAX_VERIFY_TOKENS.max(dcfg.block_size);
         let verify_elems = checked_elems(verify_rows, self.cfg.n_vocab, "DFlash-2 verify logits")?;
         let verify_logits = alloc_bytes(verify_elems, 4, "DFlash-2 verify logits")?;
+        let verify_argmax_ids = alloc_bytes(verify_rows, 4, "DFlash-2 verify argmax ids")?;
 
         // Start from a clean drafter context cache on attach.
         drafter.reset().context("resetting DFlash-2 drafter")?;
@@ -570,6 +573,7 @@ impl MuseGlimmerModel {
             features,
             verify_logits,
             verify_rows,
+            verify_argmax_ids,
             pending_feature_inject: false,
         });
         Ok(())
@@ -1045,8 +1049,9 @@ impl MuseGlimmerModel {
                 .context("logit_scale_softcap")?;
             }
             LogitsMode::All => {
-                // Speculative verification batch: output-norm all m tokens,
-                // project all m logits into `verify_logits`, then scale/softcap.
+                // Speculative verification batch: output-norm all m tokens and
+                // project all m logits into `verify_logits` (scale/softcap is
+                // skipped when monotonic since greedy argmax is invariant).
                 ensure!(
                     self.dflash2.is_some(),
                     "LogitsMode::All requires an attached DFlash-2 drafter"
@@ -1081,15 +1086,20 @@ impl MuseGlimmerModel {
                         &self.stream,
                     )
                     .context("output projection (verify batch)")?;
-                    logit_scale_softcap_f32(
-                        &mut state.verify_logits,
-                        u,
-                        n_vocab,
-                        logit_scale,
-                        softcap,
-                        &self.stream,
-                    )
-                    .context("logit_scale_softcap (verify batch)")?;
+                    // Greedy verify only needs argmax. When logit_scale > 0
+                    // the scale/softcap transform is strictly monotonically
+                    // increasing, so skip the full m*n_vocab pass when safe.
+                    if !(logit_scale > 0.0) {
+                        logit_scale_softcap_f32(
+                            &mut state.verify_logits,
+                            u,
+                            n_vocab,
+                            logit_scale,
+                            softcap,
+                            &self.stream,
+                        )
+                        .context("logit_scale_softcap (verify batch)")?;
+                    }
                 }
             }
         }
@@ -1388,6 +1398,7 @@ impl MuseGlimmerModel {
                 .min(max_by_ctx)
                 .min(state.feature_rows.saturating_sub(1))
                 .min(state.verify_rows.saturating_sub(1))
+                .min(MAX_VERIFY_TOKENS.saturating_sub(1))
         };
         let will_run_draft = req_draft > 0;
 
@@ -1457,38 +1468,78 @@ impl MuseGlimmerModel {
         self.forward_verify_batch(&batch_tokens, &positions)
             .with_context(|| format!("DFlash-2 verify batch at pos0={pos0} m={m}"))?;
 
-        // Read back all m verify logit rows (queued on the same stream as the
-        // forward batch, then one sync).
+        // GPU batched argmax over all m verify rows; copy back only m*4 bytes
+        // instead of m*n_vocab*4 verify logits.
         let n_vocab = self.cfg.n_vocab;
-        let row_bytes = n_vocab
+        ensure!(
+            m <= MAX_VERIFY_TOKENS,
+            "verify batch size {m} exceeds MAX_VERIFY_TOKENS {MAX_VERIFY_TOKENS}"
+        );
+        {
+            let state = self.dflash2.as_mut().unwrap();
+            argmax_batch_f32(
+                &state.verify_logits,
+                m,
+                n_vocab,
+                &mut state.verify_argmax_ids,
+                &self.stream,
+            )
+            .with_context(|| format!("DFlash-2 batch argmax at pos0={pos0} m={m}"))?;
+        }
+        let copy_bytes = m
             .checked_mul(4)
-            .ok_or_else(|| anyhow::anyhow!("verify logit row byte size overflow"))?;
-        let total_bytes = m
-            .checked_mul(row_bytes)
-            .ok_or_else(|| anyhow::anyhow!("verify logits byte size overflow"))?;
-        let mut bytes = vec![0u8; total_bytes];
+            .ok_or_else(|| anyhow::anyhow!("verify argmax byte size overflow"))?;
+        let mut id_bytes = [0u8; MAX_VERIFY_TOKENS * 4];
+        ensure!(
+            copy_bytes <= id_bytes.len(),
+            "verify argmax copy ({copy_bytes} bytes) exceeds stack buffer"
+        );
         {
             let state = self.dflash2.as_ref().unwrap();
             state
-                .verify_logits
-                .copy_to_host_on(&mut bytes, self.stream.raw())?;
+                .verify_argmax_ids
+                .copy_to_host_on(&mut id_bytes[..copy_bytes], self.stream.raw())?;
         }
         self.stream.sync()?;
-        let mut host_logits = Vec::with_capacity(m * n_vocab);
-        for chunk in bytes.chunks_exact(4) {
-            host_logits.push(f32::from_ne_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3],
-            ]));
+
+        let mut target_ids = [0u32; MAX_VERIFY_TOKENS];
+        for (i, slot) in target_ids.iter_mut().enumerate().take(m) {
+            let off = i * 4;
+            let raw = i32::from_ne_bytes([
+                id_bytes[off],
+                id_bytes[off + 1],
+                id_bytes[off + 2],
+                id_bytes[off + 3],
+            ]);
+            ensure!(
+                raw >= 0 && (raw as usize) < n_vocab,
+                "GPU batch argmax row {i} returned invalid token id {raw}"
+            );
+            *slot = raw as u32;
         }
-        let logit_slices: Vec<&[f32]> = host_logits.chunks_exact(n_vocab).collect();
-        let (emitted, n_accepted) = dflash2::verify_greedy(&drafts, &logit_slices);
+
+        // Exact greedy verification against the GPU argmax ids.
+        let mut emitted: Vec<u32> = Vec::with_capacity(m);
+        let mut n_accepted = 0usize;
+        for i in 0..n_drafted {
+            let t = target_ids[i];
+            emitted.push(t);
+            if t == drafts[i] {
+                n_accepted += 1;
+            } else {
+                break;
+            }
+        }
+        if n_accepted == n_drafted {
+            emitted.push(target_ids[n_drafted]);
+        }
         ensure!(
             !emitted.is_empty(),
-            "DFlash-2 verify_greedy produced no emitted tokens"
+            "DFlash-2 greedy verification produced no emitted tokens"
         );
         ensure!(
             n_accepted <= n_drafted,
-            "verify_greedy accepted {n_accepted} of {n_drafted} drafts"
+            "greedy verification accepted {n_accepted} of {n_drafted} drafts"
         );
 
         // Inject only the accepted prefix (anchor + accepted drafts) target

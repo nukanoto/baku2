@@ -48,17 +48,28 @@ All host orchestration is Rust. Performance-critical GPU compute lives in handwr
 - Selector lattice: `selector_rank=256`, `selector_top_k=16`, BF16 `selector_hidden` / `selector_predecessor` / `selector_successor`, optional selector softcap.
 - Greedy speculative verification (`verify_greedy`) accepts the matching draft prefix and appends the target model's correction/bonus token.
 
-### Measured RTX 3090 (SM86) microbenchmarks
+### Measured RTX 3090 (SM86) performance
+
+#### Microbenchmarks (`cargo test --release -- --nocapture test_q4k_microbenchmark`)
 
 | Kernel | Performance |
 | --- | --- |
-| `Q4_K` GEMV (`6656×6656`, `M=1`) | **725.6 GB/s** |
-| `Q4_K` GEMV (`6656×6656`, `M=8` DFlash-2 verify, INT8 TC) | **660.4 GB/s** (`1.19×` M1 latency at `4096²`) |
-| Fused FFN Gate+Up+SwiGLU (`8192×4096`, `M=1`) | **739.1 GB/s** effective |
-| `Q6_K` GEMV (`6656×19968`, `M=1`) | **638.6 GB/s** |
-| `Q8_0` GEMV (`8192×6656`, `M=1`) | **591.8 GB/s** |
-| `Q4_K` GEMM (`4096×4096`, `M=512`) | **77.9 TFLOPS** |
-| GPU `argmax_f32` (`n_vocab=202048`) | **5.60 µs** |
+| `Q4_K` GEMV (`6656×6656`, `M=1` / `M=8` / `M=16`) | **721.8** / **675.1** / **557.1 GB/s** (`34.5` / `36.9` / `44.7 µs`) |
+| `Q6_K` GEMV `ffn_down` (`6656×19968`, `M=1` / `M=8`) | **649.1** / **564.5 GB/s** (`168.0` / `193.1 µs`) |
+| `Q8_0` GEMV FP32-out `lm_head` (`8192×6656`, `M=8` / `M=16`) | **742.0** / **726.6 GB/s** (`78.1` / `79.7 µs`) |
+| Fused FFN Gate+Up+SwiGLU (`8192×4096`, `M=1` / `M=8`) | **754.4** / **~737 GB/s** effective |
+| `Q4_K` Prefill GEMM (`4096×4096`, `M=512`) | **81.3–84.7 TFLOPS** |
+| GPU `argmax_f32` (`M=1` / `M=8`, `n_vocab=202048`) | **4.97 µs** / **10.22 µs** |
+
+#### End-to-end 30B + DFlash-2 (`Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf`, `--global-kv q4_1`, greedy)
+
+| Workload | Prefill | Decode | DFlash-2 Acceptance / Mean Len |
+| --- | ---: | ---: | --- |
+| EN-256 (Pure 30B, CUDA Graph ON) | 122.1 tok/s (26 tok) | **39.18 tok/s** | — |
+| EN-256 (+ DFlash-2, `draft-n=7`) | 121.8 tok/s (26 tok) | **83.94 tok/s** | 27.8% (169/609) / 2.94 |
+| JA-256 (+ DFlash-2, `draft-n=7`) | 223.0 tok/s (48 tok) | **93.41 tok/s** | 32.4% (177/546) / 3.27 |
+| 4K Context (+ DFlash-2, `draft-n=7`) | **1,007.8 tok/s** (4,081 tok) | **87.06 tok/s** | 50.5% (53/105) / 4.53 |
+| 4K Context (+ DFlash-2, `draft-n=15`) | **1,004.5 tok/s** (4,081 tok) | **107.86 tok/s** | 45.2% (61/135) / 7.78 |
 
 Run the microbenchmarks yourself with:
 

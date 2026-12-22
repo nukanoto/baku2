@@ -5,9 +5,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use baku2::cuda_ffi::{
-    argmax_f32, attention_f16, ffn_gate_up_swiglu_quant_f16, gate_sigmoid_mul_f16,
-    linear_quant_f16, linear_quant_f32, logit_scale_softcap_f32, qk_norm_rope_kv_write_f16,
-    residual_add_rms_norm_f16, rms_norm_f16, swiglu_f16, CublasHandle, CudaStream, DeviceBuf,
+    argmax_batch_f32, argmax_f32, attention_f16, ffn_gate_up_swiglu_quant_f16,
+    gate_sigmoid_mul_f16, linear_quant_f16, linear_quant_f32, logit_scale_softcap_f32,
+    qk_norm_rope_kv_write_f16, residual_add_rms_norm_f16, rms_norm_f16, swiglu_f16,
+    CublasHandle, CudaStream, DeviceBuf,
 };
 use baku2::gguf::GgufFile;
 use baku2::model::{LayerWeights, MuseGlimmerModel};
@@ -2233,6 +2234,84 @@ fn test_dflash2_speculative_e2e_matches_greedy() {
     assert_eq!(step_next.tokens, vec![baseline_tokens[2]]);
 }
 
+#[test]
+fn test_argmax_batch_f32() {
+    let _g = gpu_guard();
+    let stream = CudaStream::new().unwrap();
+    let n_vocab = 202_048usize;
+
+    for &n_rows in &[1usize, 8, 16, 33] {
+        let mut host = vec![0f32; n_rows * n_vocab];
+        let mut expected = vec![0i32; n_rows];
+        for r in 0..n_rows {
+            let base = r * n_vocab;
+            for i in 0..n_vocab {
+                host[base + i] = -1.0
+                    - (((i.wrapping_mul(2_654_435_761) + r * 131) & 1023) as f32) / 1024.0;
+            }
+            match r % 6 {
+                0 => {
+                    host[base] = 5.0 + r as f32;
+                    expected[r] = 0;
+                }
+                1 => {
+                    host[base + n_vocab - 1] = 5.0 + r as f32;
+                    expected[r] = (n_vocab - 1) as i32;
+                }
+                2 => {
+                    // Tie -> lowest index wins.
+                    let a = (r * 7919 + 10) % n_vocab;
+                    let b = (r * 104_729 + 5000) % n_vocab;
+                    let lo = a.min(b);
+                    let hi = a.max(b);
+                    host[base + lo] = 6.5;
+                    if hi != lo {
+                        host[base + hi] = 6.5;
+                    }
+                    expected[r] = lo as i32;
+                }
+                3 => {
+                    // NaNs are skipped; finite maximum wins.
+                    let target = (r * 7919 + 999) % n_vocab;
+                    host[base + 0] = f32::NAN;
+                    host[base + ((target + 17) % n_vocab)] = f32::NAN;
+                    host[base + ((target + 5000) % n_vocab)] = f32::NAN;
+                    host[base + n_vocab - 1] = f32::NAN;
+                    host[base + target] = 4.75;
+                    expected[r] = target as i32;
+                }
+                4 => {
+                    // All-negative logits: least-negative finite value wins.
+                    let target = (r * 104_729 + 777) % n_vocab;
+                    host[base + target] = -0.25;
+                    expected[r] = target as i32;
+                }
+                _ => {
+                    let target = (r * 7919 + 50_000) % n_vocab;
+                    host[base + target] = 5.0 + r as f32;
+                    expected[r] = target as i32;
+                }
+            }
+        }
+        let logits_dev = DeviceBuf::from_slice(&bytes_f32(&host)).unwrap();
+        let mut out_dev = DeviceBuf::alloc(n_rows * 4).unwrap();
+        argmax_batch_f32(&logits_dev, n_rows, n_vocab, &mut out_dev, &stream).unwrap();
+        let bytes = read_bytes(&out_dev, &stream, n_rows * 4);
+        for r in 0..n_rows {
+            let id = i32::from_ne_bytes([
+                bytes[r * 4],
+                bytes[r * 4 + 1],
+                bytes[r * 4 + 2],
+                bytes[r * 4 + 3],
+            ]);
+            assert_eq!(
+                id, expected[r],
+                "argmax_batch_f32 mismatch n_rows={n_rows} row={r}"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Microbenchmark: Q4_K GEMV GB/s and Q4_K GEMM (M=512) TFLOPS
 // ---------------------------------------------------------------------------
@@ -2304,7 +2383,8 @@ fn bench_gemv_m_latency(
     let w_dev = DeviceBuf::from_slice(&vec![0x20u8; weight_bytes]).unwrap();
     let x_dev = DeviceBuf::from_slice(&bytes_f16(&vec![0.125f32; m * k_in])).unwrap();
     let mut y_dev = DeviceBuf::alloc(m * n_out * 2).unwrap();
-    let mut scratch = DeviceBuf::alloc(1 << 20).unwrap();
+    // M <= 8 uses the GEMV path (scratch unused); M > 8 uses tiled GEMM.
+    let mut scratch = DeviceBuf::alloc(if m <= 8 { 1 << 20 } else { 64 << 20 }).unwrap();
 
     for _ in 0..3 {
         linear_quant_f16(
@@ -2345,6 +2425,61 @@ fn bench_gemv_m_latency(
     (gbps, latency_us)
 }
 
+fn bench_gemv_f32_m_latency(
+    stream: &CudaStream,
+    cublas: &CublasHandle,
+    dtype: GgmlType,
+    n_out: usize,
+    k_in: usize,
+    m: usize,
+    iters: usize,
+) -> (f64, f64) {
+    let weight_bytes = dtype.tensor_bytes(n_out * k_in);
+    let w_dev = DeviceBuf::from_slice(&vec![0x20u8; weight_bytes]).unwrap();
+    let x_dev = DeviceBuf::from_slice(&bytes_f16(&vec![0.125f32; m * k_in])).unwrap();
+    let mut y_dev = DeviceBuf::alloc(m * n_out * 4).unwrap();
+    // M <= 8 uses the GEMV path (scratch unused); M > 8 uses tiled GEMM.
+    let mut scratch = DeviceBuf::alloc(if m <= 8 { 1 << 20 } else { 64 << 20 }).unwrap();
+
+    for _ in 0..3 {
+        linear_quant_f32(
+            cublas,
+            &w_dev,
+            dtype,
+            &x_dev,
+            &mut y_dev,
+            &mut scratch,
+            m,
+            n_out,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        linear_quant_f32(
+            cublas,
+            &w_dev,
+            dtype,
+            &x_dev,
+            &mut y_dev,
+            &mut scratch,
+            m,
+            n_out,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let secs = t0.elapsed().as_secs_f64();
+    let gbps = (weight_bytes as f64 * iters as f64) / secs / 1e9;
+    let latency_us = secs / iters as f64 * 1e6;
+    (gbps, latency_us)
+}
+
 #[test]
 fn test_q4k_microbenchmark() {
     let _g = gpu_guard();
@@ -2363,37 +2498,56 @@ fn test_q4k_microbenchmark() {
         assert!(gbps.is_finite() && gbps > 0.0);
     }
 
-    // 2. Q4_K GEMV 6656x6656 (M=1).
+    // 2. Q4_K GEMV 6656x6656: M=1, M=8, M=16.
     {
         let n_out = 6656usize;
         let k_in = 6656usize;
-        let gbps = bench_gemv_gbps(&stream, &cublas, GgmlType::Q4K, n_out, k_in, 200);
-        println!(
-            "[baku2 benchmark] Q4_K GEMV (n_out={n_out}, k_in={k_in}, M=1): {gbps:.1} GB/s"
-        );
-        assert!(gbps.is_finite() && gbps > 0.0);
+        for &(m, iters) in &[(1usize, 200usize), (8, 150), (16, 80)] {
+            let (gbps, us) =
+                bench_gemv_m_latency(&stream, &cublas, GgmlType::Q4K, n_out, k_in, m, iters);
+            println!(
+                "[baku2 benchmark] Q4_K GEMV 6656x6656 M={m}: {gbps:.1} GB/s, {us:.2} us"
+            );
+            assert!(gbps.is_finite() && gbps > 0.0);
+            assert!(us.is_finite() && us > 0.0);
+        }
     }
 
-    // 3. Q6_K GEMV exact ffn_down shape 6656x19968 (M=1).
+    // 3. Q6_K GEMV exact ffn_down shape 6656x19968: M=1, M=8.
     {
         let n_out = 6656usize;
         let k_in = 19968usize;
-        let gbps = bench_gemv_gbps(&stream, &cublas, GgmlType::Q6K, n_out, k_in, 100);
-        println!(
-            "[baku2 benchmark] Q6_K GEMV ffn_down (n_out={n_out}, k_in={k_in}, M=1): {gbps:.1} GB/s"
-        );
-        assert!(gbps.is_finite() && gbps > 0.0);
+        for &(m, iters) in &[(1usize, 100usize), (8, 80)] {
+            let (gbps, us) =
+                bench_gemv_m_latency(&stream, &cublas, GgmlType::Q6K, n_out, k_in, m, iters);
+            println!(
+                "[baku2 benchmark] Q6_K GEMV ffn_down 6656x19968 M={m}: {gbps:.1} GB/s, {us:.2} us"
+            );
+            assert!(gbps.is_finite() && gbps > 0.0);
+            assert!(us.is_finite() && us > 0.0);
+        }
     }
 
-    // 4. Q8_0 GEMV scaled lm_head shape 8192x6656 (M=1, <60 MiB weight).
+    // 4. Q8_0 GEMV FP32-out scaled lm_head shape 8192x6656: M=1, M=8, M=16.
     {
         let n_out = 8192usize;
         let k_in = 6656usize;
-        let gbps = bench_gemv_gbps(&stream, &cublas, GgmlType::Q8_0, n_out, k_in, 100);
-        println!(
-            "[baku2 benchmark] Q8_0 GEMV lm_head-scaled (n_out={n_out}, k_in={k_in}, M=1): {gbps:.1} GB/s"
-        );
-        assert!(gbps.is_finite() && gbps > 0.0);
+        for &(m, iters) in &[(1usize, 100usize), (8, 100), (16, 30)] {
+            let (gbps, us) = bench_gemv_f32_m_latency(
+                &stream,
+                &cublas,
+                GgmlType::Q8_0,
+                n_out,
+                k_in,
+                m,
+                iters,
+            );
+            println!(
+                "[baku2 benchmark] Q8_0 GEMV FP32-out lm_head-scaled 8192x6656 M={m}: {gbps:.1} GB/s, {us:.2} us"
+            );
+            assert!(gbps.is_finite() && gbps > 0.0);
+            assert!(us.is_finite() && us > 0.0);
+        }
     }
 
     // 5. Fused FFN Gate+Up+SwiGLU (n_ff=8192, k_in=4096, M=1).
@@ -2575,6 +2729,52 @@ fn test_q4k_microbenchmark() {
             latency_us.is_finite() && latency_us > 0.0 && latency_us < 1000.0,
             "unexpected argmax latency {latency_us} us"
         );
+    }
+
+    // 7b. Batched GPU argmax (M=8 verify rows, n_vocab=202048) latency.
+    {
+        let n_vocab = 202_048usize;
+        let rows = 8usize;
+        let mut host = vec![0f32; rows * n_vocab];
+        let mut expected = vec![0i32; rows];
+        for r in 0..rows {
+            let base = r * n_vocab;
+            for i in 0..n_vocab {
+                host[base + i] =
+                    -0.5 - (((i.wrapping_mul(2_654_435_761) + r * 97) & 1023) as f32) / 2048.0;
+            }
+            let target = (r * 25_000 + 1234) % n_vocab;
+            host[base + target] = 5.0 + r as f32;
+            expected[r] = target as i32;
+        }
+        let logits_dev = DeviceBuf::from_slice(&bytes_f32(&host)).unwrap();
+        let mut out_dev = DeviceBuf::alloc(rows * 4).unwrap();
+        for _ in 0..20 {
+            argmax_batch_f32(&logits_dev, rows, n_vocab, &mut out_dev, &stream).unwrap();
+        }
+        stream.sync().unwrap();
+        let iters = 1000usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            argmax_batch_f32(&logits_dev, rows, n_vocab, &mut out_dev, &stream).unwrap();
+        }
+        stream.sync().unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        let latency_us = secs / iters as f64 * 1e6;
+        let bytes = read_bytes(&out_dev, &stream, rows * 4);
+        for r in 0..rows {
+            let id = i32::from_ne_bytes([
+                bytes[r * 4],
+                bytes[r * 4 + 1],
+                bytes[r * 4 + 2],
+                bytes[r * 4 + 3],
+            ]);
+            assert_eq!(id, expected[r], "argmax_batch_f32 row {r} mismatch");
+        }
+        println!(
+            "[baku2 benchmark] argmax_batch_f32 (M={rows}, n_vocab={n_vocab}): {latency_us:.2} us/call"
+        );
+        assert!(latency_us.is_finite() && latency_us > 0.0 && latency_us < 1000.0);
     }
 
     // 8. Q4_K GEMV M=8 (DFlash-2 verify batch) vs M=1 latency, 4096x4096.

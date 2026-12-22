@@ -19,15 +19,18 @@
 namespace {
 
 constexpr int kAttnMaxHeadDim = 128;
+constexpr int kDecodeMaxTokens = 16;
 constexpr int kDecodeMaxHeads = 64;
 constexpr int kDecodeMaxSplits = 16;
 constexpr int kDecodeWarpsPerBlock = 4;
 constexpr int kDecodeBlockThreads = kDecodeWarpsPerBlock * 32;
+constexpr int kPrefillBlockN = 32;
 
 // Device-global split-K scratch (no runtime allocation; safe under CUDA Graph capture).
-__device__ float g_split_acc[kDecodeMaxHeads * kDecodeMaxSplits * kAttnMaxHeadDim];
-__device__ float g_split_m[kDecodeMaxHeads * kDecodeMaxSplits];
-__device__ float g_split_l[kDecodeMaxHeads * kDecodeMaxSplits];
+__device__ float
+    g_split_acc[kDecodeMaxTokens * kDecodeMaxHeads * kDecodeMaxSplits * kAttnMaxHeadDim];
+__device__ float g_split_m[kDecodeMaxTokens * kDecodeMaxHeads * kDecodeMaxSplits];
+__device__ float g_split_l[kDecodeMaxTokens * kDecodeMaxHeads * kDecodeMaxSplits];
 
 // ---------------------------------------------------------------------------
 // Warp online-softmax kernel: one warp per (query token, query head).
@@ -176,6 +179,258 @@ __global__ void attention_warp_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// Tiled causal GQA prefill: one block per (query token, KV head). All query
+// heads in the GQA group share one cooperatively loaded K/V shared tile.
+// ---------------------------------------------------------------------------
+template <bool IS_SWA, bool Q41>
+__global__ void attention_prefill_gqa_kernel(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k_cache_f16,
+    const uint16_t* __restrict__ v_cache_f16,
+    const void* __restrict__ k_cache_q4_1,
+    const void* __restrict__ v_cache_q4_1,
+    uint16_t* __restrict__ out,
+    const int32_t* __restrict__ positions_dev,
+    int n_tokens,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int swa_window,
+    int max_ctx,
+    float attn_scale) {
+    // Shared K rows are padded to a float4-aligned stride with a 4-float skew
+    // so vector loads across keys spread over all shared-memory banks.
+    const int kstride = ((head_dim + 3) & ~3) + 4;
+    extern __shared__ float smem[];
+    float* sh_k = smem;
+    float* sh_v = smem + kPrefillBlockN * kstride;
+    float* sh_q = sh_v + kPrefillBlockN * head_dim;
+
+    const int kh = blockIdx.x;
+    const int token = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int kv_group = n_head / n_head_kv;
+    const int h = kh * kv_group + warp;
+    const bool active = warp < kv_group;
+    const int q_pos = positions_dev[token];
+    const int start = IS_SWA ? max(0, q_pos - swa_window + 1) : 0;
+    int end = q_pos;
+    if constexpr (!IS_SWA) {
+        if (max_ctx > 0 && end >= max_ctx) end = max_ctx - 1;
+    }
+    const int ring_cap = IS_SWA ? ((max_ctx > swa_window) ? max_ctx : swa_window) : 0;
+
+    if (active) {
+        const uint16_t* qp =
+            q + (static_cast<size_t>(token) * n_head + static_cast<size_t>(h)) * head_dim;
+        float* dq = sh_q + warp * head_dim;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int d = lane + 32 * k;
+            if (d < head_dim) dq[d] = baku2_half_bits_to_float(qp[d]);
+        }
+    }
+
+    const float scale_log2 = attn_scale * 1.4426950408889634f;
+    const float* qrow = sh_q + warp * head_dim;
+    const bool vec4 = (head_dim & 3) == 0;
+    const int dbase = lane * 4;
+    const bool owns_dims = vec4 && dbase < head_dim;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const block_q4_1* kblocks = reinterpret_cast<const block_q4_1*>(k_cache_q4_1);
+    const block_q4_1* vblocks = reinterpret_cast<const block_q4_1*>(v_cache_q4_1);
+    const int blocks_per_head = head_dim >> 5;
+
+    if (start <= end) {
+        for (int ktile = start; ktile <= end; ktile += kPrefillBlockN) {
+            const int n_tile = min(kPrefillBlockN, end - ktile + 1);
+            if constexpr (!Q41) {
+                if ((head_dim & 7) == 0) {
+                    const int vec_w = head_dim >> 3;
+                    const int nvec = n_tile * vec_w;
+                    for (int vi = tid; vi < nvec; vi += blockDim.x) {
+                        const int j = vi / vec_w;
+                        const int c = vi - j * vec_w;
+                        const int d = c * 8;
+                        const int pos_j = ktile + j;
+                        const int slot = IS_SWA ? (pos_j % ring_cap) : pos_j;
+                        const size_t base =
+                            (static_cast<size_t>(slot) * n_head_kv + kh) *
+                                static_cast<size_t>(head_dim) +
+                            d;
+                        const uint4 rk =
+                            *reinterpret_cast<const uint4*>(k_cache_f16 + base);
+                        const uint4 rv =
+                            *reinterpret_cast<const uint4*>(v_cache_f16 + base);
+                        const uint32_t kw[4] = {rk.x, rk.y, rk.z, rk.w};
+                        const uint32_t vw[4] = {rv.x, rv.y, rv.z, rv.w};
+                        float kf[8], vf[8];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float2 fk = __half22float2(
+                                *reinterpret_cast<const __half2*>(&kw[i]));
+                            const float2 fv = __half22float2(
+                                *reinterpret_cast<const __half2*>(&vw[i]));
+                            kf[2 * i] = fk.x;
+                            kf[2 * i + 1] = fk.y;
+                            vf[2 * i] = fv.x;
+                            vf[2 * i + 1] = fv.y;
+                        }
+                        float* dk = sh_k + j * kstride + d;
+                        float* dv = sh_v + j * head_dim + d;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) dk[i] = kf[i];
+                        *reinterpret_cast<float4*>(dv) =
+                            make_float4(vf[0], vf[1], vf[2], vf[3]);
+                        *reinterpret_cast<float4*>(dv + 4) =
+                            make_float4(vf[4], vf[5], vf[6], vf[7]);
+                    }
+                } else {
+                    const int total = n_tile * head_dim;
+                    for (int idx = tid; idx < total; idx += blockDim.x) {
+                        const int j = idx / head_dim;
+                        const int d = idx - j * head_dim;
+                        const int pos_j = ktile + j;
+                        const int slot = IS_SWA ? (pos_j % ring_cap) : pos_j;
+                        const size_t base =
+                            (static_cast<size_t>(slot) * n_head_kv + kh) *
+                                static_cast<size_t>(head_dim) +
+                            d;
+                        sh_k[j * kstride + d] =
+                            baku2_half_bits_to_float(k_cache_f16[base]);
+                        sh_v[j * head_dim + d] =
+                            baku2_half_bits_to_float(v_cache_f16[base]);
+                    }
+                }
+            } else {
+                const int total = n_tile * head_dim;
+                for (int idx = tid; idx < total; idx += blockDim.x) {
+                    const int j = idx / head_dim;
+                    const int d = idx - j * head_dim;
+                    const int pos_j = ktile + j;
+                    const int slot = IS_SWA ? (pos_j % ring_cap) : pos_j;
+                    const size_t head_base =
+                        (static_cast<size_t>(slot) * n_head_kv + kh) *
+                        static_cast<size_t>(blocks_per_head);
+                    const int db = d >> 5;
+                    const int el = d & 31;
+                    const int byte_idx = el & 15;
+                    const int shift = (el & 16) ? 4 : 0;
+                    const block_q4_1* kb = kblocks + head_base + db;
+                    const block_q4_1* vb = vblocks + head_base + db;
+                    const int kq = (kb->qs[byte_idx] >> shift) & 0xF;
+                    const int vq = (vb->qs[byte_idx] >> shift) & 0xF;
+                    sh_k[j * kstride + d] =
+                        baku2_half_bits_to_float(kb->d) * static_cast<float>(kq) +
+                        baku2_half_bits_to_float(kb->m);
+                    sh_v[j * head_dim + d] =
+                        baku2_half_bits_to_float(vb->d) * static_cast<float>(vq) +
+                        baku2_half_bits_to_float(vb->m);
+                }
+            }
+            __syncthreads();
+
+            if (active) {
+                // One lane computes the complete Q.K score for one key in the
+                // tile, eliminating per-key warp reductions and redundant exp.
+                float score = -INFINITY;
+                if (lane < n_tile) {
+                    const float* krow = sh_k + lane * kstride;
+                    if (vec4) {
+                        const float4* krow4 = reinterpret_cast<const float4*>(krow);
+                        const float4* qrow4 = reinterpret_cast<const float4*>(qrow);
+                        const int n4 = head_dim >> 2;
+                        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll 4
+                        for (int i = 0; i < n4; ++i) {
+                            const float4 kv = krow4[i];
+                            const float4 qv = qrow4[i];
+                            s0 = fmaf(qv.x, kv.x, s0);
+                            s1 = fmaf(qv.y, kv.y, s1);
+                            s2 = fmaf(qv.z, kv.z, s2);
+                            s3 = fmaf(qv.w, kv.w, s3);
+                        }
+                        score = (s0 + s1) + (s2 + s3);
+                    } else {
+                        score = 0.0f;
+                        for (int d = 0; d < head_dim; ++d) {
+                            score = fmaf(qrow[d], krow[d], score);
+                        }
+                    }
+                    score *= scale_log2;
+                }
+                float tmax = score;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, off));
+                }
+                const float mnew = fmaxf(m, tmax);
+                const float p = (lane < n_tile) ? exp2f(score - mnew) : 0.0f;
+                float tsum = p;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    tsum += __shfl_xor_sync(0xffffffffu, tsum, off);
+                }
+                const float alpha = exp2f(m - mnew);
+                m = mnew;
+                l = l * alpha + tsum;
+                acc0 *= alpha;
+                acc1 *= alpha;
+                acc2 *= alpha;
+                acc3 *= alpha;
+                for (int j = 0; j < n_tile; ++j) {
+                    const float pj = __shfl_sync(0xffffffffu, p, j);
+                    const float* vrow = sh_v + j * head_dim;
+                    if (owns_dims) {
+                        const float4 vv =
+                            *reinterpret_cast<const float4*>(vrow + dbase);
+                        acc0 = fmaf(pj, vv.x, acc0);
+                        acc1 = fmaf(pj, vv.y, acc1);
+                        acc2 = fmaf(pj, vv.z, acc2);
+                        acc3 = fmaf(pj, vv.w, acc3);
+                    } else if (!vec4) {
+                        if (lane < head_dim)
+                            acc0 = fmaf(pj, vrow[lane], acc0);
+                        if (lane + 32 < head_dim)
+                            acc1 = fmaf(pj, vrow[lane + 32], acc1);
+                        if (lane + 64 < head_dim)
+                            acc2 = fmaf(pj, vrow[lane + 64], acc2);
+                        if (lane + 96 < head_dim)
+                            acc3 = fmaf(pj, vrow[lane + 96], acc3);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (active) {
+        uint16_t* op =
+            out + (static_cast<size_t>(token) * n_head + static_cast<size_t>(h)) * head_dim;
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        if (owns_dims) {
+            op[dbase] = baku2_float_to_half_bits(acc0 * inv_l);
+            op[dbase + 1] = baku2_float_to_half_bits(acc1 * inv_l);
+            op[dbase + 2] = baku2_float_to_half_bits(acc2 * inv_l);
+            op[dbase + 3] = baku2_float_to_half_bits(acc3 * inv_l);
+        } else if (!vec4) {
+            if (lane < head_dim)
+                op[lane] = baku2_float_to_half_bits(acc0 * inv_l);
+            if (lane + 32 < head_dim)
+                op[lane + 32] = baku2_float_to_half_bits(acc1 * inv_l);
+            if (lane + 64 < head_dim)
+                op[lane + 64] = baku2_float_to_half_bits(acc2 * inv_l);
+            if (lane + 96 < head_dim)
+                op[lane + 96] = baku2_float_to_half_bits(acc3 * inv_l);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Split-K decode partial kernel: one block per (query head, split).
 // Block has 4 warps that further divide the split's KV range; results are
 // combined in shared memory and written to device-global split scratch.
@@ -198,13 +453,14 @@ __global__ void attention_decode_partial_kernel(
     int n_splits) {
     const int h = blockIdx.x;
     const int s = blockIdx.y;
+    const int tok = blockIdx.z;
     if (h >= n_head || s >= n_splits) return;
 
     const int tid = threadIdx.x;  // 0..127
     const int lane = tid & 31;
     const int warp = tid >> 5;    // 0..3
 
-    const int pos = positions_dev[0];
+    const int pos = positions_dev[tok];
     const int start = IS_SWA ? max(0, pos - swa_window + 1) : 0;
     int end = pos;
     if constexpr (!IS_SWA) {
@@ -222,7 +478,8 @@ __global__ void attention_decode_partial_kernel(
 
     const int kv_group = n_head / n_head_kv;
     const int kh = h / kv_group;
-    const uint16_t* qp = q + static_cast<size_t>(h) * head_dim;
+    const uint16_t* qp =
+        q + (static_cast<size_t>(tok) * n_head + static_cast<size_t>(h)) * head_dim;
 
     float qreg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -352,11 +609,9 @@ __global__ void attention_decode_partial_kernel(
                 }
             }
         }
-        const int idx = h * kDecodeMaxSplits + s;
-        const size_t acc_off =
-            (static_cast<size_t>(h) * kDecodeMaxSplits + static_cast<size_t>(s)) *
-                kAttnMaxHeadDim +
-            static_cast<size_t>(tid);
+        const int idx = (tok * kDecodeMaxHeads + h) * kDecodeMaxSplits + s;
+        const size_t acc_off = static_cast<size_t>(idx) * kAttnMaxHeadDim +
+                               static_cast<size_t>(tid);
         g_split_acc[acc_off] = (lblk > 0.0f) ? accv : 0.0f;
         if (tid == 0) {
             g_split_m[idx] = (lblk > 0.0f) ? mblk : 0.0f;
@@ -367,36 +622,39 @@ __global__ void attention_decode_partial_kernel(
 
 __global__ void attention_decode_reduce_kernel(
     uint16_t* __restrict__ out,
+    int n_tokens,
     int n_head,
     int head_dim,
     int n_splits) {
-    const int h = blockIdx.x;
+    const int qid = blockIdx.x;
     const int tid = threadIdx.x;
-    if (h >= n_head || tid >= head_dim) return;
+    const int tok = qid / n_head;
+    const int h = qid - tok * n_head;
+    if (tok >= n_tokens || tid >= head_dim) return;
 
+    const int base_idx = (tok * kDecodeMaxHeads + h) * kDecodeMaxSplits;
     float m_global = -INFINITY;
     for (int s = 0; s < n_splits; ++s) {
-        const int idx = h * kDecodeMaxSplits + s;
+        const int idx = base_idx + s;
         if (g_split_l[idx] > 0.0f) m_global = fmaxf(m_global, g_split_m[idx]);
     }
     float denom = 0.0f;
     float num = 0.0f;
     if (m_global > -INFINITY) {
         for (int s = 0; s < n_splits; ++s) {
-            const int idx = h * kDecodeMaxSplits + s;
+            const int idx = base_idx + s;
             const float ls = g_split_l[idx];
             if (ls > 0.0f) {
                 const float wgt = expf(g_split_m[idx] - m_global);
                 denom += ls * wgt;
                 const size_t acc_off =
-                    (static_cast<size_t>(h) * kDecodeMaxSplits + static_cast<size_t>(s)) *
-                        kAttnMaxHeadDim +
+                    static_cast<size_t>(idx) * kAttnMaxHeadDim +
                     static_cast<size_t>(tid);
                 num += g_split_acc[acc_off] * wgt;
             }
         }
     }
-    out[static_cast<size_t>(h) * head_dim + tid] =
+    out[(static_cast<size_t>(tok) * n_head + static_cast<size_t>(h)) * head_dim + tid] =
         baku2_float_to_half_bits(denom > 0.0f ? (num / denom) : 0.0f);
 }
 
@@ -417,14 +675,16 @@ int launch_attention_impl(
     int max_ctx,
     float attn_scale,
     cudaStream_t stream) {
-    if (n_tokens == 1 && n_head <= kDecodeMaxHeads) {
+    if (n_tokens <= kDecodeMaxTokens && n_head <= kDecodeMaxHeads) {
         const int capacity =
             IS_SWA ? (swa_window > 0 ? swa_window : 1) : (max_ctx > 0 ? max_ctx : 1);
         int n_splits = (capacity + 127) / 128;
         if (n_splits < 1) n_splits = 1;
         if (n_splits > kDecodeMaxSplits) n_splits = kDecodeMaxSplits;
 
-        const dim3 pgrid(static_cast<unsigned>(n_head), static_cast<unsigned>(n_splits));
+        const dim3 pgrid(static_cast<unsigned>(n_head),
+                         static_cast<unsigned>(n_splits),
+                         static_cast<unsigned>(n_tokens));
         attention_decode_partial_kernel<IS_SWA, Q41>
             <<<pgrid, kDecodeBlockThreads, 0, stream>>>(
                 q,
@@ -442,9 +702,37 @@ int launch_attention_impl(
                 n_splits);
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) return static_cast<int>(err);
-        const dim3 rgrid(static_cast<unsigned>(n_head));
+        const dim3 rgrid(static_cast<unsigned>(n_tokens * n_head));
         attention_decode_reduce_kernel<<<rgrid, 128, 0, stream>>>(
-            out, n_head, head_dim, n_splits);
+            out, n_tokens, n_head, head_dim, n_splits);
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    const int kv_group = n_head / n_head_kv;
+    const int kstride = ((head_dim + 3) & ~3) + 4;
+    const size_t smem =
+        (static_cast<size_t>(kPrefillBlockN) * (head_dim + kstride) +
+         static_cast<size_t>(kv_group) * head_dim) *
+        sizeof(float);
+    if (kv_group * 32 <= 1024 && head_dim <= kAttnMaxHeadDim &&
+        smem <= 48 * 1024) {
+        const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_tokens));
+        const dim3 block(static_cast<unsigned>(kv_group * 32));
+        attention_prefill_gqa_kernel<IS_SWA, Q41><<<grid, block, smem, stream>>>(
+            q,
+            k_cache_f16,
+            v_cache_f16,
+            k_cache_q4_1,
+            v_cache_q4_1,
+            out,
+            positions_dev,
+            n_tokens,
+            n_head,
+            n_head_kv,
+            head_dim,
+            swa_window,
+            max_ctx,
+            attn_scale);
         return static_cast<int>(cudaGetLastError());
     }
 

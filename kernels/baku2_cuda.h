@@ -198,6 +198,22 @@ int baku2_logit_scale_softcap_f32(
     float softcap,
     void* stream);
 
+// Single-row GPU argmax: writes argmax index of logits[0..n_vocab] into out_idx_dev[0].
+int baku2_argmax_f32(
+    const float* logits,
+    int n_vocab,
+    int32_t* out_idx_dev,
+    void* stream);
+
+// Batched GPU argmax: for each row r in 0..n_rows, writes argmax index of
+// logits[r*n_vocab .. (r+1)*n_vocab] into out_idx_dev[r]. Deterministic lowest-index tie-breaking.
+int baku2_argmax_batch_f32(
+    const float* logits,
+    int n_rows,
+    int n_vocab,
+    int32_t* out_idx_dev,
+    void* stream);
+
 // --- Attention (kernels/attention.cu) ---
 
 // Causal GQA attention (supports both M=1 decode and M>1 prefill, SWA ring buffer and Global FP16/Q4_1).
