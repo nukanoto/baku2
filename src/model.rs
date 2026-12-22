@@ -220,6 +220,9 @@ pub struct MuseGlimmerModel {
     // Small per-chunk token metadata and final output buffers.
     token_ids: DeviceBuf,
     positions: DeviceBuf,
+    // Persistent host staging for token/position uploads (zero per-call alloc).
+    host_token_ids: Vec<i32>,
+    host_positions: Vec<i32>,
     last_hidden: DeviceBuf,
     last_normed: DeviceBuf,
     logits: DeviceBuf,
@@ -228,6 +231,11 @@ pub struct MuseGlimmerModel {
     current_pos: usize,
     use_cuda_graph: bool,
     graph: CudaGraph,
+    /// Per-batch-size CUDA Graph cache for speculative verify (`m=1..=16`,
+    /// indexed by `m - 1`): captures forward verify + GPU batch argmax.
+    verify_graphs: Vec<CudaGraph>,
+    /// Adaptive DFlash-2 draft truncation threshold (0.0 disables).
+    draft_p_min: f32,
     dflash2: Option<DFlashState>,
 }
 
@@ -462,6 +470,8 @@ impl MuseGlimmerModel {
             ffn_act,
             token_ids,
             positions,
+            host_token_ids: vec![0i32; UBATCH_MAX],
+            host_positions: vec![0i32; UBATCH_MAX],
             last_hidden,
             last_normed,
             logits,
@@ -469,6 +479,8 @@ impl MuseGlimmerModel {
             current_pos: 0,
             use_cuda_graph: default_use_cuda_graph,
             graph: CudaGraph::new(),
+            verify_graphs: (0..MAX_VERIFY_TOKENS).map(|_| CudaGraph::new()).collect(),
+            draft_p_min: 0.0,
             dflash2: None,
         })
     }
@@ -491,6 +503,9 @@ impl MuseGlimmerModel {
     /// the alternating hidden buffers return to the same pointers each pass.
     pub fn set_use_cuda_graph(&mut self, enabled: bool) {
         self.use_cuda_graph = enabled && self.cfg.n_layer % 2 == 0;
+        if let Some(state) = self.dflash2.as_mut() {
+            state.drafter.set_use_cuda_graph(self.use_cuda_graph);
+        }
     }
 
     /// Whether single-token CUDA Graph capture/replay is currently enabled.
@@ -501,6 +516,25 @@ impl MuseGlimmerModel {
     /// Whether a decode graph has already been captured.
     pub fn cuda_graph_captured(&self) -> bool {
         self.graph.is_captured()
+    }
+
+    /// Number of per-batch-size speculative verify CUDA Graphs captured so far.
+    pub fn verify_cuda_graphs_captured(&self) -> usize {
+        self.verify_graphs
+            .iter()
+            .filter(|g| g.is_captured())
+            .count()
+    }
+
+    /// Set the DFlash-2 draft truncation probability threshold (`0.0`
+    /// disables; llama.cpp default `0.10`).
+    pub fn set_draft_p_min(&mut self, p_min: f32) {
+        self.draft_p_min = p_min;
+    }
+
+    /// Current DFlash-2 draft truncation probability threshold.
+    pub fn draft_p_min(&self) -> f32 {
+        self.draft_p_min
     }
 
     /// Load and attach a DFlash-2 drafter GGUF sharing this model's `tok_embd`
@@ -564,8 +598,11 @@ impl MuseGlimmerModel {
         let verify_logits = alloc_bytes(verify_elems, 4, "DFlash-2 verify logits")?;
         let verify_argmax_ids = alloc_bytes(verify_rows, 4, "DFlash-2 verify argmax ids")?;
 
-        // Start from a clean drafter context cache on attach.
+        // Start from a clean drafter context cache on attach, and propagate
+        // the target's CUDA Graph setting to the drafter.
+        drafter.set_use_cuda_graph(self.use_cuda_graph);
         drafter.reset().context("resetting DFlash-2 drafter")?;
+        self.verify_graphs = (0..MAX_VERIFY_TOKENS).map(|_| CudaGraph::new()).collect();
         self.dflash2 = Some(DFlashState {
             drafter,
             target_layers,
@@ -608,7 +645,7 @@ impl MuseGlimmerModel {
         let pos0 = (self.cfg.max_ctx - 2).min(1);
         let _ = state
             .drafter
-            .draft_tokens(0, pos0, 1)
+            .draft_tokens_with_pmin(0, pos0, 1, 0.0)
             .context("synchronizing DFlash-2 stream")?;
         state.pending_feature_inject = false;
         Ok(())
@@ -632,18 +669,36 @@ impl MuseGlimmerModel {
         tokens: &[u32],
         positions: &[usize],
     ) -> Result<()> {
-        debug_assert_eq!(tokens.len(), positions.len());
-        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        let pos: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
-        let id_bytes: &[u8] = bytemuck::cast_slice(&ids);
-        let pos_bytes: &[u8] = bytemuck::cast_slice(&pos);
+        ensure!(
+            tokens.len() == positions.len(),
+            "token/position count mismatch: {} vs {}",
+            tokens.len(),
+            positions.len()
+        );
+        ensure!(
+            tokens.len() <= self.host_token_ids.len(),
+            "upload of {} tokens exceeds staging capacity {}",
+            tokens.len(),
+            self.host_token_ids.len()
+        );
+        for (i, &t) in tokens.iter().enumerate() {
+            self.host_token_ids[i] = t as i32;
+        }
+        for (i, &p) in positions.iter().enumerate() {
+            self.host_positions[i] = p as i32;
+        }
         let stream_raw = self.stream.raw();
-        self.token_ids
-            .copy_from_host_on(id_bytes, stream_raw)?;
-        self.positions
-            .copy_from_host_on(pos_bytes, stream_raw)?;
-        // Ensure the host vectors stay alive until the copies complete.
-        self.stream.sync()?;
+        // The persistent staging vectors stay valid for the lifetime of the
+        // model, and pageable host copies are staged by cudaMemcpyAsync before
+        // returning, so no extra stream sync is needed before kernel launch.
+        self.token_ids.copy_from_host_on(
+            bytemuck::cast_slice(&self.host_token_ids[..tokens.len()]),
+            stream_raw,
+        )?;
+        self.positions.copy_from_host_on(
+            bytemuck::cast_slice(&self.host_positions[..positions.len()]),
+            stream_raw,
+        )?;
         Ok(())
     }
 
@@ -1140,6 +1195,8 @@ impl MuseGlimmerModel {
     fn run_decode_forward(&mut self) -> Result<()> {
         if self.use_cuda_graph {
             if !self.graph.is_captured() {
+                // Wait for token/position uploads before capture (one-time).
+                self.stream.sync()?;
                 self.graph.begin_capture(&self.stream)?;
                 // Capture forward pass + GPU argmax together so the single
                 // graph supports both logits and greedy decode; token_ids and
@@ -1338,8 +1395,9 @@ impl MuseGlimmerModel {
         self.read_token_id()
     }
 
-    /// Batched target forward producing post-softcap logits for every token in
-    /// `tokens` into `self.dflash2.verify_logits` (one call, no graph capture).
+    /// Batched target forward + GPU batch argmax for speculative verify.
+    /// When CUDA Graphs are enabled, captures one graph per batch size `m`
+    /// on first use and replays it thereafter (zero per-step host launches).
     fn forward_verify_batch(&mut self, tokens: &[u32], positions: &[usize]) -> Result<()> {
         ensure!(
             tokens.len() == positions.len(),
@@ -1347,8 +1405,8 @@ impl MuseGlimmerModel {
         );
         ensure!(!tokens.is_empty(), "verify batch must not be empty");
         ensure!(
-            tokens.len() <= UBATCH_MAX,
-            "verify batch size {} exceeds UBATCH_MAX {UBATCH_MAX}",
+            tokens.len() <= MAX_VERIFY_TOKENS,
+            "verify batch size {} exceeds MAX_VERIFY_TOKENS {MAX_VERIFY_TOKENS}",
             tokens.len()
         );
         for (i, &p) in positions.iter().enumerate() {
@@ -1358,8 +1416,57 @@ impl MuseGlimmerModel {
                 self.cfg.max_ctx
             );
         }
+        let m = tokens.len();
         self.upload_token_and_positions(tokens, positions)?;
-        self.forward_core_mode(tokens.len(), LogitsMode::All)
+
+        if self.use_cuda_graph && self.cfg.n_layer % 2 == 0 {
+            let slot = m - 1;
+            if !self.verify_graphs[slot].is_captured() {
+                // Wait for the token/position uploads before starting capture
+                // (only on the one-time capture, never on graph replay).
+                self.stream.sync()?;
+                self.verify_graphs[slot].begin_capture(&self.stream)?;
+                let capture_res = match self.forward_core_mode(m, LogitsMode::All) {
+                    Ok(()) => {
+                        let n_vocab = self.cfg.n_vocab;
+                        let state = self.dflash2.as_mut().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "forward_verify_batch requires an attached DFlash-2 drafter"
+                            )
+                        })?;
+                        argmax_batch_f32(
+                            &state.verify_logits,
+                            m,
+                            n_vocab,
+                            &mut state.verify_argmax_ids,
+                            &self.stream,
+                        )
+                    }
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = capture_res {
+                    // End capture so the stream is left in a valid state.
+                    let _ = self.verify_graphs[slot].end_capture(&self.stream);
+                    return Err(err);
+                }
+                self.verify_graphs[slot].end_capture(&self.stream)?;
+            }
+            self.verify_graphs[slot].launch(&self.stream)?;
+        } else {
+            self.forward_core_mode(m, LogitsMode::All)?;
+            let n_vocab = self.cfg.n_vocab;
+            let state = self.dflash2.as_mut().ok_or_else(|| {
+                anyhow::anyhow!("forward_verify_batch requires an attached DFlash-2 drafter")
+            })?;
+            argmax_batch_f32(
+                &state.verify_logits,
+                m,
+                n_vocab,
+                &mut state.verify_argmax_ids,
+                &self.stream,
+            )?;
+        }
+        Ok(())
     }
 
     /// Run one DFlash-2 speculative decoding step starting from `anchor_token`
@@ -1409,14 +1516,17 @@ impl MuseGlimmerModel {
             self.sync_drafter_stream()?;
         }
 
+        let p_min = self.draft_p_min;
         let drafts = {
             let state = self.dflash2.as_mut().unwrap();
             let drafts = state
                 .drafter
-                .draft_tokens(anchor_token, pos0, req_draft)
-                .with_context(|| format!("DFlash-2 draft_tokens at pos0={pos0}"))?;
+                .draft_tokens_with_pmin(anchor_token, pos0, req_draft, p_min)
+                .with_context(|| {
+                    format!("DFlash-2 draft_tokens_with_pmin at pos0={pos0} p_min={p_min}")
+                })?;
             if will_run_draft {
-                // draft_tokens synchronizes its stream before returning.
+                // draft_tokens_with_pmin synchronizes its stream before returning.
                 state.pending_feature_inject = false;
             }
             drafts
@@ -1461,47 +1571,35 @@ impl MuseGlimmerModel {
             );
         }
 
-        let mut batch_tokens = Vec::with_capacity(m);
-        batch_tokens.push(anchor_token);
-        batch_tokens.extend_from_slice(&drafts);
-        let positions: Vec<usize> = (pos0..pos0 + m).collect();
-        self.forward_verify_batch(&batch_tokens, &positions)
+        let mut batch_tokens = [0u32; MAX_VERIFY_TOKENS];
+        batch_tokens[0] = anchor_token;
+        batch_tokens[1..m].copy_from_slice(&drafts);
+        let mut positions = [0usize; MAX_VERIFY_TOKENS];
+        for (i, slot) in positions.iter_mut().enumerate().take(m) {
+            *slot = pos0 + i;
+        }
+        self.forward_verify_batch(&batch_tokens[..m], &positions[..m])
             .with_context(|| format!("DFlash-2 verify batch at pos0={pos0} m={m}"))?;
 
-        // GPU batched argmax over all m verify rows; copy back only m*4 bytes
-        // instead of m*n_vocab*4 verify logits.
-        let n_vocab = self.cfg.n_vocab;
-        ensure!(
-            m <= MAX_VERIFY_TOKENS,
-            "verify batch size {m} exceeds MAX_VERIFY_TOKENS {MAX_VERIFY_TOKENS}"
-        );
-        {
-            let state = self.dflash2.as_mut().unwrap();
-            argmax_batch_f32(
-                &state.verify_logits,
-                m,
-                n_vocab,
-                &mut state.verify_argmax_ids,
-                &self.stream,
-            )
-            .with_context(|| format!("DFlash-2 batch argmax at pos0={pos0} m={m}"))?;
-        }
-        let copy_bytes = m
+        // Copy back only the m GPU argmax token ids (*4 bytes), never the
+        // m*n_vocab logits.
+        let m_words = m
             .checked_mul(4)
             .ok_or_else(|| anyhow::anyhow!("verify argmax byte size overflow"))?;
         let mut id_bytes = [0u8; MAX_VERIFY_TOKENS * 4];
         ensure!(
-            copy_bytes <= id_bytes.len(),
-            "verify argmax copy ({copy_bytes} bytes) exceeds stack buffer"
+            m_words <= id_bytes.len(),
+            "verify argmax copy ({m_words} bytes) exceeds stack buffer"
         );
         {
             let state = self.dflash2.as_ref().unwrap();
             state
                 .verify_argmax_ids
-                .copy_to_host_on(&mut id_bytes[..copy_bytes], self.stream.raw())?;
+                .copy_to_host_on(&mut id_bytes[..m_words], self.stream.raw())?;
         }
         self.stream.sync()?;
 
+        let n_vocab = self.cfg.n_vocab;
         let mut target_ids = [0u32; MAX_VERIFY_TOKENS];
         for (i, slot) in target_ids.iter_mut().enumerate().take(m) {
             let off = i * 4;
@@ -1545,7 +1643,10 @@ impl MuseGlimmerModel {
         // Inject only the accepted prefix (anchor + accepted drafts) target
         // features: positions pos0 ..= pos0+n_accepted.
         let n_inject = n_accepted + 1;
-        let inject_positions: Vec<i32> = (pos0..pos0 + n_inject).map(|p| p as i32).collect();
+        let mut inject_positions = [0i32; MAX_VERIFY_TOKENS];
+        for (i, slot) in inject_positions.iter_mut().enumerate().take(n_inject) {
+            *slot = (pos0 + i) as i32;
+        }
         {
             let state = self.dflash2.as_mut().unwrap();
             let DFlashState {
@@ -1562,7 +1663,7 @@ impl MuseGlimmerModel {
                 &features[4],
             ];
             drafter
-                .inject_target_features(&feature_refs, &inject_positions)
+                .inject_target_features(&feature_refs, &inject_positions[..n_inject])
                 .with_context(|| {
                     format!(
                         "DFlash-2 inject accepted features positions {pos0}..{}",

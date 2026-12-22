@@ -69,6 +69,10 @@ struct Args {
     #[arg(long, default_value_t = 7)]
     draft_n: usize,
 
+    /// Minimum softmax probability threshold for DFlash-2 draft truncation (0.0 disables; llama.cpp default: 0.10)
+    #[arg(long, default_value_t = 0.10)]
+    draft_p_min: f32,
+
     /// Disable CUDA Graph capture/replay for single-token decode (A/B benchmarking).
     #[arg(long)]
     no_cuda_graph: bool,
@@ -308,6 +312,7 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
         model.set_use_cuda_graph(false);
         eprintln!("CUDA Graph decode disabled (--no-cuda-graph)");
     }
+    model.set_draft_p_min(args.draft_p_min);
     if let Some(draft_path) = &args.draft {
         let draft_gguf = GgufFile::open(draft_path)
             .with_context(|| format!("failed to open drafter GGUF {}", draft_path.display()))?;
@@ -315,9 +320,10 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
             .load_dflash2(&draft_gguf)
             .with_context(|| format!("failed to load DFlash-2 drafter {}", draft_path.display()))?;
         eprintln!(
-            "loaded DFlash-2 drafter: {} (draft_n={})",
+            "loaded DFlash-2 drafter: {} (draft_n={}, draft_p_min={})",
             draft_path.display(),
-            args.draft_n
+            args.draft_n,
+            args.draft_p_min
         );
     }
     let has_dflash2 = model.has_dflash2();
@@ -574,6 +580,7 @@ mod tests {
         assert!(args.gguf_header_test);
         assert_eq!(args.draft, None);
         assert_eq!(args.draft_n, 7);
+        assert!((args.draft_p_min - 0.10).abs() < 1e-6);
         assert!(!args.no_cuda_graph);
     }
 
@@ -587,6 +594,8 @@ mod tests {
             "/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
             "--draft-n",
             "11",
+            "--draft-p-min",
+            "0.05",
             "--no-cuda-graph",
         ])
         .unwrap();
@@ -598,6 +607,7 @@ mod tests {
             ))
         );
         assert_eq!(args.draft_n, 11);
+        assert!((args.draft_p_min - 0.05).abs() < 1e-6);
         assert!(args.no_cuda_graph);
         assert!(!args.gguf_header_test);
     }

@@ -29,7 +29,7 @@ use anyhow::{bail, ensure, Context, Result};
 
 use crate::cuda_ffi::{
     self, ffn_gate_up_swiglu_quant_f16, logit_scale_softcap_f32, rms_norm_f16, CublasHandle,
-    CudaStream, DeviceBuf,
+    CudaGraph, CudaStream, DeviceBuf,
 };
 use crate::gguf::{GgufFile, MetadataValue};
 use crate::types::GgmlType;
@@ -89,15 +89,15 @@ mod raw {
             stream: *mut c_void,
         ) -> i32;
 
-        pub fn baku2_dflash_noncausal_swa_attn_f16(
+        pub fn baku2_dflash_noncausal_swa_attn_f16_v2(
             q: *const u16,
             k_block: *const u16,
             v_block: *const u16,
             k_ctx_cache: *const u16,
             v_ctx_cache: *const u16,
             out: *mut u16,
+            d_positions: *const i32,
             n_block: i32,
-            pos0: i32,
             swa_window: i32,
             ctx_capacity: i32,
             n_head: i32,
@@ -114,24 +114,35 @@ mod raw {
             top_k: i32,
         ) -> usize;
 
-        pub fn baku2_dflash2_lattice_select(
+        pub fn baku2_dflash2_lattice_select_v2(
             hidden: *const u16,
             logits: *const f32,
             selector_hidden: *const u16,
             selector_predecessor: *const u16,
             selector_successor: *const u16,
-            anchor_token: i32,
+            d_anchor_token: *const i32,
+            d_p_min: *const f32,
             workspace: *mut c_void,
             workspace_bytes: usize,
             out_tokens: *mut i32,
             out_candidates: *mut i32,
             out_scores: *mut f32,
-            n_tokens: i32,
+            n_rows: i32,
             n_embd: i32,
             n_vocab: i32,
             rank: i32,
             top_k: i32,
             softcap_post: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_rms_norm_f16(
+            x: *const u16,
+            weight_or_null: *const f32,
+            out: *mut u16,
+            n_tokens: i32,
+            dim: i32,
+            eps: f32,
             stream: *mut c_void,
         ) -> i32;
 
@@ -245,15 +256,15 @@ mod raw {
     ) -> i32 {
         NO_CUDA
     }
-    pub unsafe fn baku2_dflash_noncausal_swa_attn_f16(
+    pub unsafe fn baku2_dflash_noncausal_swa_attn_f16_v2(
         q: *const u16,
         k_block: *const u16,
         v_block: *const u16,
         k_ctx_cache: *const u16,
         v_ctx_cache: *const u16,
         out: *mut u16,
+        d_positions: *const i32,
         n_block: i32,
-        pos0: i32,
         swa_window: i32,
         ctx_capacity: i32,
         n_head: i32,
@@ -272,24 +283,36 @@ mod raw {
     ) -> usize {
         0
     }
-    pub unsafe fn baku2_dflash2_lattice_select(
+    pub unsafe fn baku2_dflash2_lattice_select_v2(
         hidden: *const u16,
         logits: *const f32,
         selector_hidden: *const u16,
         selector_predecessor: *const u16,
         selector_successor: *const u16,
-        anchor_token: i32,
+        d_anchor_token: *const i32,
+        d_p_min: *const f32,
         workspace: *mut c_void,
         workspace_bytes: usize,
         out_tokens: *mut i32,
         out_candidates: *mut i32,
         out_scores: *mut f32,
-        n_tokens: i32,
+        n_rows: i32,
         n_embd: i32,
         n_vocab: i32,
         rank: i32,
         top_k: i32,
         softcap_post: f32,
+        stream: *mut c_void,
+    ) -> i32 {
+        NO_CUDA
+    }
+    pub unsafe fn baku2_rms_norm_f16(
+        x: *const u16,
+        weight_or_null: *const f32,
+        out: *mut u16,
+        n_tokens: i32,
+        dim: i32,
+        eps: f32,
         stream: *mut c_void,
     ) -> i32 {
         NO_CUDA
@@ -851,6 +874,7 @@ pub struct DFlash2Drafter {
     // Draft block workspace.
     d_tokens: DeviceBuf,
     d_positions: DeviceBuf,
+    d_p_min: DeviceBuf,
     x: DeviceBuf,
     x_out: DeviceBuf,
     normed: DeviceBuf,
@@ -868,6 +892,18 @@ pub struct DFlash2Drafter {
     logits: DeviceBuf,
     lattice_workspace: DeviceBuf,
     lattice_out_tokens: DeviceBuf,
+
+    // Per-n_block CUDA Graphs (indexed by n_block; 0/1 unused).
+    draft_graphs: Vec<CudaGraph>,
+    use_cuda_graph: bool,
+
+    // Persistent zero-alloc host staging buffers (kept alive across async
+    // H2D copies until the single end-of-step stream sync).
+    stage_tokens: Vec<i32>,
+    stage_positions: Vec<i32>,
+    stage_p_min: [f32; 1],
+    stage_out: Vec<i32>,
+    inject_pos_host: Vec<i32>,
 }
 
 // The drafter borrows the target model's token embedding and output weight
@@ -1080,6 +1116,7 @@ impl DFlash2Drafter {
         let bt = cfg.block_size;
         let d_tokens = alloc_i32(bt, "DFlash-2 draft token ids")?;
         let d_positions = alloc_i32(bt, "DFlash-2 draft positions")?;
+        let d_p_min = alloc_f32(1, "DFlash-2 draft p_min")?;
         let x = alloc_u16(bt * n_embd, "DFlash-2 x")?;
         let x_out = alloc_u16(bt * n_embd, "DFlash-2 x_out")?;
         let normed = alloc_u16(bt * n_embd, "DFlash-2 normed")?;
@@ -1129,6 +1166,7 @@ impl DFlash2Drafter {
             inject_positions,
             d_tokens,
             d_positions,
+            d_p_min,
             x,
             x_out,
             normed,
@@ -1146,11 +1184,28 @@ impl DFlash2Drafter {
             logits,
             lattice_workspace,
             lattice_out_tokens,
+            draft_graphs: (0..=bt).map(|_| CudaGraph::new()).collect(),
+            use_cuda_graph: true,
+            stage_tokens: vec![0i32; bt],
+            stage_positions: vec![0i32; bt],
+            stage_p_min: [0.0f32; 1],
+            stage_out: vec![0i32; bt],
+            inject_pos_host: vec![0i32; inject_cap],
         })
     }
 
     pub fn config(&self) -> &DFlash2Config {
         &self.cfg
+    }
+
+    /// Enable/disable CUDA Graph capture for `draft_tokens*` (default enabled).
+    pub fn set_use_cuda_graph(&mut self, enabled: bool) {
+        self.use_cuda_graph = enabled;
+    }
+
+    /// Whether CUDA Graph capture for draft steps is currently enabled.
+    pub fn use_cuda_graph(&self) -> bool {
+        self.use_cuda_graph
     }
 
     /// Zero the injected-context KV ring caches (call at the start of a new
@@ -1189,6 +1244,7 @@ impl DFlash2Drafter {
         self.inj_k_f16 = inj_k;
         self.inj_v_f16 = inj_v;
         self.inject_positions = positions;
+        self.inject_pos_host.resize(new_cap, 0);
         self.inject_cap = new_cap;
         Ok(())
     }
@@ -1247,11 +1303,15 @@ impl DFlash2Drafter {
         }
         self.ensure_inject_capacity(n_tokens)?;
 
-        copy_i32_to_device(&mut self.inject_positions, positions, &self.stream)
-            .context("uploading injection positions")?;
-        // Ensure the pageable host `positions` slice is fully consumed before
-        // it can be dropped by the caller (single sync per injection call).
-        self.stream.sync()?;
+        self.inject_pos_host[..n_tokens].copy_from_slice(positions);
+        copy_i32_to_device(
+            &mut self.inject_positions,
+            &self.inject_pos_host[..n_tokens],
+            &self.stream,
+        )
+        .context("uploading injection positions")?;
+        // No intermediate sync: inject_pos_host is persistent and stays alive
+        // on self.stream until the next draft step's end-of-step sync.
 
         // 1. Pack 5 target feature buffers -> [n_tokens, 5*n_embd] FP16.
         let rc = unsafe {
@@ -1351,16 +1411,26 @@ impl DFlash2Drafter {
 
     /// Run a single-pass non-causal block decode of
     /// `[anchor, MASK, ..., MASK]` at positions `pos0..pos0+n_draft`, then run
-    /// the DFlash-2 selector lattice greedy walk.
-    ///
-    /// Returns up to `n_draft` draft tokens (clamped to `block_size - 1` and
-    /// the remaining target context). The context KV must have been populated
-    /// for positions `< pos0` via [`Self::inject_target_features`].
+    /// the DFlash-2 selector lattice greedy walk with no confidence truncation
+    /// (`p_min = 0.0`).
     pub fn draft_tokens(
         &mut self,
         anchor_token: u32,
         pos0: usize,
         n_draft: usize,
+    ) -> Result<Vec<u32>> {
+        self.draft_tokens_with_pmin(anchor_token, pos0, n_draft, 0.0)
+    }
+
+    /// Draft up to `n_draft` tokens with optional `p_min` confidence
+    /// truncation. Returns 0..=n_draft_eff tokens (empty if the first token's
+    /// softmax confidence is below `p_min`).
+    pub fn draft_tokens_with_pmin(
+        &mut self,
+        anchor_token: u32,
+        pos0: usize,
+        n_draft: usize,
+        p_min: f32,
     ) -> Result<Vec<u32>> {
         let cfg = self.cfg.clone();
         let max_draft_block = cfg.max_draft_tokens();
@@ -1374,6 +1444,103 @@ impl DFlash2Drafter {
             return Ok(Vec::new());
         }
         let n_block = n_draft_eff + 1;
+        let m_draft = n_draft_eff;
+        ensure!(
+            (anchor_token as usize) < cfg.n_vocab,
+            "anchor token {anchor_token} out of range for vocab {}",
+            cfg.n_vocab
+        );
+        ensure!(
+            n_block < self.draft_graphs.len(),
+            "n_block {n_block} exceeds draft graph cache ({})",
+            self.draft_graphs.len()
+        );
+        let pos0_i = as_i32(pos0, "pos0")?;
+
+        // Persistent zero-alloc host staging buffers. They remain alive until
+        // the end-of-step stream sync, so no intermediate sync is needed.
+        self.stage_tokens[0] = anchor_token as i32;
+        self.stage_positions[0] = pos0_i;
+        for i in 1..n_block {
+            self.stage_tokens[i] = cfg.mask_token_id as i32;
+            self.stage_positions[i] = pos0_i + i as i32;
+        }
+        self.stage_p_min[0] = p_min;
+        let stream_raw = self.stream.raw();
+        self.d_tokens.copy_from_host_on(
+            bytemuck::cast_slice(&self.stage_tokens[..n_block]),
+            stream_raw,
+        )?;
+        self.d_positions.copy_from_host_on(
+            bytemuck::cast_slice(&self.stage_positions[..n_block]),
+            stream_raw,
+        )?;
+        self.d_p_min
+            .copy_from_host_on(bytemuck::cast_slice(&self.stage_p_min), stream_raw)?;
+
+        if self.use_cuda_graph {
+            let gidx = n_block;
+            if !self.draft_graphs[gidx].is_captured() {
+                // Drain the H2D copies before starting capture, then capture
+                // the entire kernel sequence once per n_block. Inputs (pos0,
+                // anchor_token, p_min) are read from device buffers at launch.
+                self.stream.sync()?;
+                self.draft_graphs[gidx].begin_capture(&self.stream)?;
+                let capture_res = self.launch_draft_compute(&cfg, n_block, m_draft);
+                if let Err(err) = capture_res {
+                    let _ = self.draft_graphs[gidx].end_capture(&self.stream);
+                    return Err(err);
+                }
+                self.draft_graphs[gidx].end_capture(&self.stream)?;
+            }
+            self.draft_graphs[gidx].launch(&self.stream)?;
+        } else {
+            self.launch_draft_compute(&cfg, n_block, m_draft)?;
+        }
+
+        // Single end-of-step D2H + sync: read m_draft output token ids.
+        let out_count = m_draft;
+        let out_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut self.stage_out[..out_count]);
+        self.lattice_out_tokens
+            .copy_to_host_on(out_bytes, self.stream.raw())?;
+        self.stream.sync()?;
+
+        let mut out = Vec::new();
+        for &v in &self.stage_out[..out_count] {
+            if v < 0 {
+                break;  // p_min early-stop sentinel
+            }
+            ensure!(
+                (v as usize) < cfg.n_vocab,
+                "DFlash-2 lattice produced out-of-range token id {v}"
+            );
+            out.push(v as u32);
+        }
+        Ok(out)
+    }
+
+    /// Launch the full draft kernel sequence for one block size. Restores the
+    /// x/x_out swap parity after even an odd layer count so every launch and
+    /// captured graph uses identical device pointers.
+    fn launch_draft_compute(
+        &mut self,
+        cfg: &DFlash2Config,
+        n_block: usize,
+        m_draft: usize,
+    ) -> Result<()> {
+        let result = self.draft_compute_inner(cfg, n_block, m_draft);
+        if cfg.n_layer % 2 == 1 {
+            std::mem::swap(&mut self.x, &mut self.x_out);
+        }
+        result
+    }
+
+    fn draft_compute_inner(
+        &mut self,
+        cfg: &DFlash2Config,
+        n_block: usize,
+        m_draft: usize,
+    ) -> Result<()> {
         let n_embd = cfg.n_embd;
         let n_ff = cfg.n_ff;
         let attn_dim = cfg.attn_dim();
@@ -1387,28 +1554,6 @@ impl DFlash2Drafter {
         let swa_window = cfg.swa_window;
         let kernel = cfg.conv_kernel_size;
         let group = cfg.conv_group_size;
-        let pos0_i = as_i32(pos0, "pos0")?;
-
-        ensure!(
-            (anchor_token as usize) < cfg.n_vocab,
-            "anchor token {anchor_token} out of range for vocab {}",
-            cfg.n_vocab
-        );
-
-        // Build block token ids and absolute positions.
-        let mut tokens_host: Vec<i32> = Vec::with_capacity(n_block);
-        let mut positions_host: Vec<i32> = Vec::with_capacity(n_block);
-        tokens_host.push(anchor_token as i32);
-        positions_host.push(pos0_i);
-        for i in 1..n_block {
-            tokens_host.push(cfg.mask_token_id as i32);
-            positions_host.push(pos0_i + i as i32);
-        }
-        copy_i32_to_device(&mut self.d_tokens, &tokens_host, &self.stream)?;
-        copy_i32_to_device(&mut self.d_positions, &positions_host, &self.stream)?;
-        // One sync covers both host->device copies before local host Vecs are
-        // dropped and the downstream kernels consume the device data.
-        self.stream.sync()?;
 
         // Embedding lookup using the target model's shared Q8_0 token_embd.
         let rc = unsafe {
@@ -1534,16 +1679,18 @@ impl DFlash2Drafter {
             check_cuda(rc, "baku2_dflash_qk_norm_rope_f16")?;
 
             // Non-causal SWA GQA attention over injected context + block K/V.
+            // pos0 is read from device memory (d_positions[0]) so this launch
+            // is CUDA-Graph capture safe.
             let rc = unsafe {
-                raw::baku2_dflash_noncausal_swa_attn_f16(
+                raw::baku2_dflash_noncausal_swa_attn_f16_v2(
                     self.q.as_ptr() as *const u16,
                     self.k.as_ptr() as *const u16,
                     self.v.as_ptr() as *const u16,
                     self.k_ctx[il].as_ptr() as *const u16,
                     self.v_ctx[il].as_ptr() as *const u16,
                     self.attn_out.as_mut_ptr() as *mut u16,
+                    self.d_positions.as_ptr() as *const i32,
                     as_i32(n_block, "n_block")?,
-                    pos0_i,
                     as_i32(swa_window, "swa_window")?,
                     as_i32(swa_window, "ctx_capacity")?,
                     as_i32(n_head, "n_head")?,
@@ -1553,7 +1700,7 @@ impl DFlash2Drafter {
                     self.stream.raw(),
                 )
             };
-            check_cuda(rc, "baku2_dflash_noncausal_swa_attn_f16")?;
+            check_cuda(rc, "baku2_dflash_noncausal_swa_attn_f16_v2")?;
 
             // Attention output projection.
             cuda_ffi::linear_quant_f16(
@@ -1704,19 +1851,25 @@ impl DFlash2Drafter {
             std::mem::swap(&mut self.x, &mut self.x_out);
         }
 
-        // Drafter final output norm -> hidden [n_block, n_embd] FP16.
-        rms_norm_f16(
-            &self.x,
-            Some(&self.output_norm),
-            &mut self.normed,
-            n_block,
-            n_embd,
-            eps,
-            &self.stream,
-        )
-        .context("DFlash-2 output_norm")?;
+        // Skip full-block row 0 (the anchor token, never used by the selector):
+        // slice the final hidden state at rows 1..n_block-1 and run output_norm
+        // + the shared lm_head on only m_draft = n_block - 1 rows.
+        let hidden_base = self.x.as_ptr() as *const u16;
+        let hidden_skip_row0 = unsafe { hidden_base.add(n_embd) };
+        let rc = unsafe {
+            raw::baku2_rms_norm_f16(
+                hidden_skip_row0,
+                self.output_norm.as_ptr() as *const f32,
+                self.normed.as_mut_ptr() as *mut u16,
+                as_i32(m_draft, "m_draft")?,
+                as_i32(n_embd, "n_embd")?,
+                eps,
+                self.stream.raw(),
+            )
+        };
+        check_cuda(rc, "baku2_rms_norm_f16 (DFlash-2 output_norm)")?;
 
-        // Shared target LM head -> raw F32 logits [n_block, n_vocab].
+        // Shared target LM head -> raw F32 logits [m_draft, n_vocab].
         let rc = unsafe {
             raw::baku2_linear_quant_f32(
                 self.cublas.raw(),
@@ -1726,7 +1879,7 @@ impl DFlash2Drafter {
                 self.logits.as_mut_ptr() as *mut f32,
                 self.scratch.as_mut_ptr() as *mut u16,
                 self.scratch.bytes(),
-                as_i32(n_block, "n_block")?,
+                as_i32(m_draft, "m_draft")?,
                 as_i32(cfg.n_vocab, "n_vocab")?,
                 as_i32(n_embd, "n_embd")?,
                 self.stream.raw(),
@@ -1753,7 +1906,7 @@ impl DFlash2Drafter {
         if cfg.logit_scale != 0.0 || logit_softcap > 0.0 {
             logit_scale_softcap_f32(
                 &mut self.logits,
-                n_block,
+                m_draft,
                 cfg.n_vocab,
                 logit_scale,
                 logit_softcap,
@@ -1762,21 +1915,24 @@ impl DFlash2Drafter {
             .context("DFlash-2 logit scale/softcap")?;
         }
 
-        // selector_hidden gate + top-k + lattice scores + greedy walk on GPU.
+        // selector_hidden gate + top-k + lattice scores + greedy walk on GPU
+        // for rows 0..m_draft-1 (block positions 1..n_block-1). anchor_token
+        // and p_min are read from device buffers for CUDA Graph reuse.
         let rc = unsafe {
-            raw::baku2_dflash2_lattice_select(
+            raw::baku2_dflash2_lattice_select_v2(
                 self.normed.as_ptr() as *const u16,
                 self.logits.as_ptr() as *const f32,
                 self.selector_hidden.as_ptr() as *const u16,
                 self.selector_prev.as_ptr() as *const u16,
                 self.selector_next.as_ptr() as *const u16,
-                anchor_token as i32,
+                self.d_tokens.as_ptr() as *const i32,
+                self.d_p_min.as_ptr() as *const f32,
                 self.lattice_workspace.as_mut_ptr(),
                 self.lattice_workspace.bytes(),
                 self.lattice_out_tokens.as_mut_ptr() as *mut i32,
                 null_mut(),
                 null_mut(),
-                as_i32(n_block, "n_block")?,
+                as_i32(m_draft, "m_draft")?,
                 as_i32(n_embd, "n_embd")?,
                 as_i32(cfg.n_vocab, "n_vocab")?,
                 as_i32(cfg.selector_rank, "selector_rank")?,
@@ -1785,23 +1941,8 @@ impl DFlash2Drafter {
                 self.stream.raw(),
             )
         };
-        check_cuda(rc, "baku2_dflash2_lattice_select")?;
-
-        let out_count = n_block - 1;
-        let mut out_bytes = vec![0u8; out_count * 4];
-        self.lattice_out_tokens
-            .copy_to_host_on(&mut out_bytes, self.stream.raw())?;
-        self.stream.sync()?;
-        let mut out = Vec::with_capacity(out_count);
-        for chunk in out_bytes.chunks_exact(4) {
-            let v = i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            ensure!(
-                v >= 0 && (v as usize) < cfg.n_vocab,
-                "DFlash-2 lattice produced out-of-range token id {v}"
-            );
-            out.push(v as u32);
-        }
-        Ok(out)
+        check_cuda(rc, "baku2_dflash2_lattice_select_v2")?;
+        Ok(())
     }
 
     /// Exact greedy speculative verification.

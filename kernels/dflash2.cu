@@ -296,7 +296,8 @@ __global__ void noncausal_swa_attn_split_kernel(
     const uint16_t* __restrict__ k_ctx,
     const uint16_t* __restrict__ v_ctx,
     int n_block,
-    int pos0,
+    const int32_t* __restrict__ d_positions,
+    int pos0_scalar,
     int swa_window,
     int ctx_capacity,
     int n_head,
@@ -309,6 +310,7 @@ __global__ void noncausal_swa_attn_split_kernel(
     const int grp = blockIdx.y;
     const int token_base = blockIdx.z * tile_tokens;
     if (s >= n_splits || grp >= n_head_kv || token_base >= n_block) return;
+    const int pos0 = (d_positions != nullptr) ? d_positions[0] : pos0_scalar;
 
     const int kv_group = n_head / n_head_kv;
     const int warp = threadIdx.x >> 5;
@@ -508,7 +510,8 @@ __global__ void noncausal_swa_attn_scalar_kernel(
     const uint16_t* __restrict__ v_ctx,
     uint16_t* __restrict__ out,
     int n_block,
-    int pos0,
+    const int32_t* __restrict__ d_positions,
+    int pos0_scalar,
     int swa_window,
     int ctx_capacity,
     int n_head,
@@ -518,6 +521,7 @@ __global__ void noncausal_swa_attn_scalar_kernel(
     const int i = blockIdx.x;
     const int grp = blockIdx.y;
     if (i >= n_block || grp >= n_head_kv) return;
+    const int pos0 = (d_positions != nullptr) ? d_positions[0] : pos0_scalar;
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -972,6 +976,116 @@ __global__ void lattice_walk_kernel(
     }
 }
 
+// V2 lattice kernels: rows r = 0..n_rows-1 correspond to original block
+// positions pos = r + 1 (row 0 of the full block is skipped). Both
+// anchor_token and p_min are read from device memory so one captured CUDA
+// Graph per n_block works for all anchor tokens / p_min values.
+__global__ void lattice_score_kernel_v2(
+    const uint16_t* __restrict__ gate_f16,
+    const uint16_t* __restrict__ selector_prev,
+    const uint16_t* __restrict__ selector_next,
+    const int32_t* __restrict__ cand_ids,
+    const float* __restrict__ unary,
+    float* __restrict__ scores,
+    const int32_t* __restrict__ d_anchor,
+    int32_t anchor_scalar,
+    int n_rows,
+    int rank,
+    int top_k,
+    float softcap_post) {
+    const int row_idx = blockIdx.x;  // 0 .. n_rows - 1 (block pos = row_idx + 1)
+    const int prev_idx = blockIdx.y;
+    if (row_idx >= n_rows || prev_idx >= top_k) return;
+    const int32_t anchor_token =
+        (d_anchor != nullptr) ? d_anchor[0] : anchor_scalar;
+
+    extern __shared__ float cond[];
+    const int tid = threadIdx.x;
+    const int prev_id =
+        (row_idx == 0)
+            ? anchor_token
+            : cand_ids[static_cast<size_t>(row_idx - 1) * top_k + prev_idx];
+    if (prev_id < 0) return;
+
+    const uint16_t* gate = gate_f16 + static_cast<size_t>(row_idx) * rank;
+    const uint16_t* prev_row =
+        selector_prev + static_cast<size_t>(prev_id) * rank;
+    for (int r = tid; r < rank; r += blockDim.x) {
+        cond[r] = baku2_half_bits_to_float(gate[r]) *
+                  bf16_bits_to_float(prev_row[r]);
+    }
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+    for (int k = warp; k < top_k; k += nwarps) {
+        const int32_t cur_id =
+            cand_ids[static_cast<size_t>(row_idx) * top_k + k];
+        if (cur_id < 0) continue;
+        const uint16_t* succ_row =
+            selector_next + static_cast<size_t>(cur_id) * rank;
+        float sum = 0.0f;
+        for (int r = lane; r < rank; r += 32) {
+            sum += bf16_bits_to_float(succ_row[r]) * cond[r];
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum += __shfl_down_sync(0xffffffffu, sum, off);
+        }
+        if (lane == 0) {
+            float s = unary[static_cast<size_t>(row_idx) * top_k + k] + sum;
+            if (softcap_post > 0.0f) {
+                s = softcap_post * tanhf(s / softcap_post);
+            }
+            scores[(static_cast<size_t>(row_idx) * top_k + prev_idx) * top_k + k] =
+                s;
+        }
+    }
+}
+
+__global__ void lattice_walk_kernel_v2(
+    const int32_t* __restrict__ cand_ids,
+    const float* __restrict__ scores,
+    int32_t* __restrict__ out_tokens,
+    int n_rows,
+    int top_k,
+    const float* __restrict__ d_p_min,
+    float p_min_scalar) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const float p_min = (d_p_min != nullptr) ? d_p_min[0] : p_min_scalar;
+    int prev = 0;
+    for (int r = 0; r < n_rows; ++r) {
+        const float* row =
+            scores + (static_cast<size_t>(r) * top_k + prev) * top_k;
+        int best_k = 0;
+        float best_v = row[0];
+        for (int k = 1; k < top_k; ++k) {
+            const float v = row[k];
+            if (v > best_v) {
+                best_v = v;
+                best_k = k;
+            }
+        }
+        if (p_min > 0.0f) {
+            float sum = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                sum += expf(row[k] - best_v);
+            }
+            const float prob = 1.0f / sum;
+            if (prob < p_min) {
+                for (int rr = r; rr < n_rows; ++rr) {
+                    out_tokens[rr] = -1;
+                }
+                return;
+            }
+        }
+        out_tokens[r] =
+            cand_ids[static_cast<size_t>(r) * top_k + best_k];
+        prev = best_k;
+    }
+}
+
 // ===========================================================================
 // Helper kernels
 // ===========================================================================
@@ -1126,6 +1240,65 @@ __global__ void residual_add_kernel(
     }
 }
 
+static int launch_dflash_swa_attn_impl(
+    const uint16_t* q,
+    const uint16_t* k_block,
+    const uint16_t* v_block,
+    const uint16_t* k_ctx_cache,
+    const uint16_t* v_ctx_cache,
+    uint16_t* out,
+    const int32_t* d_positions,
+    int pos0_scalar,
+    int n_block,
+    int swa_window,
+    int ctx_capacity,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    float attn_scale,
+    void* stream) {
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    const int kv_group = n_head / n_head_kv;
+    const bool fast = (n_head <= kAttnMaxHeads) && (n_block <= kAttnMaxBlock) &&
+                      (head_dim <= kAttnMaxHeadDim) && ((head_dim & 3) == 0) &&
+                      (kv_group <= 16);
+    if (fast) {
+        // Launch geometry must not depend on pos0 for CUDA Graph capture.
+        const int max_keys = swa_window + n_block;
+        int n_splits = (max_keys + 127) / 128;
+        if (n_splits < 1) n_splits = 1;
+        if (n_splits > kAttnMaxSplits) n_splits = kAttnMaxSplits;
+        const int tile_tokens = min(n_block, max(1, 16 / kv_group));
+        const int n_token_tiles = (n_block + tile_tokens - 1) / tile_tokens;
+        const int n_rows = n_block * n_head;
+        const dim3 grid1(static_cast<unsigned>(n_splits),
+                         static_cast<unsigned>(n_head_kv),
+                         static_cast<unsigned>(n_token_tiles));
+        const dim3 block1(static_cast<unsigned>(tile_tokens * kv_group * 32));
+        if (block1.x > kAttnMaxThreads) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        noncausal_swa_attn_split_kernel<<<grid1, block1, 0, s>>>(
+            q, k_block, v_block, k_ctx_cache, v_ctx_cache, n_block, d_positions,
+            pos0_scalar, swa_window, ctx_capacity, n_head, n_head_kv, head_dim,
+            attn_scale, n_splits, tile_tokens);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
+        const dim3 grid2(static_cast<unsigned>(n_rows));
+        noncausal_swa_attn_combine_kernel<<<grid2, 128, 0, s>>>(
+            out, n_block, n_head, head_dim, n_splits);
+        return static_cast<int>(cudaGetLastError());
+    }
+    const int warps = min(kv_group, 8);
+    const dim3 grid(static_cast<unsigned>(n_block), static_cast<unsigned>(n_head_kv));
+    const dim3 block(static_cast<unsigned>(warps * 32));
+    noncausal_swa_attn_scalar_kernel<<<grid, block, 0, s>>>(
+        q, k_block, v_block, k_ctx_cache, v_ctx_cache, out, n_block, d_positions,
+        pos0_scalar, swa_window, ctx_capacity, n_head, n_head_kv, head_dim,
+        attn_scale);
+    return static_cast<int>(cudaGetLastError());
+}
+
 }  // namespace
 
 extern "C" {
@@ -1212,44 +1385,42 @@ int baku2_dflash_noncausal_swa_attn_f16(
         n_head % n_head_kv != 0 || head_dim <= 0 || head_dim > 128) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-    const int kv_group = n_head / n_head_kv;
-    const bool fast = (n_head <= kAttnMaxHeads) && (n_block <= kAttnMaxBlock) &&
-                      (head_dim <= kAttnMaxHeadDim) && ((head_dim & 3) == 0) &&
-                      (kv_group <= 16);
-    if (fast) {
-        const int max_keys = min(swa_window, pos0 > 0 ? pos0 : 0) + n_block;
-        int n_splits = (max_keys + 127) / 128;
-        if (n_splits < 1) n_splits = 1;
-        if (n_splits > kAttnMaxSplits) n_splits = kAttnMaxSplits;
-        const int tile_tokens = min(n_block, max(1, 16 / kv_group));
-        const int n_token_tiles = (n_block + tile_tokens - 1) / tile_tokens;
-        const int n_rows = n_block * n_head;
-        const dim3 grid1(static_cast<unsigned>(n_splits),
-                         static_cast<unsigned>(n_head_kv),
-                         static_cast<unsigned>(n_token_tiles));
-        const dim3 block1(static_cast<unsigned>(tile_tokens * kv_group * 32));
-        if (block1.x > kAttnMaxThreads) {
-            return static_cast<int>(cudaErrorInvalidValue);
-        }
-        noncausal_swa_attn_split_kernel<<<grid1, block1, 0, s>>>(
-            q, k_block, v_block, k_ctx_cache, v_ctx_cache, n_block, pos0,
-            swa_window, ctx_capacity, n_head, n_head_kv, head_dim, attn_scale,
-            n_splits, tile_tokens);
-        cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) return static_cast<int>(err);
-        const dim3 grid2(static_cast<unsigned>(n_rows));
-        noncausal_swa_attn_combine_kernel<<<grid2, 128, 0, s>>>(
-            out, n_block, n_head, head_dim, n_splits);
-        return static_cast<int>(cudaGetLastError());
+    return launch_dflash_swa_attn_impl(
+        q, k_block, v_block, k_ctx_cache, v_ctx_cache, out, nullptr, pos0,
+        n_block, swa_window, ctx_capacity, n_head, n_head_kv, head_dim,
+        attn_scale, stream);
+}
+
+int baku2_dflash_noncausal_swa_attn_f16_v2(
+    const uint16_t* q,
+    const uint16_t* k_block,
+    const uint16_t* v_block,
+    const uint16_t* k_ctx_cache,
+    const uint16_t* v_ctx_cache,
+    uint16_t* out,
+    const int32_t* d_positions,
+    int n_block,
+    int swa_window,
+    int ctx_capacity,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    float attn_scale,
+    void* stream) {
+    if (n_block <= 0) return 0;
+    if (q == nullptr || k_block == nullptr || v_block == nullptr ||
+        k_ctx_cache == nullptr || v_ctx_cache == nullptr || out == nullptr ||
+        d_positions == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
     }
-    const int warps = min(kv_group, 8);
-    const dim3 grid(static_cast<unsigned>(n_block), static_cast<unsigned>(n_head_kv));
-    const dim3 block(static_cast<unsigned>(warps * 32));
-    noncausal_swa_attn_scalar_kernel<<<grid, block, 0, s>>>(
-        q, k_block, v_block, k_ctx_cache, v_ctx_cache, out, n_block, pos0, swa_window,
-        ctx_capacity, n_head, n_head_kv, head_dim, attn_scale);
-    return static_cast<int>(cudaGetLastError());
+    if (swa_window <= 0 || ctx_capacity <= 0 || n_head <= 0 || n_head_kv <= 0 ||
+        n_head % n_head_kv != 0 || head_dim <= 0 || head_dim > 128) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    return launch_dflash_swa_attn_impl(
+        q, k_block, v_block, k_ctx_cache, v_ctx_cache, out, d_positions, 0,
+        n_block, swa_window, ctx_capacity, n_head, n_head_kv, head_dim,
+        attn_scale, stream);
 }
 
 size_t baku2_dflash2_lattice_workspace_bytes(int n_tokens, int rank, int top_k) {
@@ -1388,6 +1559,149 @@ int baku2_dflash2_lattice_select(
         // 4. greedy walk over the lattice.
         lattice_walk_kernel<<<1, 1, 0, s>>>(
             cand_ids, scores, out_tokens, n_tokens, top_k);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+
+    // 5. Optional copies of candidates/scores.
+    if (out_candidates != nullptr) {
+        const cudaError_t err = cudaMemcpyAsync(
+            out_candidates, cand_ids, nt * k * sizeof(int32_t),
+            cudaMemcpyDeviceToDevice, s);
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+    if (out_scores != nullptr) {
+        const cudaError_t err = cudaMemcpyAsync(
+            out_scores, scores, nt * k * k * sizeof(float),
+            cudaMemcpyDeviceToDevice, s);
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+int baku2_dflash2_lattice_select_v2(
+    const uint16_t* hidden,
+    const float* logits,
+    const uint16_t* selector_hidden,
+    const uint16_t* selector_predecessor,
+    const uint16_t* selector_successor,
+    const int32_t* d_anchor_token,
+    const float* d_p_min,
+    void* workspace,
+    size_t workspace_bytes,
+    int32_t* out_tokens,
+    int32_t* out_candidates,
+    float* out_scores,
+    int n_rows,
+    int n_embd,
+    int n_vocab,
+    int rank,
+    int top_k,
+    float softcap_post,
+    void* stream) {
+    if (n_rows <= 0) return 0;
+    if (hidden == nullptr || logits == nullptr || selector_hidden == nullptr ||
+        selector_predecessor == nullptr || selector_successor == nullptr ||
+        d_anchor_token == nullptr || workspace == nullptr || out_tokens == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (n_embd <= 0 || n_vocab <= 0 || rank <= 0 || top_k <= 0 ||
+        top_k > kLatticeTopKMax || top_k > n_vocab) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (static_cast<size_t>(rank) * sizeof(float) > 48u * 1024u) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const size_t required =
+        baku2_dflash2_lattice_workspace_bytes(n_rows, rank, top_k);
+    if (workspace_bytes < required) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    const size_t nt = static_cast<size_t>(n_rows);
+    const size_t r = static_cast<size_t>(rank);
+    const size_t k = static_cast<size_t>(top_k);
+    uint8_t* ws = static_cast<uint8_t*>(workspace);
+    size_t off = 0;
+    int32_t* cand_ids = reinterpret_cast<int32_t*>(ws + off);
+    off += align256(nt * k * sizeof(int32_t));
+    float* unary = reinterpret_cast<float*>(ws + off);
+    off += align256(nt * k * sizeof(float));
+    uint16_t* gate = reinterpret_cast<uint16_t*>(ws + off);
+    off += align256(nt * r * sizeof(uint16_t));
+    float* scores = reinterpret_cast<float*>(ws + off);
+
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+
+    // 1. gate = hidden @ selector_hidden^T -> [n_rows, rank] FP16.
+    {
+        const dim3 grid(
+            static_cast<unsigned>((rank + kBf16Warps - 1) / kBf16Warps),
+            static_cast<unsigned>((n_rows + kBf16TileM - 1) / kBf16TileM));
+        const dim3 block(kBf16BlockThreads);
+        if ((n_embd & 7) == 0) {
+            bf16_linear_f16_vec_kernel<<<grid, block, 0, s>>>(
+                selector_hidden, hidden, gate, n_rows, rank, n_embd);
+        } else {
+            bf16_linear_f16_scalar_kernel<<<grid, block, 0, s>>>(
+                selector_hidden, hidden, gate, n_rows, rank, n_embd);
+        }
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+
+    // 2. top-k candidates + unary logits per row.
+    {
+        bool fast_topk = n_rows <= kTopKMaxTokens && top_k <= kLatticeFastTopKMax &&
+                         n_vocab > 0;
+        int n_blocks = 0;
+        int n_chunk = 0;
+        if (fast_topk) {
+            n_blocks = min(kTopKMaxBlocks, max(1, n_vocab));
+            n_chunk = (n_vocab + n_blocks - 1) / n_blocks;
+            if (static_cast<size_t>(n_chunk) * sizeof(float) > 40u * 1024u) {
+                fast_topk = false;
+            }
+        }
+        if (fast_topk) {
+            const dim3 grid1(static_cast<unsigned>(n_blocks),
+                             static_cast<unsigned>(n_rows));
+            const dim3 block(kLatticeThreads);
+            lattice_topk_stage1_kernel<<<grid1, block,
+                                         static_cast<size_t>(n_chunk) * sizeof(float), s>>>(
+                logits, n_vocab, top_k, n_chunk, n_blocks);
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) return static_cast<int>(err);
+            const dim3 grid2(static_cast<unsigned>(n_rows));
+            lattice_topk_stage2_kernel<<<grid2, block, 0, s>>>(
+                cand_ids, unary, n_rows, top_k, n_blocks);
+            err = cudaGetLastError();
+            if (err != cudaSuccess) return static_cast<int>(err);
+        } else {
+            const dim3 grid(static_cast<unsigned>(n_rows));
+            const dim3 block(kLatticeThreads);
+            lattice_topk_legacy_kernel<<<grid, block, 0, s>>>(
+                logits, cand_ids, unary, n_rows, n_vocab, top_k);
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) return static_cast<int>(err);
+        }
+    }
+
+    // 3. lattice scores for rows 0..n_rows-1 (block positions 1..n_block-1).
+    {
+        const dim3 grid(static_cast<unsigned>(n_rows),
+                        static_cast<unsigned>(top_k));
+        const dim3 block(512);
+        const size_t shmem = static_cast<size_t>(rank) * sizeof(float);
+        lattice_score_kernel_v2<<<grid, block, shmem, s>>>(
+            gate, selector_predecessor, selector_successor, cand_ids, unary,
+            scores, d_anchor_token, 0, n_rows, rank, top_k, softcap_post);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
+
+        // 4. greedy walk with optional p_min confidence truncation.
+        lattice_walk_kernel_v2<<<1, 1, 0, s>>>(
+            cand_ids, scores, out_tokens, n_rows, top_k, d_p_min, 0.0f);
         err = cudaGetLastError();
         if (err != cudaSuccess) return static_cast<int>(err);
     }

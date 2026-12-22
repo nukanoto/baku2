@@ -2235,6 +2235,90 @@ fn test_dflash2_speculative_e2e_matches_greedy() {
 }
 
 #[test]
+fn test_verify_cuda_graph_matches_eager() {
+    let _g = gpu_guard();
+    let (mut model, _cpu) = build_tiny_model(0xA1A1, KvDtype::F16);
+    let cfg = model.config().clone();
+    let draft_gguf = build_tiny_drafter_gguf(0xD1A2);
+    model.load_dflash2(&draft_gguf).unwrap();
+    assert!(model.has_dflash2());
+
+    let mut rng = StdRng::seed_from_u64(0xA1A1 ^ 0x3456);
+    let n_prefill = 10usize;
+    let target_gen_len = 20usize;
+    let prefill_tokens: Vec<u32> = (0..n_prefill)
+        .map(|_| rng.gen_range(0..cfg.n_vocab as u32))
+        .collect();
+
+    // Baseline single-token greedy decode.
+    model.set_use_cuda_graph(true);
+    model.reset_cache().unwrap();
+    let prefill_logits = model.prefill(&prefill_tokens).unwrap();
+    let first = greedy_argmax(&prefill_logits);
+    let mut baseline = Vec::with_capacity(target_gen_len);
+    baseline.push(first);
+    while baseline.len() < target_gen_len {
+        let prev = *baseline.last().unwrap();
+        let pos = n_prefill + baseline.len() - 1;
+        baseline.push(model.decode_token_greedy(prev, pos).unwrap());
+    }
+
+    let combos = [
+        (false, 0.0f32, "eager p_min=0.0"),
+        (true, 0.0, "graph p_min=0.0"),
+        (false, 0.5, "eager p_min=0.5"),
+        (true, 0.5, "graph p_min=0.5"),
+    ];
+    let mut saw_empty_drafts = false;
+    let mut saw_multi_drafted = false;
+    for &(use_graph, p_min, label) in &combos {
+        model.set_use_cuda_graph(use_graph);
+        model.set_draft_p_min(p_min);
+        assert_eq!(model.cuda_graph_enabled(), use_graph);
+        assert_eq!(model.draft_p_min(), p_min);
+        model.reset_cache().unwrap();
+
+        let logits = model.prefill(&prefill_tokens).unwrap();
+        let first = greedy_argmax(&logits);
+        let mut tokens = Vec::with_capacity(target_gen_len + 8);
+        tokens.push(first);
+        let mut anchor = first;
+        let mut pos0 = n_prefill;
+        let mut steps = 0usize;
+        while tokens.len() < target_gen_len {
+            let step = model
+                .decode_speculative_step(anchor, pos0, 4)
+                .unwrap_or_else(|e| panic!("{label}: spec step {steps} at pos0={pos0}: {e:#}"));
+            assert!(!step.tokens.is_empty());
+            assert_eq!(step.tokens.len(), step.n_accepted + 1);
+            assert!(step.n_accepted <= step.n_drafted);
+            if step.n_drafted == 0 {
+                saw_empty_drafts = true;
+            }
+            if step.n_drafted > 0 {
+                saw_multi_drafted = true;
+            }
+            tokens.extend_from_slice(&step.tokens);
+            anchor = *step.tokens.last().unwrap();
+            pos0 += step.n_accepted + 1;
+            steps += 1;
+        }
+        assert_eq!(
+            &tokens[..target_gen_len],
+            &baseline[..],
+            "{label}: speculative emitted tokens must match greedy decode"
+        );
+    }
+    assert!(
+        model.verify_cuda_graphs_captured() > 0,
+        "graph-enabled speculative steps must have captured verify graphs"
+    );
+    // p_min=0.0 always drafts; p_min=0.5 typically supplies variable/empty m.
+    assert!(saw_multi_drafted, "expected at least one non-empty draft batch");
+    let _ = saw_empty_drafts;
+}
+
+#[test]
 fn test_argmax_batch_f32() {
     let _g = gpu_guard();
     let stream = CudaStream::new().unwrap();
@@ -2480,6 +2564,64 @@ fn bench_gemv_f32_m_latency(
     (gbps, latency_us)
 }
 
+fn bench_gemm_f16_tflops(
+    stream: &CudaStream,
+    cublas: &CublasHandle,
+    dtype: GgmlType,
+    n_out: usize,
+    k_in: usize,
+    m: usize,
+    iters: usize,
+) -> (f64, f64) {
+    let weight_bytes = dtype.tensor_bytes(n_out * k_in);
+    let w_dev = DeviceBuf::from_slice(&vec![0x20u8; weight_bytes]).unwrap();
+    let x_host: Vec<f32> = (0..m * k_in)
+        .map(|i| ((i * 29 + 17) % 199) as f32 / 99.0 - 1.0)
+        .collect();
+    let x_dev = DeviceBuf::from_slice(&bytes_f16(&x_host)).unwrap();
+    let mut y_dev = DeviceBuf::alloc(m * n_out * 2).unwrap();
+    let mut scratch = DeviceBuf::alloc(64 << 20).unwrap();
+
+    for _ in 0..2 {
+        linear_quant_f16(
+            cublas,
+            &w_dev,
+            dtype,
+            &x_dev,
+            &mut y_dev,
+            &mut scratch,
+            m,
+            n_out,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        linear_quant_f16(
+            cublas,
+            &w_dev,
+            dtype,
+            &x_dev,
+            &mut y_dev,
+            &mut scratch,
+            m,
+            n_out,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let secs = t0.elapsed().as_secs_f64();
+    let flops = 2.0 * (m as f64) * (n_out as f64) * (k_in as f64);
+    let tflops = flops * iters as f64 / secs / 1e12;
+    let latency_us = secs / iters as f64 * 1e6;
+    (tflops, latency_us)
+}
+
 #[test]
 fn test_q4k_microbenchmark() {
     let _g = gpu_guard();
@@ -2671,6 +2813,36 @@ fn test_q4k_microbenchmark() {
             "[baku2 benchmark] Q4_K GEMM (M={m}, n_out={n_out}, k_in={k_in}): {tflops:.2} TFLOPS"
         );
         assert!(tflops.is_finite() && tflops > 0.0);
+    }
+
+    // 6b. Real Muse Glimmer 512-token prefill GEMM shapes.
+    {
+        let m = 512usize;
+        for &(dtype, n_out, k_in, iters, label) in &[
+            (GgmlType::Q4K, 6656usize, 6656usize, 16usize, "Q4_K GEMM 6656x6656"),
+            (
+                GgmlType::Q4K,
+                19968usize,
+                6656usize,
+                8usize,
+                "Q4_K GEMM 19968x6656",
+            ),
+            (
+                GgmlType::Q6K,
+                6656usize,
+                19968usize,
+                8usize,
+                "Q6_K GEMM 6656x19968",
+            ),
+        ] {
+            let (tflops, latency_us) =
+                bench_gemm_f16_tflops(&stream, &cublas, dtype, n_out, k_in, m, iters);
+            println!(
+                "[baku2 benchmark] {label} (M={m}, n_out={n_out}, k_in={k_in}): {tflops:.2} TFLOPS, {latency_us:.1} us/call"
+            );
+            assert!(tflops.is_finite() && tflops > 0.0);
+            assert!(latency_us.is_finite() && latency_us > 0.0);
+        }
     }
 
     // 7. GPU argmax correctness + latency at n_vocab=202048.

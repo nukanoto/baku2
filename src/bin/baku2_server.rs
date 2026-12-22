@@ -72,6 +72,10 @@ struct Args {
     #[arg(long, default_value_t = 7)]
     draft_n: usize,
 
+    /// Minimum softmax probability threshold for DFlash-2 draft truncation (0.0 disables; llama.cpp default: 0.10)
+    #[arg(long, default_value_t = 0.10)]
+    draft_p_min: f32,
+
     /// Disable CUDA Graph capture/replay for single-token decode (A/B benchmarking).
     #[arg(long)]
     no_cuda_graph: bool,
@@ -960,6 +964,7 @@ async fn main() -> Result<()> {
         model.set_use_cuda_graph(false);
         tracing::info!("CUDA Graph decode disabled (--no-cuda-graph)");
     }
+    model.set_draft_p_min(args.draft_p_min);
     if let Some(draft_path) = &args.draft {
         let draft_gguf = GgufFile::open(draft_path)
             .with_context(|| format!("failed to open drafter GGUF {}", draft_path.display()))?;
@@ -967,9 +972,10 @@ async fn main() -> Result<()> {
             .load_dflash2(&draft_gguf)
             .with_context(|| format!("failed to load DFlash-2 drafter {}", draft_path.display()))?;
         tracing::info!(
-            "loaded DFlash-2 drafter: {} (draft_n={})",
+            "loaded DFlash-2 drafter: {} (draft_n={}, draft_p_min={})",
             draft_path.display(),
-            args.draft_n
+            args.draft_n,
+            args.draft_p_min
         );
     }
     tracing::info!(
@@ -1102,6 +1108,8 @@ mod tests {
             "/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
             "--draft-n",
             "5",
+            "--draft-p-min",
+            "0.25",
             "--no-cuda-graph",
             "--global-kv",
             "q4_1",
@@ -1115,6 +1123,7 @@ mod tests {
             ))
         );
         assert_eq!(args.draft_n, 5);
+        assert!((args.draft_p_min - 0.25).abs() < 1e-6);
         assert!(args.no_cuda_graph);
         assert_eq!(args.global_kv, "q4_1");
     }

@@ -81,6 +81,26 @@ int baku2_dflash_noncausal_swa_attn_f16(
     float attn_scale,
     void* stream);
 
+// CUDA-Graph-safe variant: reads pos0 from d_positions[0] (device int32)
+// instead of a host scalar. Launch geometry depends only on n_block and
+// swa_window, so one captured graph works for all pos0 values.
+int baku2_dflash_noncausal_swa_attn_f16_v2(
+    const uint16_t* q,
+    const uint16_t* k_block,
+    const uint16_t* v_block,
+    const uint16_t* k_ctx_cache,
+    const uint16_t* v_ctx_cache,
+    uint16_t* out,
+    const int32_t* d_positions,
+    int n_block,
+    int swa_window,
+    int ctx_capacity,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    float attn_scale,
+    void* stream);
+
 // Required workspace bytes for baku2_dflash2_lattice_select. The layout is
 // private to the implementation; the caller only needs to allocate at least
 // this many 256-byte-aligned device bytes.
@@ -138,6 +158,38 @@ int baku2_dflash2_lattice_select(
     float softcap_post,
     void* stream);
 
+// CUDA-Graph-safe selector/lattice v2 (skips full-block row 0):
+//   hidden : [n_rows, n_embd]  rows = original block positions 1..n_block-1
+//   logits : [n_rows, n_vocab]
+//   d_anchor_token : device ptr, d_anchor_token[0] = anchor token id
+//   d_p_min        : device ptr, d_p_min[0] = confidence threshold (may be NULL = 0)
+//   out_tokens     : [n_rows] draft token ids; truncated tail marked with -1
+//   out_candidates : optional [n_rows, top_k]
+//   out_scores     : optional [n_rows, top_k, top_k] layout [row][prev][cur]
+// Row r==0 uses the anchor as predecessor; r>=1 uses cand_ids[r-1][prev_idx].
+// If p_min > 0 and softmax confidence of the argmax is < p_min, the walk stops
+// early and marks out_tokens[r..] = -1.
+int baku2_dflash2_lattice_select_v2(
+    const uint16_t* hidden,
+    const float* logits,
+    const uint16_t* selector_hidden,
+    const uint16_t* selector_predecessor,
+    const uint16_t* selector_successor,
+    const int32_t* d_anchor_token,
+    const float* d_p_min,
+    void* workspace,
+    size_t workspace_bytes,
+    int32_t* out_tokens,
+    int32_t* out_candidates,
+    float* out_scores,
+    int n_rows,
+    int n_embd,
+    int n_vocab,
+    int rank,
+    int top_k,
+    float softcap_post,
+    void* stream);
+
 // ===========================================================================
 // Helper kernels used by the Rust DFlash-2 drafter
 // ===========================================================================
@@ -156,9 +208,10 @@ int baku2_dflash2_concat_features_f16(
     int n_embd,
     void* stream);
 
-// RMS-norm each K head (weighted, eps) + NORM RoPE (adjacent pairs,
-// theta^(-2j/head_dim)) at each token's absolute position, copy V unchanged,
-// and write both into the SWA context ring buffers at slot = pos % capacity.
+// RMS-norm each K head (weighted, eps) + NEOX RoPE (half-split pairs
+// (i, i + head_dim/2), theta^(-2i/head_dim)) at each token's absolute position,
+// copy V unchanged, and write both into the SWA context ring buffers at
+// slot = pos % capacity.
 //   k_in/v_in : [n_tokens, n_head_kv, head_dim] FP16
 //   positions : [n_tokens] int32
 //   k_cache/v_cache : [cache_capacity, n_head_kv, head_dim] FP16
@@ -177,7 +230,7 @@ int baku2_dflash_inject_kv_f16(
     float rms_eps,
     void* stream);
 
-// In-place per-head weighted RMS norm + NORM RoPE for draft block Q and K:
+// In-place per-head weighted RMS norm + NEOX RoPE for draft block Q and K:
 //   q : [n_tokens, n_head, head_dim] FP16
 //   k : [n_tokens, n_head_kv, head_dim] FP16
 // Uses q_norm_w / k_norm_w (length head_dim) and positions [n_tokens].
