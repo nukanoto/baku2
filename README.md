@@ -54,15 +54,15 @@ All host orchestration is Rust. Performance-critical GPU compute lives in handwr
 
 | Kernel | Performance |
 | --- | --- |
-| `Q4_K_REPACK` linear (`6656×6656`, `M=1` / `M=8` / `M=16` / `M=512`) | **704.1** / **696.6** / **689.2 GB/s** / **135.8 TFLOPS** |
-| `Q4_K_REPACK` linear (`19968×6656`, `M=512`) | **156.7 TFLOPS** (`868.8 µs`) |
-| `Q4_K_REPACK` fused QKVG (`8704×6656`, `M=1` / `M=8` / `M=512`) | **735.9** / **733.9 GB/s** / **137.4 TFLOPS** (`431.8 µs`) |
-| `Q4_K_REPACK` Fused FFN Decode (`19968×6656`, `M=1` / `M=8`) | **830.1** / **827.9 GB/s** effective (~98% physical `cudaMemcpy` ceiling) |
-| `Q6_K_REPACK` `ffn_down` (`6656×19968`, `M=1` / `M=8` / `M=512`) | **799.9** / **791.6 GB/s** / **121.5 TFLOPS** (`1.120 ms`) |
-| `Q8_0` GEMV FP32-out `lm_head` (`8192×6656`, `M=8` / `M=16`) | **751.2** / **740.4 GB/s** (`77.1` / `78.2 µs`) |
-| 4K Prefill FlashAttention-2 (`BQ=8`, `ldmatrix.x4`, FP16-acc) | SWA **0.343 ms** / Global FP16 **0.610 ms** / Global Q4_1 **0.608 ms** |
+| `Q4_K_REPACK` linear (`6656×6656`, `M=1` / `M=8` / `M=16` / `M=1024`) | **695.4** / **699.3** / **689.3 GB/s** / **137.3 TFLOPS** |
+| `Q4_K_REPACK` linear (`19968×6656`, `M=512` / `M=1024`) | **157.5** / **157.6 TFLOPS** (`864.1 µs` / `1.728 ms`) |
+| `Q4_K_REPACK` fused QKVG (`8704×6656`, `M=1` / `M=8` / `M=1024`) | **743.4** / **735.4 GB/s** / **139.9 TFLOPS** (`848.3 µs`) |
+| `Q4_K_REPACK` Fused FFN (`19968×6656`, `M=1` / `M=8` / `M=1024`) | **840.4** / **836.9 GB/s** (~98% physical `cudaMemcpy` ceiling) / **152.4 TFLOPS** |
+| `Q6_K_REPACK` `ffn_down` (`6656×19968`, `M=1` / `M=8` / `M=512`) | **805.0** / **798.2 GB/s** / **122.5 TFLOPS** (`1.111 ms`) |
+| `Q8_0` GEMV FP32-out `lm_head` (`8192×6656`, `M=8` / `M=16`) | **749.4** / **745.3 GB/s** (`77.3` / `77.7 µs`) |
+| 4K–32K Prefill FlashAttention-2 (`BQ=16`, XOR-swizzled, register-resident P) | 4K SWA **0.245 ms** / 4K Global FP16 **0.446 ms** / 4K Global Q4_1 **0.463 ms** (`nt=512`); 32K Global Q4_1 **6.55 ms** (`nt=1024`) |
 | Vectorized `ops.cu` (`M=512`, `n_embd=6656`) | `qk_norm+rope+kv` **7.9 µs** / `swiglu` **820 GB/s** / `rms_norm` **775 GB/s** |
-| GPU `argmax_f32` (`M=1` / `M=8`, `n_vocab=202048`) | **4.69 µs** / **10.08 µs** |
+| GPU `argmax_f32` (`M=1` / `M=8`, `n_vocab=202048`) | **4.80 µs** / **10.08 µs** |
 
 #### End-to-end 30B + DFlash-2 (`Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf` 17.92 GB, `--global-kv q4_1`, `--draft-p-min 0.10`, greedy)
 
@@ -71,10 +71,10 @@ All host orchestration is Rust. Performance-critical GPU compute lives in handwr
 | EN-256 (Pure 30B, CUDA Graph ON) | 405.5 tok/s (26 tok) | **38.58 tok/s** | ~38–42 tok/s |
 | EN-256 (+ DFlash-2, `draft-n=7`) | 415.6 tok/s (26 tok) | **91.72 tok/s** (32.0 steps/s, lossless!) | 89.2 tok/s |
 | JA-256 (+ DFlash-2, `draft-n=7`) | 757.4 tok/s (48 tok) | **82.91 tok/s** (31.6 steps/s) | 108.2 tok/s |
-| 4K Context (Pure 30B / + DFlash-2) | **2,058.6** / **2,023.5 tok/s** (1.99 s) | **206.02 tok/s** (mean 8.0) | 1,493.7 prefill / 146.2 decode (**+38% prefill**) |
-| 8K Context (+ DFlash-2, `draft-n=7`) | **1,971.4 tok/s** (4.16 s) | **197.52 tok/s** | — |
-| 16K Context (+ DFlash-2, `draft-n=7`) | **1,939.6 tok/s** (8.45 s) | **179.18 tok/s** | — |
-| 32K Context (+ DFlash-2, `draft-n=7`) | **1,803.4 tok/s** (18.17 s) | **147.45 tok/s** | — |
+| 4K Context (Pure 30B / + DFlash-2, `ubatch=1024`) | **2,097.1** / **2,060.3 tok/s** (1.95 s) | **203.82 tok/s** (mean 8.0) | 1,493.7 prefill / 146.2 decode (**+40.4% prefill**) |
+| 8K Context (+ DFlash-2, `ubatch=2048`) | **2,011.9 tok/s** (4.07 s) | **194.57 tok/s** | — |
+| 16K Context (+ DFlash-2, `ubatch=2048`) | **1,978.3 tok/s** (8.28 s) | **178.82 tok/s** | — |
+| 32K Context (+ DFlash-2, `ubatch=1024`) | **1,875.0 tok/s** (17.48 s) | **144.87 tok/s** | — |
 
 Run the microbenchmarks yourself with:
 
@@ -129,7 +129,9 @@ draft acceptance: 71.4% (25/35), mean len: 4.57
 ```
 
 Useful flags:
-- `--draft <PATH>`: optional DFlash-2 drafter GGUF (`--draft-n <N>` default `7`, max draft tokens per step).
+- `--draft <PATH>`: optional DFlash-2 drafter GGUF (`--draft-n <N>` default `7`, `--draft-p-min <F>` default `0.10`).
+- `--ubatch <N>`: prefill micro-batch size (`1..=2048`, default `1024`).
+- `--bench-prefill <N>`: synthesize a deterministic `N`-token prompt for prefill benchmarking (auto-adjusts `--max-ctx`).
 - `--temperature 0`: greedy decode. With `--draft` uses speculative steps; without `--draft` uses GPU `argmax` (`decode_token_greedy`). `--temperature > 0` uses the CPU sampler (`temperature`, `--top-p`, `--top-k`).
 - `--global-kv q4_1`: 4-bit Global KV cache (default `f16`).
 - `--no-cuda-graph`: disable CUDA Graph capture/replay for A/B benchmarking.

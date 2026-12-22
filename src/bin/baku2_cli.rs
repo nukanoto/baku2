@@ -13,7 +13,7 @@ use clap::Parser;
 
 use baku2::dflash2::DFlash2Config;
 use baku2::gguf::{GgufFile, MetadataValue};
-use baku2::model::MuseGlimmerModel;
+use baku2::model::{MuseGlimmerModel, MAX_UBATCH};
 use baku2::sampler::Sampler;
 use baku2::tokenizer::BpeTokenizer;
 use baku2::types::{KvDtype, SamplingParams};
@@ -80,6 +80,10 @@ struct Args {
     /// Synthesize a deterministic prompt of exactly N tokens (ignoring --prompt) for prefill benchmarking
     #[arg(long, default_value_t = 0)]
     bench_prefill: usize,
+
+    /// Maximum prefill micro-batch (chunk) size (default: 1024; try 512, 1024, or 2048)
+    #[arg(long, default_value_t = 1024)]
+    ubatch: usize,
 
     /// Parse the GGUF header, load the tokenizer, print a summary, and exit
     /// without touching the GPU. With --draft, also validate the DFlash-2
@@ -348,13 +352,15 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
         );
     }
     let cfg = gguf.model_config(effective_max_ctx, global_kv)?;
+    let load_ubatch = args.ubatch.clamp(1, MAX_UBATCH).min(effective_max_ctx);
 
     eprintln!(
-        "loading model: {} layers, embd={}, vocab={}, max_ctx={}, global_kv={:?}",
-        cfg.n_layer, cfg.n_embd, cfg.n_vocab, cfg.max_ctx, cfg.global_kv_dtype
+        "loading model: {} layers, embd={}, vocab={}, max_ctx={}, global_kv={:?}, ubatch={}",
+        cfg.n_layer, cfg.n_embd, cfg.n_vocab, cfg.max_ctx, cfg.global_kv_dtype, load_ubatch
     );
-    let mut model = MuseGlimmerModel::load(&gguf, effective_max_ctx, global_kv)
-        .context("failed to load Muse Glimmer model")?;
+    let mut model =
+        MuseGlimmerModel::load_with_ubatch(&gguf, effective_max_ctx, global_kv, args.ubatch)
+            .context("failed to load Muse Glimmer model")?;
     model.reset_cache().context("failed to reset KV cache")?;
     if args.no_cuda_graph {
         model.set_use_cuda_graph(false);
@@ -645,6 +651,7 @@ mod tests {
         assert_eq!(args.draft_n, 7);
         assert!((args.draft_p_min - 0.10).abs() < 1e-6);
         assert_eq!(args.bench_prefill, 0);
+        assert_eq!(args.ubatch, 1024);
         assert!(!args.no_cuda_graph);
     }
 
@@ -666,6 +673,22 @@ mod tests {
             Args::try_parse_from(["baku2_cli", "--model", "/models/model.gguf"]).unwrap();
         assert_eq!(default_args.bench_prefill, 0);
         assert_eq!(effective_max_ctx_for(&default_args), 4096);
+    }
+
+    #[test]
+    fn cli_args_parse_ubatch() {
+        let args = Args::try_parse_from([
+            "baku2_cli",
+            "--model",
+            "/models/model.gguf",
+            "--ubatch",
+            "2048",
+        ])
+        .unwrap();
+        assert_eq!(args.ubatch, 2048);
+        let default_args =
+            Args::try_parse_from(["baku2_cli", "--model", "/models/model.gguf"]).unwrap();
+        assert_eq!(default_args.ubatch, 1024);
     }
 
     #[test]

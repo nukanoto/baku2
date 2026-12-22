@@ -34,7 +34,7 @@ use crate::cuda_ffi::{
 use crate::gguf::{GgufFile, MetadataValue};
 use crate::types::GgmlType;
 
-const DEFAULT_INJECT_CAP: usize = 512;
+const DEFAULT_INJECT_CAP: usize = 1024;
 const SCRATCH_BYTES: usize = 64 << 20;
 const QUANT_LINEAR_DTYPES: [GgmlType; 3] = [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0];
 

@@ -14,8 +14,11 @@ use crate::gguf::GgufFile;
 use crate::kv_cache::HybridKvCache;
 use crate::types::{GgmlType, KvDtype, ModelConfig};
 
-/// Maximum number of tokens processed by a single forward chunk.
-pub const UBATCH_MAX: usize = 512;
+/// Default prefill micro-batch (chunk) size.
+pub const DEFAULT_UBATCH: usize = 1024;
+
+/// Maximum supported prefill micro-batch (chunk) size.
+pub const MAX_UBATCH: usize = 2048;
 
 /// Default maximum number of tokens verified in one speculative forward batch
 /// (`n_draft + 1`). Larger drafter `block_size` values grow this lazily.
@@ -39,7 +42,7 @@ struct DFlashState {
     drafter: DFlash2Drafter,
     /// The five target layer ids (`drafter.config().target_layers`).
     target_layers: [usize; 5],
-    /// Rows stored in each feature buffer (min(UBATCH_MAX, max_ctx)).
+    /// Rows stored in each feature buffer (`ubatch_max.max(MAX_VERIFY_TOKENS)`).
     feature_rows: usize,
     /// Reusable target-layer feature buffers (FP16 `[feature_rows, n_embd]`).
     features: [DeviceBuf; 5],
@@ -293,6 +296,8 @@ pub struct MuseGlimmerModel {
     argmax_token: DeviceBuf,
 
     current_pos: usize,
+    /// Configured prefill micro-batch size (`1..=MAX_UBATCH`, <= `max_ctx`).
+    ubatch_max: usize,
     use_cuda_graph: bool,
     graph: CudaGraph,
     /// Per-batch-size CUDA Graph cache for speculative verify (`m=1..=16`,
@@ -304,15 +309,29 @@ pub struct MuseGlimmerModel {
 }
 
 impl MuseGlimmerModel {
-    /// Load all tensors of a Muse Glimmer 1.5 GGUF into device memory.
+    /// Load all tensors of a Muse Glimmer 1.5 GGUF into device memory using the
+    /// default prefill micro-batch size (`min(1024, max_ctx)`).
     pub fn load(
         gguf: &GgufFile,
         max_ctx: usize,
         global_kv_dtype: KvDtype,
     ) -> Result<Self> {
+        let ubatch = DEFAULT_UBATCH.min(max_ctx.max(1));
+        Self::load_with_ubatch(gguf, max_ctx, global_kv_dtype, ubatch)
+    }
+
+    /// Load all tensors with an explicit prefill micro-batch size (clamped to
+    /// `1..=MAX_UBATCH` and `<= max_ctx`).
+    pub fn load_with_ubatch(
+        gguf: &GgufFile,
+        max_ctx: usize,
+        global_kv_dtype: KvDtype,
+        ubatch: usize,
+    ) -> Result<Self> {
         let cfg = gguf.model_config(max_ctx, global_kv_dtype)?;
         ensure!(cfg.n_layer > 0, "model has no layers");
         ensure!(max_ctx > 0, "max_ctx must be > 0");
+        let ubatch_max = ubatch.clamp(1, MAX_UBATCH).min(max_ctx);
 
         let n_embd = cfg.n_embd;
         let n_ff = cfg.n_ff;
@@ -559,13 +578,14 @@ impl MuseGlimmerModel {
             .context("syncing load-time weight-repack stream")?;
         drop(staging);
 
-        Self::from_raw_weights_for_test(
+        Self::from_raw_weights_with_ubatch(
             cfg,
             tok_embd,
             output_norm,
             output_weight,
             output_dtype,
             layers,
+            ubatch_max,
         )
     }
 
@@ -578,6 +598,27 @@ impl MuseGlimmerModel {
         output: DeviceBuf,
         output_dtype: GgmlType,
         layers: Vec<LayerWeights>,
+    ) -> Result<Self> {
+        let ubatch = DEFAULT_UBATCH.min(cfg.max_ctx.max(1)).max(1);
+        Self::from_raw_weights_with_ubatch(
+            cfg,
+            tok_embd,
+            output_norm,
+            output,
+            output_dtype,
+            layers,
+            ubatch,
+        )
+    }
+
+    fn from_raw_weights_with_ubatch(
+        cfg: ModelConfig,
+        tok_embd: DeviceBuf,
+        output_norm: DeviceBuf,
+        output: DeviceBuf,
+        output_dtype: GgmlType,
+        layers: Vec<LayerWeights>,
+        ubatch: usize,
     ) -> Result<Self> {
         ensure!(
             layers.len() == cfg.n_layer,
@@ -600,13 +641,15 @@ impl MuseGlimmerModel {
         let n_vocab = cfg.n_vocab;
         let attn_dim = checked_elems(n_head, head_dim, "attn_dim")?;
         let kv_dim = checked_elems(n_head_kv, head_dim, "kv_dim")?;
-        let u = UBATCH_MAX;
+        let ubatch_max = ubatch.clamp(1, MAX_UBATCH).min(cfg.max_ctx.max(1));
+        // Workspaces must also fit a speculative verification batch.
+        let u = ubatch_max.max(MAX_VERIFY_TOKENS);
 
         let stream = CudaStream::new().context("creating CUDA stream")?;
         let cublas = CublasHandle::new().context("creating cuBLAS handle")?;
         cublas.set_stream(&stream)?;
 
-        let kv_cache = HybridKvCache::new(&cfg)?;
+        let kv_cache = HybridKvCache::new_with_headroom(&cfg, ubatch_max)?;
         let scratch = DeviceBuf::alloc(scratch_bytes_for(&cfg))
             .context("allocating FP16 dequant scratch")?;
 
@@ -664,13 +707,14 @@ impl MuseGlimmerModel {
             ffn_act,
             token_ids,
             positions,
-            host_token_ids: vec![0i32; UBATCH_MAX],
-            host_positions: vec![0i32; UBATCH_MAX],
+            host_token_ids: vec![0i32; u],
+            host_positions: vec![0i32; u],
             last_hidden,
             last_normed,
             logits,
             argmax_token,
             current_pos: 0,
+            ubatch_max,
             use_cuda_graph: default_use_cuda_graph,
             graph: CudaGraph::new(),
             verify_graphs: (0..MAX_VERIFY_TOKENS).map(|_| CudaGraph::new()).collect(),
@@ -681,6 +725,11 @@ impl MuseGlimmerModel {
 
     pub fn config(&self) -> &ModelConfig {
         &self.cfg
+    }
+
+    /// Configured prefill micro-batch (chunk) size.
+    pub fn ubatch_max(&self) -> usize {
+        self.ubatch_max
     }
 
     pub fn kv_cache(&self) -> &HybridKvCache {
@@ -777,7 +826,7 @@ impl MuseGlimmerModel {
         }
 
         let n_embd = self.cfg.n_embd;
-        let feature_rows = UBATCH_MAX.min(self.cfg.max_ctx.max(1));
+        let feature_rows = self.ubatch_max.max(MAX_VERIFY_TOKENS);
         ensure!(feature_rows > 0, "feature_rows must be > 0");
         let feature_elems = checked_elems(feature_rows, n_embd, "DFlash-2 feature buffer")?;
         let features = [
@@ -946,7 +995,11 @@ impl MuseGlimmerModel {
         let softcap = self.cfg.final_logit_softcapping;
         let u = n_tokens;
 
-        ensure!(u > 0 && u <= UBATCH_MAX, "invalid chunk size {u}");
+        ensure!(
+            u > 0 && u <= self.ubatch_max.max(MAX_VERIFY_TOKENS),
+            "invalid chunk size {u} (ubatch_max={})",
+            self.ubatch_max
+        );
 
         // 1. Embedding lookup, then unweighted embedding RMS norm (eps=1e-5).
         // The normed residual lives in `self.x`; the initial per-layer
@@ -1469,11 +1522,10 @@ impl MuseGlimmerModel {
     /// (normally 0 after [`Self::reset_cache`]). Returns the post-softcap
     /// logits for the final token.
     ///
-    /// While the SWA ring cache has not wrapped, chunks of up to 512 tokens
-    /// are processed together. Once `pos >= swa_window`, a multi-token chunk
-    /// would overwrite ring entries that earlier queries in the same chunk
-    /// still need, so tokens are processed one at a time to preserve exact
-    /// sliding-window attention semantics.
+    /// While the SWA ring cache has headroom for the configured micro-batch,
+    /// chunks of up to `ubatch_max` tokens are processed together. Tail chunks
+    /// fed to DFlash-2 injection are capped at 1024 tokens so the drafter's
+    /// activation scratch stays within 64 MiB.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
         let start = self.current_pos;
@@ -1496,7 +1548,7 @@ impl MuseGlimmerModel {
                 .unwrap_or(swa_window);
             (ring_cap.saturating_sub(swa_window) + 1).max(1)
         } else {
-            UBATCH_MAX
+            self.ubatch_max
         };
 
         // Ensure any feature injection from a previous speculative step has
@@ -1522,7 +1574,7 @@ impl MuseGlimmerModel {
         while offset < total {
             let pos = start + offset;
             let remaining = total - offset;
-            let mut chunk = remaining.min(UBATCH_MAX);
+            let mut chunk = remaining.min(self.ubatch_max);
             if has_swa {
                 if pos < swa_window {
                     chunk = chunk.min((swa_window - pos).max(swa_safe_chunk));
@@ -1539,11 +1591,16 @@ impl MuseGlimmerModel {
                 if pos < dflash_tail_start && pos + chunk > dflash_tail_start {
                     chunk = dflash_tail_start - pos;
                 }
+                if pos >= dflash_tail_start {
+                    // DFlash-2 activation scratch fits 64 MiB at <=1024
+                    // tokens; non-tail chunks still run at full ubatch_max.
+                    chunk = chunk.min(1024);
+                }
             }
             chunk = chunk.max(1);
 
             let chunk_tokens = &tokens[offset..offset + chunk];
-            let mut positions_arr = [0usize; UBATCH_MAX];
+            let mut positions_arr = [0usize; MAX_UBATCH];
             for (i, p) in positions_arr.iter_mut().enumerate().take(chunk) {
                 *p = pos + i;
             }
@@ -1557,7 +1614,7 @@ impl MuseGlimmerModel {
                 // Target stream must finish writing feature buffers before
                 // the drafter stream reads them.
                 self.stream.sync()?;
-                let mut inject_positions = [0i32; UBATCH_MAX];
+                let mut inject_positions = [0i32; MAX_UBATCH];
                 for (i, p) in inject_positions.iter_mut().enumerate().take(chunk) {
                     *p = (pos + i) as i32;
                 }

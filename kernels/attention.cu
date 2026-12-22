@@ -957,7 +957,6 @@ attention_prefill_gqa_tc2_kernel(
                 }
             }
             __syncthreads();
-            __syncthreads();
         }
     }
 
@@ -993,6 +992,477 @@ attention_prefill_gqa_tc2_kernel(
                               kTcHD;
                 op[dim0] = baku2_float_to_half_bits(acc[nt][2] * inv1);
                 op[dim1] = baku2_float_to_half_bits(acc[nt][3] * inv1);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8: BQ=16 long-context prefill kernel for head_dim == 128.
+// One warp owns one query token (all 16 GQA query heads x all 128 dims):
+//  - 16 warps (512 threads) reuse each K/V tile across 16 query tokens
+//    (2x fewer global KV loads / Q4_1 dequant ops vs BQ=8).
+//  - Q/K/V shared layouts use a 128-half row stride with an XOR-8 swizzle on
+//    the 16-byte chunk index (|| (row & 7)), keeping ldmatrix conflict-free
+//    while fitting 16 tokens of Q + K/V tile in <99 KB shared memory.
+//  - QK scores, online softmax and P fragments stay in registers (no shared
+//    S/P or alpha; only 2 block barriers per key tile).
+// ---------------------------------------------------------------------------
+constexpr int kTc16BQ = 16;
+constexpr int kTc16Stride = 128;
+constexpr int kTc16Threads = 512;
+
+template <bool IS_SWA, bool Q41>
+constexpr size_t tc16_smem_bytes() {
+    return (static_cast<size_t>(kTc16BQ) * 16 * kTc16Stride +
+            static_cast<size_t>(2) * kTcBlockN * kTc16Stride) *
+           sizeof(uint16_t);
+}
+
+__device__ __forceinline__ int tc16_phys_chunk(int logical_chunk, int row) {
+    return logical_chunk ^ (row & 7);
+}
+
+__device__ __forceinline__ uint32_t tc16_dq_pair(
+    uint32_t dm_bits, uint32_t qword, int s0, int s1) {
+    const __half2 dm = *reinterpret_cast<const __half2*>(&dm_bits);
+    const __half dh = __low2half(dm);
+    const __half mh = __high2half(dm);
+    const int q0 = (qword >> s0) & 15;
+    const int q1 = (qword >> s1) & 15;
+    const __half2 qh = __halves2half2(__int2half_rn(q0), __int2half_rn(q1));
+    const __half2 r = __hfma2(__half2half2(dh), qh, __half2half2(mh));
+    return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+template <bool IS_SWA, bool Q41>
+__global__ void __launch_bounds__(kTc16Threads)
+attention_prefill_gqa_tc16_kernel(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k_cache_f16,
+    const uint16_t* __restrict__ v_cache_f16,
+    const void* __restrict__ k_cache_q4_1,
+    const void* __restrict__ v_cache_q4_1,
+    uint16_t* __restrict__ out,
+    const int32_t* __restrict__ positions_dev,
+    int n_tokens,
+    int base_blocks,
+    int big_count,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int swa_window,
+    int max_ctx,
+    float attn_scale) {
+    (void)head_dim;
+    const int bx = blockIdx.x;
+    int kh;
+    int local;
+    int blocks_kh;
+    if (bx < big_count * (base_blocks + 1)) {
+        blocks_kh = base_blocks + 1;
+        kh = bx / blocks_kh;
+        local = bx - kh * blocks_kh;
+    } else {
+        blocks_kh = base_blocks;
+        const int r = bx - big_count * (base_blocks + 1);
+        kh = big_count + r / blocks_kh;
+        local = r - (kh - big_count) * blocks_kh;
+    }
+    if (kh >= n_head_kv || blocks_kh <= 0) return;
+    const int tok_begin = static_cast<int>(
+        (static_cast<long long>(n_tokens) * local) / blocks_kh);
+    const int tok_end = static_cast<int>(
+        (static_cast<long long>(n_tokens) * (local + 1)) / blocks_kh);
+    if (tok_begin >= tok_end) return;
+    const int ntok = min(tok_end - tok_begin, kTc16BQ);
+
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    uint16_t* sh_q = reinterpret_cast<uint16_t*>(smem_raw);
+    uint16_t* sh_k =
+        sh_q + static_cast<size_t>(kTc16BQ) * 16 * kTc16Stride;
+    uint16_t* sh_v = sh_k + static_cast<size_t>(kTcBlockN) * kTc16Stride;
+    __shared__ int sh_start[kTc16BQ];
+    __shared__ int sh_end[kTc16BQ];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;  // 0..15 == qslot
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int qslot = warp;
+    const int token_base = tok_begin;
+    const int token = token_base + qslot;
+    const bool tok_valid = qslot < ntok;
+    const int kv_group = n_head / n_head_kv;
+    const float scale_log2 = attn_scale * 1.4426950408889634f;
+
+    if (tid < kTc16BQ) {
+        int st = INT_MAX;
+        int en = INT_MIN;
+        const int tk = token_base + tid;
+        if (tid < ntok) {
+            const int qp = positions_dev[tk];
+            st = IS_SWA ? max(0, qp - swa_window + 1) : 0;
+            en = qp;
+            if constexpr (!IS_SWA) {
+                if (max_ctx > 0 && en >= max_ctx) en = max_ctx - 1;
+            }
+        }
+        sh_start[tid] = st;
+        sh_end[tid] = en;
+    }
+
+    // Load and pre-scale Q for all assigned tokens (swizzled uint4 chunks).
+    const int q_chunks = kTc16BQ * 16 * 16;
+    for (int idx = tid; idx < q_chunks; idx += static_cast<int>(blockDim.x)) {
+        const int qs = idx >> 8;
+        const int rem = idx & 255;
+        const int row = rem >> 4;
+        const int c = rem & 15;
+        uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+        if (qs < ntok && row < kv_group) {
+            const size_t qoff =
+                (static_cast<size_t>(token_base + qs) * n_head +
+                 static_cast<size_t>(kh * kv_group + row)) *
+                    kTc16Stride +
+                c * 8;
+            raw = *reinterpret_cast<const uint4*>(q + qoff);
+            const float2 f0 = unpack_half2_to_float2(raw.x);
+            const float2 f1 = unpack_half2_to_float2(raw.y);
+            const float2 f2 = unpack_half2_to_float2(raw.z);
+            const float2 f3 = unpack_half2_to_float2(raw.w);
+            raw.x = pack_half2_to_bits(f0.x * scale_log2, f0.y * scale_log2);
+            raw.y = pack_half2_to_bits(f1.x * scale_log2, f1.y * scale_log2);
+            raw.z = pack_half2_to_bits(f2.x * scale_log2, f2.y * scale_log2);
+            raw.w = pack_half2_to_bits(f3.x * scale_log2, f3.y * scale_log2);
+        }
+        const int phys = tc16_phys_chunk(c, row);
+        *reinterpret_cast<uint4*>(
+            sh_q + (qs * 16 + row) * kTc16Stride + phys * 8) = raw;
+    }
+    __syncthreads();
+
+    int union_min = INT_MAX;
+    int union_max = INT_MIN;
+#pragma unroll
+    for (int qs = 0; qs < kTc16BQ; ++qs) {
+        union_min = min(union_min, sh_start[qs]);
+        union_max = max(union_max, sh_end[qs]);
+    }
+    const int row_start = tok_valid ? sh_start[qslot] : INT_MAX;
+    const int row_end = tok_valid ? sh_end[qslot] : INT_MIN;
+    const int ring_cap = IS_SWA ? ((max_ctx > swa_window) ? max_ctx : swa_window) : 0;
+    const block_q4_1* kblocks = reinterpret_cast<const block_q4_1*>(k_cache_q4_1);
+    const block_q4_1* vblocks = reinterpret_cast<const block_q4_1*>(v_cache_q4_1);
+    const int blocks_per_head = kTc16Stride >> 5;
+
+    float acc[16][4];
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[nt][i] = 0.0f;
+    }
+    float m_state[2] = {-INFINITY, -INFINITY};
+    float l_state[2] = {0.0f, 0.0f};
+
+    if (union_min <= union_max) {
+        for (int ktile = union_min; ktile <= union_max; ktile += kTcBlockN) {
+            const int n_tile = min(kTcBlockN, union_max - ktile + 1);
+            if constexpr (!Q41) {
+                const int ntasks = n_tile * 16;
+                for (int bt = tid; bt < ntasks; bt += static_cast<int>(blockDim.x)) {
+                    int j;
+                    int c;
+                    if (n_tile == kTcBlockN) {
+                        const int wg = bt >> 5;
+                        const int ls = bt & 31;
+                        c = ls & 15;
+                        j = ((ls >> 4) & 1) | (wg << 1);
+                    } else {
+                        j = bt >> 4;
+                        c = bt & 15;
+                    }
+                    const int d0 = c * 8;
+                    const int pos_j = ktile + j;
+                    const int slot = IS_SWA ? (pos_j % ring_cap) : pos_j;
+                    const size_t base =
+                        (static_cast<size_t>(slot) * n_head_kv + kh) * kTc16Stride +
+                        d0;
+                    const uint4 rk =
+                        *reinterpret_cast<const uint4*>(k_cache_f16 + base);
+                    const uint4 rv =
+                        *reinterpret_cast<const uint4*>(v_cache_f16 + base);
+                    const int phys = tc16_phys_chunk(c, j);
+                    *reinterpret_cast<uint4*>(
+                        sh_k + j * kTc16Stride + phys * 8) = rk;
+                    *reinterpret_cast<uint4*>(
+                        sh_v + j * kTc16Stride + phys * 8) = rv;
+                }
+            } else {
+                const int ntasks = n_tile * blocks_per_head * 4;
+                for (int bt = tid; bt < ntasks; bt += static_cast<int>(blockDim.x)) {
+                    int j;
+                    int db;
+                    int w;
+                    if (n_tile == kTcBlockN) {
+                        const int wg = bt >> 5;
+                        const int ls = bt & 31;
+                        w = (ls >> 3) & 3;
+                        j = (ls & 7) | ((wg & 7) << 3);
+                        db = (wg >> 3) & 3;
+                    } else {
+                        j = bt >> 4;
+                        const int rest = bt & 15;
+                        db = rest >> 2;
+                        w = rest & 3;
+                    }
+                    const int pos_j = ktile + j;
+                    const int slot = IS_SWA ? (pos_j % ring_cap) : pos_j;
+                    const size_t head =
+                        (static_cast<size_t>(slot) * n_head_kv + kh) *
+                            blocks_per_head +
+                        db;
+                    const block_q4_1* kb = kblocks + head;
+                    const block_q4_1* vb = vblocks + head;
+                    const uint32_t kdm =
+                        *reinterpret_cast<const uint32_t*>(kb);
+                    const uint32_t vdm =
+                        *reinterpret_cast<const uint32_t*>(vb);
+                    const uint32_t kq =
+                        *reinterpret_cast<const uint32_t*>(kb->qs + 4 * w);
+                    const uint32_t vq =
+                        *reinterpret_cast<const uint32_t*>(vb->qs + 4 * w);
+                    const int c_lo = (db << 2) + (w >> 1);
+                    const int off4 = (w & 1) << 2;
+                    const int phys_lo = tc16_phys_chunk(c_lo, j);
+                    const int phys_hi = tc16_phys_chunk(c_lo + 2, j);
+                    const int krow = j * kTc16Stride + off4;
+                    *reinterpret_cast<uint2*>(
+                        sh_k + krow + phys_lo * 8) = make_uint2(
+                        tc16_dq_pair(kdm, kq, 0, 8),
+                        tc16_dq_pair(kdm, kq, 16, 24));
+                    *reinterpret_cast<uint2*>(
+                        sh_k + krow + phys_hi * 8) = make_uint2(
+                        tc16_dq_pair(kdm, kq, 4, 12),
+                        tc16_dq_pair(kdm, kq, 20, 28));
+                    *reinterpret_cast<uint2*>(
+                        sh_v + krow + phys_lo * 8) = make_uint2(
+                        tc16_dq_pair(vdm, vq, 0, 8),
+                        tc16_dq_pair(vdm, vq, 16, 24));
+                    *reinterpret_cast<uint2*>(
+                        sh_v + krow + phys_hi * 8) = make_uint2(
+                        tc16_dq_pair(vdm, vq, 4, 12),
+                        tc16_dq_pair(vdm, vq, 20, 28));
+                }
+            }
+            if (n_tile < kTcBlockN) {
+                const int tail = kTcBlockN - n_tile;
+                const int nzero = tail * kTc16Stride;
+                for (int idx = tid; idx < nzero; idx += static_cast<int>(blockDim.x)) {
+                    const int j = n_tile + (idx >> 7);
+                    const int d = idx & 127;
+                    sh_k[j * kTc16Stride + d] = 0;
+                    sh_v[j * kTc16Stride + d] = 0;
+                }
+            }
+            __syncthreads();
+
+            if (tok_valid) {
+                const int grp = lane >> 3;
+                const int lr = lane & 7;
+                const uint16_t* qb = sh_q + qslot * 16 * kTc16Stride;
+                uint32_t s0[8];
+                uint32_t s1[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    s0[j] = 0u;
+                    s1[j] = 0u;
+                }
+                const int qrow = lr + ((grp & 1) << 3);
+                const int qchunk_hi = (grp >> 1) & 1;
+                const int kchunk_hi = grp & 1;
+                const int keyrow_off = ((grp >> 1) << 3) + lr;
+#pragma unroll
+                for (int kk = 0; kk < kTc16Stride; kk += 16) {
+                    const int c = kk >> 3;
+                    uint32_t a0, a1, a2, a3;
+                    const int qphys = tc16_phys_chunk(c + qchunk_hi, qrow);
+                    ldmatrix_x4(a0, a1, a2, a3,
+                                qb + qrow * kTc16Stride + qphys * 8);
+                    uint32_t b00, b01, b10, b11;
+                    const int kphys = tc16_phys_chunk(c + kchunk_hi, lr);
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const int keyrow = p * 16 + keyrow_off;
+                        ldmatrix_x4(b00, b01, b10, b11,
+                                    sh_k + keyrow * kTc16Stride + kphys * 8);
+                        mma_m16n8k16_f16_f16(
+                            s0[2 * p], s1[2 * p], a0, a1, a2, a3, b00, b01);
+                        mma_m16n8k16_f16_f16(
+                            s0[2 * p + 1], s1[2 * p + 1],
+                            a0, a1, a2, a3, b10, b11);
+                    }
+                }
+
+                // Online softmax over the 64-key tile in registers.
+                const bool all_valid = (n_tile == kTcBlockN) &&
+                                       (ktile >= row_start) &&
+                                       (ktile + kTcBlockN - 1 <= row_end);
+                const int keypair_base = 2 * t;
+                float mx0 = -INFINITY;
+                float mx1 = -INFINITY;
+                if (all_valid) {
+                    __half2 hm0 = *reinterpret_cast<const __half2*>(&s0[0]);
+                    __half2 hm1 = *reinterpret_cast<const __half2*>(&s1[0]);
+#pragma unroll
+                    for (int j = 1; j < 8; ++j) {
+                        hm0 = __hmax2(hm0, *reinterpret_cast<const __half2*>(&s0[j]));
+                        hm1 = __hmax2(hm1, *reinterpret_cast<const __half2*>(&s1[j]));
+                    }
+                    const float2 hf0 = __half22float2(hm0);
+                    const float2 hf1 = __half22float2(hm1);
+                    mx0 = fmaxf(hf0.x, hf0.y);
+                    mx1 = fmaxf(hf1.x, hf1.y);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        float2 f0 = unpack_half2_to_float2(s0[j]);
+                        float2 f1 = unpack_half2_to_float2(s1[j]);
+                        const int jj = j * 8 + keypair_base;
+                        const bool ok0 = (jj < n_tile) &&
+                                         (ktile + jj >= row_start) &&
+                                         (ktile + jj <= row_end);
+                        const bool ok1 = (jj + 1 < n_tile) &&
+                                         (ktile + jj + 1 >= row_start) &&
+                                         (ktile + jj + 1 <= row_end);
+                        if (!ok0) { f0.x = -INFINITY; f1.x = -INFINITY; }
+                        if (!ok1) { f0.y = -INFINITY; f1.y = -INFINITY; }
+                        mx0 = fmaxf(mx0, fmaxf(f0.x, f0.y));
+                        mx1 = fmaxf(mx1, fmaxf(f1.x, f1.y));
+                    }
+                }
+                mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+                mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+                mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+                mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+
+                const float mprev0 = m_state[0];
+                const float mprev1 = m_state[1];
+                const float mnew0 = fmaxf(mprev0, mx0);
+                const float mnew1 = fmaxf(mprev1, mx1);
+                const float alpha0 =
+                    (mprev0 == -INFINITY) ? 0.0f : exp2f(mprev0 - mnew0);
+                const float alpha1 =
+                    (mprev1 == -INFINITY) ? 0.0f : exp2f(mprev1 - mnew1);
+                const bool has0 = (mnew0 > -INFINITY);
+                const bool has1 = (mnew1 > -INFINITY);
+                float tsum0 = 0.0f;
+                float tsum1 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float2 f0 = unpack_half2_to_float2(s0[j]);
+                    float2 f1 = unpack_half2_to_float2(s1[j]);
+                    bool ok0 = true;
+                    bool ok1 = true;
+                    if (!all_valid) {
+                        const int jj = j * 8 + keypair_base;
+                        ok0 = (jj < n_tile) &&
+                              (ktile + jj >= row_start) &&
+                              (ktile + jj <= row_end);
+                        ok1 = (jj + 1 < n_tile) &&
+                              (ktile + jj + 1 >= row_start) &&
+                              (ktile + jj + 1 <= row_end);
+                    }
+                    const float p00 = (has0 && ok0) ? exp2f(f0.x - mnew0) : 0.0f;
+                    const float p01 = (has0 && ok1) ? exp2f(f0.y - mnew0) : 0.0f;
+                    const float p10 = (has1 && ok0) ? exp2f(f1.x - mnew1) : 0.0f;
+                    const float p11 = (has1 && ok1) ? exp2f(f1.y - mnew1) : 0.0f;
+                    tsum0 += p00 + p01;
+                    tsum1 += p10 + p11;
+                    s0[j] = pack_half2_to_bits(p00, p01);
+                    s1[j] = pack_half2_to_bits(p10, p11);
+                }
+                tsum0 += __shfl_xor_sync(0xffffffffu, tsum0, 1);
+                tsum0 += __shfl_xor_sync(0xffffffffu, tsum0, 2);
+                tsum1 += __shfl_xor_sync(0xffffffffu, tsum1, 1);
+                tsum1 += __shfl_xor_sync(0xffffffffu, tsum1, 2);
+                l_state[0] = l_state[0] * alpha0 + tsum0;
+                l_state[1] = l_state[1] * alpha1 + tsum1;
+                m_state[0] = mnew0;
+                m_state[1] = mnew1;
+
+                // PV: P fragments are already in registers; ldmatrix.x4.trans
+                // loads V B fragments for two output-dim n-tiles at a time.
+                const int vrow = ((grp & 1) << 3) + lr;
+                const int vchunk_hi = (grp >> 1) & 1;
+#pragma unroll
+                for (int qn = 0; qn < 8; ++qn) {
+                    uint32_t ta0 = 0u, ta1 = 0u, tb0 = 0u, tb1 = 0u;
+                    const int c0 = qn * 2;
+#pragma unroll
+                    for (int kb = 0; kb < 4; ++kb) {
+                        const uint32_t a0 = s0[2 * kb];
+                        const uint32_t a1 = s1[2 * kb];
+                        const uint32_t a2 = s0[2 * kb + 1];
+                        const uint32_t a3 = s1[2 * kb + 1];
+                        uint32_t b00, b01, b10, b11;
+                        const int vkeyrow = kb * 16 + vrow;
+                        const int vphys =
+                            tc16_phys_chunk(c0 + vchunk_hi, vrow);
+                        ldmatrix_x4_trans(
+                            b00, b01, b10, b11,
+                            sh_v + vkeyrow * kTc16Stride + vphys * 8);
+                        mma_m16n8k16_f16_f16(
+                            ta0, ta1, a0, a1, a2, a3, b00, b01);
+                        mma_m16n8k16_f16_f16(
+                            tb0, tb1, a0, a1, a2, a3, b10, b11);
+                    }
+                    const float2 fa0 = unpack_half2_to_float2(ta0);
+                    const float2 fa1 = unpack_half2_to_float2(ta1);
+                    const float2 fb0 = unpack_half2_to_float2(tb0);
+                    const float2 fb1 = unpack_half2_to_float2(tb1);
+                    const int na = qn * 2;
+                    const int nb = qn * 2 + 1;
+                    acc[na][0] = fmaf(acc[na][0], alpha0, fa0.x);
+                    acc[na][1] = fmaf(acc[na][1], alpha0, fa0.y);
+                    acc[na][2] = fmaf(acc[na][2], alpha1, fa1.x);
+                    acc[na][3] = fmaf(acc[na][3], alpha1, fa1.y);
+                    acc[nb][0] = fmaf(acc[nb][0], alpha0, fb0.x);
+                    acc[nb][1] = fmaf(acc[nb][1], alpha0, fb0.y);
+                    acc[nb][2] = fmaf(acc[nb][2], alpha1, fb1.x);
+                    acc[nb][3] = fmaf(acc[nb][3], alpha1, fb1.y);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tok_valid) {
+        const float inv0 =
+            (l_state[0] > 0.0f) ? (1.0f / l_state[0]) : 0.0f;
+        const float inv1 =
+            (l_state[1] > 0.0f) ? (1.0f / l_state[1]) : 0.0f;
+#pragma unroll
+        for (int nt = 0; nt < 16; ++nt) {
+            const int dim0 = nt * 8 + 2 * t;
+            if (g < kv_group) {
+                uint16_t* op =
+                    out + (static_cast<size_t>(token) * n_head +
+                           static_cast<size_t>(kh * kv_group + g)) *
+                              kTcHD +
+                    dim0;
+                *reinterpret_cast<uint32_t*>(op) = pack_half2_to_bits(
+                    acc[nt][0] * inv0, acc[nt][1] * inv0);
+            }
+            if (g + 8 < kv_group) {
+                uint16_t* op =
+                    out + (static_cast<size_t>(token) * n_head +
+                           static_cast<size_t>(kh * kv_group + g + 8)) *
+                              kTcHD +
+                    dim0;
+                *reinterpret_cast<uint32_t*>(op) = pack_half2_to_bits(
+                    acc[nt][2] * inv1, acc[nt][3] * inv1);
             }
         }
     }
@@ -1484,6 +1954,50 @@ int launch_attention_impl(
     }
 
     const int kv_group = n_head / n_head_kv;
+    if (head_dim == kTcHD && kv_group <= 16 && n_tokens >= 16) {
+        constexpr size_t smem = tc16_smem_bytes<IS_SWA, Q41>();
+        static const cudaError_t attr_err16 = []() {
+            cudaError_t e = cudaFuncSetAttribute(
+                attention_prefill_gqa_tc16_kernel<IS_SWA, Q41>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(smem));
+            if (e == cudaSuccess) {
+                e = cudaFuncSetAttribute(
+                    attention_prefill_gqa_tc16_kernel<IS_SWA, Q41>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            }
+            return e;
+        }();
+        if (attr_err16 != cudaSuccess) return static_cast<int>(attr_err16);
+        const int sm_count = cached_sm_count();
+        const int min_per_kh = (n_tokens + kTc16BQ - 1) / kTc16BQ;
+        const int min_total = min_per_kh * n_head_kv;
+        const int target_blocks =
+            ((min_total + sm_count - 1) / sm_count) * sm_count;
+        const int extra = target_blocks - min_total;
+        const int base_blocks = min_per_kh + extra / n_head_kv;
+        const int big_count = extra - (extra / n_head_kv) * n_head_kv;
+        const dim3 grid(static_cast<unsigned>(target_blocks));
+        attention_prefill_gqa_tc16_kernel<IS_SWA, Q41>
+            <<<grid, kTc16Threads, smem, stream>>>(
+                q,
+                k_cache_f16,
+                v_cache_f16,
+                k_cache_q4_1,
+                v_cache_q4_1,
+                out,
+                positions_dev,
+                n_tokens,
+                base_blocks,
+                big_count,
+                n_head,
+                n_head_kv,
+                head_dim,
+                swa_window,
+                max_ctx,
+                attn_scale);
+        return static_cast<int>(cudaGetLastError());
+    }
     if (head_dim == kTcHD && kv_group <= 16) {
         // BQ=7 is safe for SWA even when ring_cap == swa_window: duplicate
         // union positions differing by ring_cap read the same ring slot, and

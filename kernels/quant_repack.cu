@@ -348,6 +348,7 @@ __global__ void repack_q6_v2_kernel(
     }
 }
 
+
 // ---------------- Q4_K_REPACK prefill MMQ (M32xN32 warp tile, no barriers) ----------------
 template <typename OutT, bool FULLN, bool QKVG>
 __global__ void __launch_bounds__(128, 4) repack_q4_prefill_v2_kernel(
@@ -1121,6 +1122,17 @@ int quant_act_launch(const uint16_t* x, uint8_t* dst, int m, int k, cudaStream_t
     return static_cast<int>(cudaGetLastError());
 }
 
+int max_prefill_chunk(int m, int k, size_t scratch_bytes) {
+    if (m <= 16) return m;
+    const int kblocks = k >> 8;
+    const size_t per16 = static_cast<size_t>(kblocks) * kRqActStride;
+    if (per16 == 0) return 0;
+    const size_t max16 = scratch_bytes / per16;
+    int max_m = static_cast<int>((max16 * 16) / 128 * 128);
+    if (max_m > 512) max_m = 512;
+    return max_m;
+}
+
 bool get_act_buf(int m, int k, const uint16_t* x, uint16_t* scratch, size_t scratch_bytes,
                  uint8_t*& act, cudaStream_t s, int& err) {
     const int kblocks = k >> 8;
@@ -1152,13 +1164,13 @@ int linear_impl(const void* weight, int w_dtype, const uint16_t* x, OutT* y,
         return static_cast<int>(cudaErrorInvalidValue);
     uint8_t* act = nullptr;
     int err = 0;
-    if (!get_act_buf(m, k, x, scratch, scratch_bytes, act, s, err)) return err;
-    OutArgs oa{};
-    oa.y = y;
-    oa.n_out = n_out;
-    oa.mode = 0;
     const uint8_t* w = reinterpret_cast<const uint8_t*>(weight);
     if (m <= 16) {
+        if (!get_act_buf(m, k, x, scratch, scratch_bytes, act, s, err)) return err;
+        OutArgs oa{};
+        oa.y = y;
+        oa.n_out = n_out;
+        oa.mode = 0;
         if (w_dtype == BAKU2_Q4_K_REPACK) {
             const dim3 grid(static_cast<unsigned>((n_out + 8 * kDecodeNtQ4 - 1) /
                                                   (8 * kDecodeNtQ4)));
@@ -1175,19 +1187,35 @@ int linear_impl(const void* weight, int w_dtype, const uint16_t* x, OutT* y,
                 <<<grid, kDecodeSplitQ6 * 32, 0, s>>>(w, act, oa, m, k);
         }
     } else {
-        const dim3 grid(static_cast<unsigned>((n_out + 31) / 32),
-                        static_cast<unsigned>((m + 127) / 128));
+        const int max_chunk = max_prefill_chunk(m, k, scratch_bytes);
+        if (max_chunk < 128) return static_cast<int>(cudaErrorInvalidValue);
         const bool full = (n_out & 31) == 0;
-        if (w_dtype == BAKU2_Q4_K_REPACK) {
-            if (full)
-                repack_q4_prefill_v2_kernel<OutT, true, false><<<grid, 128, 0, s>>>(
-                    w, act, y, nullptr, nullptr, nullptr, nullptr, 0, 0, n_out, m, k);
-            else
-                repack_q4_prefill_v2_kernel<OutT, false, false><<<grid, 128, 0, s>>>(
-                    w, act, y, nullptr, nullptr, nullptr, nullptr, 0, 0, n_out, m, k);
-        } else {
-            if (full) repack_q6_prefill_v2_kernel<OutT, true><<<grid, 128, 0, s>>>(w, act, y, n_out, m, k);
-            else repack_q6_prefill_v2_kernel<OutT, false><<<grid, 128, 0, s>>>(w, act, y, n_out, m, k);
+        for (int m0 = 0; m0 < m; m0 += max_chunk) {
+            const int cm = (m - m0 < max_chunk) ? (m - m0) : max_chunk;
+            if (!get_act_buf(cm, k, x + static_cast<size_t>(m0) * k, scratch,
+                             scratch_bytes, act, s, err)) return err;
+            OutT* yc = y + static_cast<size_t>(m0) * n_out;
+            if (w_dtype == BAKU2_Q4_K_REPACK) {
+                const dim3 grid(static_cast<unsigned>((n_out + 31) / 32),
+                                static_cast<unsigned>((cm + 127) / 128));
+                if (full)
+                    repack_q4_prefill_v2_kernel<OutT, true, false><<<grid, 128, 0, s>>>(
+                        w, act, yc, nullptr, nullptr, nullptr, nullptr, 0, 0, n_out, cm, k);
+                else
+                    repack_q4_prefill_v2_kernel<OutT, false, false><<<grid, 128, 0, s>>>(
+                        w, act, yc, nullptr, nullptr, nullptr, nullptr, 0, 0, n_out, cm, k);
+            } else {
+                const dim3 grid(static_cast<unsigned>((n_out + 31) / 32),
+                                static_cast<unsigned>((cm + 127) / 128));
+                if (full)
+                    repack_q6_prefill_v2_kernel<OutT, true><<<grid, 128, 0, s>>>(
+                        w, act, yc, n_out, cm, k);
+                else
+                    repack_q6_prefill_v2_kernel<OutT, false><<<grid, 128, 0, s>>>(
+                        w, act, yc, n_out, cm, k);
+            }
+            int lerr = static_cast<int>(cudaGetLastError());
+            if (lerr) return lerr;
         }
     }
     return static_cast<int>(cudaGetLastError());
@@ -1255,47 +1283,60 @@ int baku2_repack_ffn_gate_up_swiglu_f16(
     const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
     uint8_t* act = nullptr;
     int err = 0;
-    if (!get_act_buf(m, k_in, x_f16, scratch_f16, scratch_bytes, act, s, err)) return err;
     const uint8_t* wg = reinterpret_cast<const uint8_t*>(w_gate);
     const uint8_t* wu = reinterpret_cast<const uint8_t*>(w_up);
     if (m <= 16) {
+        if (!get_act_buf(m, k_in, x_f16, scratch_f16, scratch_bytes, act, s, err)) return err;
         const dim3 grid(static_cast<unsigned>((n_ff + 8 * kDecodeNtFfn - 1) /
                                               (8 * kDecodeNtFfn)));
         repack_q4_gate_up_decode_v2_kernel<kDecodeNtFfn><<<grid, 256, 0, s>>>(
             wg, wu, act, out_f16, m, n_ff, k_in);
-    } else if (gate_tmp_f16 != nullptr && up_tmp_f16 != nullptr) {
-        // Quantize activation once, then run the higher-occupancy 156+ TFLOPS
-        // linear prefill kernel for gate & up + 820 GB/s vectorized SwiGLU
-        // (~1.81 ms / 150 TFLOPS eff vs ~2.48 ms / 110 TFLOPS dual-weight CTA).
-        const dim3 grid(static_cast<unsigned>((n_ff + 31) / 32),
-                        static_cast<unsigned>((m + 127) / 128));
-        const bool full = (n_ff & 31) == 0;
-        if (full) {
-            repack_q4_prefill_v2_kernel<uint16_t, true, false><<<grid, 128, 0, s>>>(
-                wg, act, gate_tmp_f16, nullptr, nullptr, nullptr, nullptr, 0, 0, n_ff, m, k_in);
-            repack_q4_prefill_v2_kernel<uint16_t, true, false><<<grid, 128, 0, s>>>(
-                wu, act, up_tmp_f16, nullptr, nullptr, nullptr, nullptr, 0, 0, n_ff, m, k_in);
-        } else {
-            repack_q4_prefill_v2_kernel<uint16_t, false, false><<<grid, 128, 0, s>>>(
-                wg, act, gate_tmp_f16, nullptr, nullptr, nullptr, nullptr, 0, 0, n_ff, m, k_in);
-            repack_q4_prefill_v2_kernel<uint16_t, false, false><<<grid, 128, 0, s>>>(
-                wu, act, up_tmp_f16, nullptr, nullptr, nullptr, nullptr, 0, 0, n_ff, m, k_in);
-        }
-        cudaError_t lerr = cudaGetLastError();
-        if (lerr != cudaSuccess) return static_cast<int>(lerr);
-        const int64_t total = static_cast<int64_t>(m) * static_cast<int64_t>(n_ff);
-        if (total > 2147483647LL) return static_cast<int>(cudaErrorInvalidValue);
-        return baku2_swiglu_f16(gate_tmp_f16, up_tmp_f16, out_f16, static_cast<int>(total), stream);
     } else {
-        const dim3 grid(static_cast<unsigned>((n_ff + 15) / 16),
-                        static_cast<unsigned>((m + 127) / 128));
-        const bool full = (n_ff & 15) == 0;
-        if (full)
-            repack_q4_gate_up_prefill_v2_kernel<true><<<grid, 128, 0, s>>>(
-                wg, wu, act, out_f16, m, n_ff, k_in);
-        else
-            repack_q4_gate_up_prefill_v2_kernel<false><<<grid, 128, 0, s>>>(
-                wg, wu, act, out_f16, m, n_ff, k_in);
+        const int max_chunk = max_prefill_chunk(m, k_in, scratch_bytes);
+        if (max_chunk < 128) return static_cast<int>(cudaErrorInvalidValue);
+        const bool opt = (gate_tmp_f16 != nullptr && up_tmp_f16 != nullptr);
+        const bool full = (n_ff & 31) == 0;
+        for (int m0 = 0; m0 < m; m0 += max_chunk) {
+            const int cm = (m - m0 < max_chunk) ? (m - m0) : max_chunk;
+            if (!get_act_buf(cm, k_in, x_f16 + static_cast<size_t>(m0) * k_in,
+                             scratch_f16, scratch_bytes, act, s, err)) return err;
+            if (opt) {
+                uint16_t* gc = gate_tmp_f16 + static_cast<size_t>(m0) * n_ff;
+                uint16_t* uc = up_tmp_f16 + static_cast<size_t>(m0) * n_ff;
+                const dim3 grid(static_cast<unsigned>((n_ff + 31) / 32),
+                                static_cast<unsigned>((cm + 127) / 128));
+                if (full) {
+                    repack_q4_prefill_v2_kernel<uint16_t, true, false><<<grid, 128, 0, s>>>(
+                        wg, act, gc, nullptr, nullptr, nullptr, nullptr, 0, 0, n_ff, cm, k_in);
+                    repack_q4_prefill_v2_kernel<uint16_t, true, false><<<grid, 128, 0, s>>>(
+                        wu, act, uc, nullptr, nullptr, nullptr, nullptr, 0, 0, n_ff, cm, k_in);
+                } else {
+                    repack_q4_prefill_v2_kernel<uint16_t, false, false><<<grid, 128, 0, s>>>(
+                        wg, act, gc, nullptr, nullptr, nullptr, nullptr, 0, 0, n_ff, cm, k_in);
+                    repack_q4_prefill_v2_kernel<uint16_t, false, false><<<grid, 128, 0, s>>>(
+                        wu, act, uc, nullptr, nullptr, nullptr, nullptr, 0, 0, n_ff, cm, k_in);
+                }
+            } else {
+                uint16_t* oc = out_f16 + static_cast<size_t>(m0) * n_ff;
+                const dim3 grid(static_cast<unsigned>((n_ff + 15) / 16),
+                                static_cast<unsigned>((cm + 127) / 128));
+                const bool full15 = (n_ff & 15) == 0;
+                if (full15)
+                    repack_q4_gate_up_prefill_v2_kernel<true><<<grid, 128, 0, s>>>(
+                        wg, wu, act, oc, cm, n_ff, k_in);
+                else
+                    repack_q4_gate_up_prefill_v2_kernel<false><<<grid, 128, 0, s>>>(
+                        wg, wu, act, oc, cm, n_ff, k_in);
+            }
+            int lerr = static_cast<int>(cudaGetLastError());
+            if (lerr) return lerr;
+        }
+        if (opt) {
+            const int64_t total = static_cast<int64_t>(m) * static_cast<int64_t>(n_ff);
+            if (total > 2147483647LL) return static_cast<int>(cudaErrorInvalidValue);
+            return baku2_swiglu_f16(gate_tmp_f16, up_tmp_f16, out_f16,
+                                    static_cast<int>(total), stream);
+        }
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -1331,18 +1372,18 @@ int baku2_linear_qkvg_quant_f16(
     if (w_dtype != BAKU2_Q4_K_REPACK) return static_cast<int>(cudaErrorInvalidValue);
     uint8_t* act = nullptr;
     int err = 0;
-    if (!get_act_buf(m, k_in, x_f16, scratch_f16, scratch_bytes, act, s, err)) return err;
-    OutArgs oa{};
-    oa.n_out = total_n;
-    oa.mode = 1;
-    oa.oq = out_q;
-    oa.ok = out_k;
-    oa.ov = out_v;
-    oa.og = out_gate;
-    oa.q_dim = q_dim;
-    oa.kv_dim = kv_dim;
     const uint8_t* w = reinterpret_cast<const uint8_t*>(w_qkvg);
     if (m <= 16) {
+        if (!get_act_buf(m, k_in, x_f16, scratch_f16, scratch_bytes, act, s, err)) return err;
+        OutArgs oa{};
+        oa.n_out = total_n;
+        oa.mode = 1;
+        oa.oq = out_q;
+        oa.ok = out_k;
+        oa.ov = out_v;
+        oa.og = out_gate;
+        oa.q_dim = q_dim;
+        oa.kv_dim = kv_dim;
         const dim3 grid(static_cast<unsigned>((total_n + 8 * kDecodeNtQkvg - 1) /
                                               (8 * kDecodeNtQkvg)));
         if (m <= 8)
@@ -1352,15 +1393,34 @@ int baku2_linear_qkvg_quant_f16(
             repack_q4_decode_v2_kernel<uint16_t, kDecodeNtQkvg, kDecodeSplitQ4, 2, false>
                 <<<grid, kDecodeSplitQ4 * 32, 0, s>>>(w, act, oa, m, k_in);
     } else {
-        const dim3 grid(static_cast<unsigned>((total_n + 31) / 32),
-                        static_cast<unsigned>((m + 127) / 128));
+        const int max_chunk = max_prefill_chunk(m, k_in, scratch_bytes);
+        if (max_chunk < 128) return static_cast<int>(cudaErrorInvalidValue);
         const bool full = (total_n & 31) == 0;
-        if (full)
-            repack_q4_prefill_v2_kernel<uint16_t, true, true><<<grid, 128, 0, s>>>(
-                w, act, nullptr, out_q, out_k, out_v, out_gate, q_dim, kv_dim, total_n, m, k_in);
-        else
-            repack_q4_prefill_v2_kernel<uint16_t, false, true><<<grid, 128, 0, s>>>(
-                w, act, nullptr, out_q, out_k, out_v, out_gate, q_dim, kv_dim, total_n, m, k_in);
+        for (int m0 = 0; m0 < m; m0 += max_chunk) {
+            const int cm = (m - m0 < max_chunk) ? (m - m0) : max_chunk;
+            if (!get_act_buf(cm, k_in, x_f16 + static_cast<size_t>(m0) * k_in,
+                             scratch_f16, scratch_bytes, act, s, err)) return err;
+            const dim3 grid(static_cast<unsigned>((total_n + 31) / 32),
+                            static_cast<unsigned>((cm + 127) / 128));
+            if (full)
+                repack_q4_prefill_v2_kernel<uint16_t, true, true><<<grid, 128, 0, s>>>(
+                    w, act, nullptr,
+                    out_q + static_cast<size_t>(m0) * q_dim,
+                    out_k + static_cast<size_t>(m0) * kv_dim,
+                    out_v + static_cast<size_t>(m0) * kv_dim,
+                    out_gate + static_cast<size_t>(m0) * q_dim,
+                    q_dim, kv_dim, total_n, cm, k_in);
+            else
+                repack_q4_prefill_v2_kernel<uint16_t, false, true><<<grid, 128, 0, s>>>(
+                    w, act, nullptr,
+                    out_q + static_cast<size_t>(m0) * q_dim,
+                    out_k + static_cast<size_t>(m0) * kv_dim,
+                    out_v + static_cast<size_t>(m0) * kv_dim,
+                    out_gate + static_cast<size_t>(m0) * q_dim,
+                    q_dim, kv_dim, total_n, cm, k_in);
+            int lerr = static_cast<int>(cudaGetLastError());
+            if (lerr) return lerr;
+        }
     }
     return static_cast<int>(cudaGetLastError());
 }

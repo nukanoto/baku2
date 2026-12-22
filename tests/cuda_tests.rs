@@ -1908,8 +1908,10 @@ fn run_tiny_e2e(global_dtype: KvDtype, seed: u64, tol: f32) {
     let (mut model, mut cpu) = build_tiny_model(seed, global_dtype);
     let cfg = model.config().clone();
     assert_eq!(cfg.n_layer, 4);
-    // 3 SWA layers * swa_ring_cap (min(16+64, 64)=64) slots + 1 Global layer * 64 slots.
-    let swa_cap = (cfg.swa_window + cfg.max_ctx.min(512)).min(cfg.max_ctx);
+    // 3 SWA layers * swa_ring_cap (headroom ubatch=min(1024,max_ctx)=64) slots
+    // + 1 Global layer * 64 slots.
+    let swa_cap = (cfg.swa_window + cfg.max_ctx.min(1024))
+        .min(cfg.max_ctx.max(cfg.swa_window));
     let expected_kv_bytes = match global_dtype {
         KvDtype::F16 => 3 * 2 * swa_cap * 2 * 64 * 2 + 2 * 64 * 2 * 64 * 2,
         KvDtype::Q4_1 => 3 * 2 * swa_cap * 2 * 64 * 2 + 2 * 64 * 2 * (64 / 32) * 20,
@@ -1998,6 +2000,48 @@ fn test_tiny_muse_glimmer_e2e_q4_1_global() {
     // post_attention_norm(eps=1e-8) on synthetic tiny weights; exact Q4_1 kernel
     // accuracy is separately verified to 3e-2 in test_global_attention_f16_and_q4_1.
     run_tiny_e2e(KvDtype::Q4_1, 0x7007, 0.6);
+}
+
+#[test]
+fn test_ubatch_prefill_above_swa_window_matches_cpu() {
+    let _g = gpu_guard();
+    let (mut model, mut cpu) = build_tiny_model(0xFACE, KvDtype::F16);
+    let cfg = model.config().clone();
+    assert!(model.ubatch_max() > cfg.swa_window);
+    assert_eq!(model.ubatch_max(), cfg.max_ctx.min(1024));
+
+    let tokens: Vec<u32> = (0..48)
+        .map(|i| ((i * 73 + 9) % cfg.n_vocab as usize) as u32)
+        .collect();
+    let mut cpu_logits = Vec::new();
+    for (pos, &tok) in tokens.iter().enumerate() {
+        cpu_logits = cpu.forward_token(tok, pos);
+    }
+
+    // Multi-chunk prefill spanning positions 0..47 (> swa_window=16), with a
+    // 30-token first chunk larger than swa_window.
+    model.reset_cache().unwrap();
+    let first = model.prefill(&tokens[..30]).unwrap();
+    assert_eq!(first.len(), cfg.n_vocab);
+    let second = model.prefill(&tokens[30..]).unwrap();
+    assert_close(
+        &second,
+        &cpu_logits,
+        0.05,
+        0.05,
+        "multi-chunk ubatch prefill above swa_window",
+    );
+
+    // Single prefill of all 48 tokens in one ubatch-sized chunk.
+    model.reset_cache().unwrap();
+    let all = model.prefill(&tokens).unwrap();
+    assert_close(
+        &all,
+        &cpu_logits,
+        0.05,
+        0.05,
+        "single-chunk ubatch prefill above swa_window",
+    );
 }
 
 #[test]
@@ -3315,6 +3359,98 @@ fn test_prefill_microbenchmarks() {
         );
         assert!(ms_gq.is_finite() && ms_gq > 0.0);
     }
+
+    // 3. Large prefill attention (n_tokens=1024): SWA FP16 window 2048 and
+    // Global Q4_1 at 4K / 16K / 32K context positions.
+    {
+        let n_tokens = 1024usize;
+        let n_head = 32usize;
+        let n_head_kv = 2usize;
+        let head_dim = 128usize;
+        let q_dim = n_head * head_dim;
+        let swa_window = 2048usize;
+        let attn_scale = 1.0 / (head_dim as f32).sqrt();
+        let iters = 8usize;
+
+        let q_dev = DeviceBuf::from_slice(&vec![0u8; n_tokens * q_dim * 2]).unwrap();
+        let mut out_dev = DeviceBuf::from_slice(&vec![0u8; n_tokens * q_dim * 2]).unwrap();
+
+        // SWA FP16 ring buffer [2048, 2, 128] FP16 per K/V (~2 MiB total).
+        let swa_kv_bytes = swa_window * n_head_kv * head_dim * 2;
+        let swa_k = DeviceBuf::from_slice(&vec![0u8; swa_kv_bytes]).unwrap();
+        let swa_v = DeviceBuf::from_slice(&vec![0u8; swa_kv_bytes]).unwrap();
+        let swa_pos_start = 3072usize;
+        let swa_pos_host: Vec<i32> = (swa_pos_start..swa_pos_start + n_tokens)
+            .map(|p| p as i32)
+            .collect();
+        let swa_pos_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&swa_pos_host)).unwrap();
+        let ms_swa = bench_attention_ms(
+            &stream,
+            &q_dev,
+            &mut out_dev,
+            &swa_pos_dev,
+            Some(&swa_k),
+            Some(&swa_v),
+            None,
+            None,
+            false,
+            n_tokens,
+            n_head,
+            n_head_kv,
+            head_dim,
+            true,
+            swa_window,
+            swa_window,
+            attn_scale,
+            iters,
+        );
+        println!(
+            "[baku2 benchmark] 4K Prefill Attention SWA FP16 (n_tokens=1024, pos={swa_pos_start}..{}, window={swa_window}): {ms_swa:.3} ms/layer",
+            swa_pos_start + n_tokens - 1
+        );
+        assert!(ms_swa.is_finite() && ms_swa > 0.0);
+
+        // Global Q4_1 cache sized for 32K context (~10 MiB total K/V).
+        let ctx_alloc = 32_768usize;
+        let gq_bytes = ctx_alloc * n_head_kv * (head_dim / 32) * 20;
+        let gq_k = DeviceBuf::from_slice(&vec![0u8; gq_bytes]).unwrap();
+        let gq_v = DeviceBuf::from_slice(&vec![0u8; gq_bytes]).unwrap();
+        for &(label, pos_start, max_ctx) in &[
+            ("4K", 3072usize, 4096usize),
+            ("16K", 15_360, 16_384),
+            ("32K", 31_744, 32_768),
+        ] {
+            let pos_host: Vec<i32> = (pos_start..pos_start + n_tokens)
+                .map(|p| p as i32)
+                .collect();
+            let pos_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&pos_host)).unwrap();
+            let ms_gq = bench_attention_ms(
+                &stream,
+                &q_dev,
+                &mut out_dev,
+                &pos_dev,
+                None,
+                None,
+                Some(&gq_k),
+                Some(&gq_v),
+                true,
+                n_tokens,
+                n_head,
+                n_head_kv,
+                head_dim,
+                false,
+                swa_window,
+                max_ctx,
+                attn_scale,
+                iters,
+            );
+            println!(
+                "[baku2 benchmark] {label} Prefill Attention Global Q4_1 (n_tokens=1024, pos={pos_start}..{}, max_ctx={max_ctx}): {ms_gq:.3} ms/layer",
+                pos_start + n_tokens - 1
+            );
+            assert!(ms_gq.is_finite() && ms_gq > 0.0);
+        }
+    }
 }
 
 fn repack_test_weight(
@@ -3651,6 +3787,12 @@ fn test_repack_q4k_q6k_correctness() {
     }
 }
 
+fn repack_scratch_bytes(m: usize, k_in: usize) -> usize {
+    let mtiles = (m + 15) / 16;
+    let kblocks = k_in / 256;
+    (mtiles * kblocks * 4608).max(1 << 20)
+}
+
 fn bench_repack_linear_metrics(
     stream: &CudaStream,
     cublas: &CublasHandle,
@@ -3664,7 +3806,7 @@ fn bench_repack_linear_metrics(
 ) -> (f64, f64, f64) {
     let x_dev = DeviceBuf::from_slice(&bytes_f16(&vec![0.125f32; m * k_in])).unwrap();
     let mut y_dev = DeviceBuf::alloc(m * n_out * 2).unwrap();
-    let mut scratch = DeviceBuf::alloc(64 << 20).unwrap();
+    let mut scratch = DeviceBuf::alloc(repack_scratch_bytes(m, k_in)).unwrap();
     for _ in 0..2 {
         linear_quant_f16(
             cublas,
@@ -3724,7 +3866,7 @@ fn bench_repack_qkvg_metrics(
     let mut k_out = DeviceBuf::alloc(m * kv_dim * 2).unwrap();
     let mut v_out = DeviceBuf::alloc(m * kv_dim * 2).unwrap();
     let mut g_out = DeviceBuf::alloc(m * q_dim * 2).unwrap();
-    let mut scratch = DeviceBuf::alloc(64 << 20).unwrap();
+    let mut scratch = DeviceBuf::alloc(repack_scratch_bytes(m, k_in)).unwrap();
     for _ in 0..2 {
         linear_qkvg_quant_f16(
             cublas,
@@ -3789,7 +3931,9 @@ fn bench_repack_ffn_metrics(
 ) -> (f64, f64, f64) {
     let x_dev = DeviceBuf::from_slice(&bytes_f16(&vec![0.125f32; m * k_in])).unwrap();
     let mut out_dev = DeviceBuf::alloc(m * n_ff * 2).unwrap();
-    let mut scratch = DeviceBuf::alloc(64 << 20).unwrap();
+    let mut gate_tmp = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+    let mut up_tmp = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+    let mut scratch = DeviceBuf::alloc(repack_scratch_bytes(m, k_in)).unwrap();
     for _ in 0..2 {
         ffn_gate_up_swiglu_quant_f16(
             cublas,
@@ -3799,8 +3943,8 @@ fn bench_repack_ffn_metrics(
             w_dtype,
             &x_dev,
             &mut out_dev,
-            None,
-            None,
+            Some(&mut gate_tmp),
+            Some(&mut up_tmp),
             &mut scratch,
             m,
             n_ff,
@@ -3820,8 +3964,8 @@ fn bench_repack_ffn_metrics(
             w_dtype,
             &x_dev,
             &mut out_dev,
-            None,
-            None,
+            Some(&mut gate_tmp),
+            Some(&mut up_tmp),
             &mut scratch,
             m,
             n_ff,
@@ -3846,12 +3990,12 @@ fn test_repack_microbenchmarks() {
     let cublas = CublasHandle::new().unwrap();
     cublas.set_stream(&stream).unwrap();
 
-    // 1. Q4_K_REPACK 6656x6656 at M=1,8,16,512.
+    // 1. Q4_K_REPACK 6656x6656 at M=1,8,16,512,1024.
     {
         let (n_out, k_in) = (6656usize, 6656usize);
         let (w, w_dtype, w_bytes) =
             repack_pattern_weight(&stream, GgmlType::Q4K, n_out, k_in);
-        for &(m, iters) in &[(1usize, 100usize), (8, 100), (16, 50), (512, 16)] {
+        for &(m, iters) in &[(1usize, 100usize), (8, 100), (16, 50), (512, 16), (1024, 6)] {
             let (gbps, tflops, us) = bench_repack_linear_metrics(
                 &stream, &cublas, &w, w_dtype, w_bytes, n_out, k_in, m, iters,
             );
@@ -3862,7 +4006,7 @@ fn test_repack_microbenchmarks() {
         }
     }
 
-    // 2. Q4_K_REPACK fused QKVG 8704x6656 at M=1,8,512.
+    // 2. Q4_K_REPACK fused QKVG 8704x6656 at M=1,8,512,1024.
     {
         let q_dim = 4096usize;
         let kv_dim = 256usize;
@@ -3870,7 +4014,7 @@ fn test_repack_microbenchmarks() {
         let total_out = 2 * q_dim + 2 * kv_dim; // 8704
         let (w, w_dtype, w_bytes) =
             repack_pattern_weight(&stream, GgmlType::Q4K, total_out, k_in);
-        for &(m, iters) in &[(1usize, 80usize), (8, 60), (512, 16)] {
+        for &(m, iters) in &[(1usize, 80usize), (8, 60), (512, 16), (1024, 6)] {
             let (gbps, tflops, us) = bench_repack_qkvg_metrics(
                 &stream, &cublas, &w, w_dtype, w_bytes, q_dim, kv_dim, k_in, m, iters,
             );
@@ -3881,22 +4025,23 @@ fn test_repack_microbenchmarks() {
         }
     }
 
-    // 3. Q4_K_REPACK 19968x6656 at M=512.
+    // 3. Q4_K_REPACK 19968x6656 at M=512,1024.
     {
         let (n_out, k_in) = (19968usize, 6656usize);
         let (w, w_dtype, w_bytes) =
             repack_pattern_weight(&stream, GgmlType::Q4K, n_out, k_in);
-        let m = 512usize;
-        let (gbps, tflops, us) = bench_repack_linear_metrics(
-            &stream, &cublas, &w, w_dtype, w_bytes, n_out, k_in, m, 8,
-        );
-        println!(
-            "[baku2 benchmark] Q4_K_REPACK 19968x6656 M={m}: {gbps:.1} GB/s, {tflops:.2} TFLOPS, {us:.2} us/call"
-        );
-        assert!(gbps.is_finite() && gbps > 0.0 && tflops.is_finite() && tflops > 0.0);
+        for &(m, iters) in &[(512usize, 8usize), (1024, 5)] {
+            let (gbps, tflops, us) = bench_repack_linear_metrics(
+                &stream, &cublas, &w, w_dtype, w_bytes, n_out, k_in, m, iters,
+            );
+            println!(
+                "[baku2 benchmark] Q4_K_REPACK 19968x6656 M={m}: {gbps:.1} GB/s, {tflops:.2} TFLOPS, {us:.2} us/call"
+            );
+            assert!(gbps.is_finite() && gbps > 0.0 && tflops.is_finite() && tflops > 0.0);
+        }
     }
 
-    // 4. Q4_K_REPACK Fused FFN Gate+Up+SwiGLU 19968x6656 at M=1,8,512.
+    // 4. Q4_K_REPACK Fused FFN Gate+Up+SwiGLU 19968x6656 at M=1,8,512,1024.
     {
         let n_ff = 19968usize;
         let k_in = 6656usize;
@@ -3906,7 +4051,7 @@ fn test_repack_microbenchmarks() {
             repack_pattern_weight(&stream, GgmlType::Q4K, n_ff, k_in);
         assert_eq!(gate_dtype, up_dtype);
         assert_eq!(gate_bytes, up_bytes);
-        for &(m, iters) in &[(1usize, 60usize), (8, 50), (512, 6)] {
+        for &(m, iters) in &[(1usize, 60usize), (8, 50), (512, 6), (1024, 3)] {
             let (gbps, tflops, us) = bench_repack_ffn_metrics(
                 &stream,
                 &cublas,
@@ -3926,12 +4071,12 @@ fn test_repack_microbenchmarks() {
         }
     }
 
-    // 5. Q6_K_REPACK 6656x19968 at M=1,8,512.
+    // 5. Q6_K_REPACK 6656x19968 at M=1,8,512,1024.
     {
         let (n_out, k_in) = (6656usize, 19968usize);
         let (w, w_dtype, w_bytes) =
             repack_pattern_weight(&stream, GgmlType::Q6K, n_out, k_in);
-        for &(m, iters) in &[(1usize, 80usize), (8, 60), (512, 8)] {
+        for &(m, iters) in &[(1usize, 80usize), (8, 60), (512, 8), (1024, 4)] {
             let (gbps, tflops, us) = bench_repack_linear_metrics(
                 &stream, &cublas, &w, w_dtype, w_bytes, n_out, k_in, m, iters,
             );

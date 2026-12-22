@@ -35,12 +35,17 @@ pub struct LayerKvCache {
 }
 
 impl LayerKvCache {
-    fn new_swa(cfg: &ModelConfig) -> Result<Self> {
+    fn new_swa(cfg: &ModelConfig, swa_headroom: usize) -> Result<Self> {
         // Extra ring headroom allows full multi-token prefill chunks (up to
-        // min(512, max_ctx)) past `swa_window` without overwriting keys still
-        // needed by earlier queries in the same chunk.
-        let extra = cfg.max_ctx.min(512);
-        let capacity = (cfg.swa_window.max(1) + extra).min(cfg.max_ctx.max(cfg.swa_window.max(1)));
+        // the configured micro-batch size) past `swa_window` without
+        // overwriting keys still needed by earlier queries in the same chunk.
+        let swa = cfg.swa_window.max(1);
+        let extra = swa_headroom.min(cfg.max_ctx);
+        let capacity = if cfg.max_ctx > swa {
+            swa.saturating_add(extra).min(cfg.max_ctx)
+        } else {
+            cfg.max_ctx.max(swa)
+        };
         let bytes = capacity
             .checked_mul(cfg.n_head_kv)
             .and_then(|v| v.checked_mul(cfg.head_dim))
@@ -158,7 +163,17 @@ pub struct HybridKvCache {
 }
 
 impl HybridKvCache {
+    /// Backwards-compatible constructor: uses `1024.min(max_ctx)` tokens of
+    /// SWA ring headroom.
     pub fn new(cfg: &ModelConfig) -> Result<Self> {
+        let headroom = 1024usize.min(cfg.max_ctx);
+        Self::new_with_headroom(cfg, headroom)
+    }
+
+    /// Construct all layer caches using an explicit SWA ring headroom (the
+    /// configured prefill micro-batch size). SWA capacity is
+    /// `(swa_window + headroom).min(max_ctx)` when `max_ctx > swa_window`.
+    pub fn new_with_headroom(cfg: &ModelConfig, swa_headroom: usize) -> Result<Self> {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let is_swa = if il < cfg.swa_pattern.len() {
@@ -167,7 +182,7 @@ impl HybridKvCache {
                 il % 4 != 3
             };
             let layer = if is_swa {
-                LayerKvCache::new_swa(cfg)?
+                LayerKvCache::new_swa(cfg, swa_headroom)?
             } else {
                 LayerKvCache::new_global(cfg)?
             };
