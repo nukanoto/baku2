@@ -77,11 +77,53 @@ struct Args {
     #[arg(long)]
     no_cuda_graph: bool,
 
+    /// Synthesize a deterministic prompt of exactly N tokens (ignoring --prompt) for prefill benchmarking
+    #[arg(long, default_value_t = 0)]
+    bench_prefill: usize,
+
     /// Parse the GGUF header, load the tokenizer, print a summary, and exit
     /// without touching the GPU. With --draft, also validate the DFlash-2
     /// drafter metadata and print its config/tensor summary.
     #[arg(long)]
     gguf_header_test: bool,
+}
+
+const BENCH_PREFILL_TEXT: &str = "Modern large language models rely on efficient transformer inference kernels, quantized matrix multiplication, paged attention caches, speculative decoding drafts, and careful memory bandwidth management to achieve high throughput on GPU hardware. This deterministic technical paragraph is repeated to synthesize a realistic token distribution for prefill benchmarking across long context windows.";
+
+fn build_bench_prefill_tokens(tokenizer: &BpeTokenizer, n: usize) -> Vec<u32> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut tokens = Vec::with_capacity(n);
+    tokens.push(tokenizer.bos_id());
+    if tokens.len() >= n {
+        return tokens;
+    }
+    let body = tokenizer.encode(BENCH_PREFILL_TEXT, false);
+    if body.is_empty() {
+        let fallback = tokenizer.bos_id();
+        while tokens.len() < n {
+            tokens.push(fallback);
+        }
+        return tokens;
+    }
+    while tokens.len() < n {
+        let take = (n - tokens.len()).min(body.len());
+        tokens.extend_from_slice(&body[..take]);
+    }
+    tokens
+}
+
+fn effective_max_ctx_for(args: &Args) -> usize {
+    if args.bench_prefill > 0 {
+        args.max_ctx.max(
+            args.bench_prefill
+                .saturating_add(args.max_tokens)
+                .saturating_add(16),
+        )
+    } else {
+        args.max_ctx
+    }
 }
 
 fn parse_global_kv(s: &str) -> Result<KvDtype> {
@@ -295,17 +337,23 @@ fn print_draft_header(path: &Path) -> Result<()> {
 fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
     let gguf = GgufFile::open(&args.model)?;
     let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
-    let cfg = gguf.model_config(args.max_ctx, global_kv)?;
-
-    if args.max_ctx == 0 {
+    let effective_max_ctx = effective_max_ctx_for(args);
+    if effective_max_ctx == 0 {
         bail!("--max-ctx must be positive");
     }
+    if effective_max_ctx != args.max_ctx {
+        eprintln!(
+            "auto-adjusted max_ctx: {} -> {} for --bench-prefill {} + max_tokens {} + 16",
+            args.max_ctx, effective_max_ctx, args.bench_prefill, args.max_tokens
+        );
+    }
+    let cfg = gguf.model_config(effective_max_ctx, global_kv)?;
 
     eprintln!(
         "loading model: {} layers, embd={}, vocab={}, max_ctx={}, global_kv={:?}",
         cfg.n_layer, cfg.n_embd, cfg.n_vocab, cfg.max_ctx, cfg.global_kv_dtype
     );
-    let mut model = MuseGlimmerModel::load(&gguf, args.max_ctx, global_kv)
+    let mut model = MuseGlimmerModel::load(&gguf, effective_max_ctx, global_kv)
         .context("failed to load Muse Glimmer model")?;
     model.reset_cache().context("failed to reset KV cache")?;
     if args.no_cuda_graph {
@@ -331,18 +379,26 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
         eprintln!("note: DFlash-2 speculative decoding is only used for greedy decoding (--temperature 0)");
     }
 
-    // Encode prompt, leaving room for at least one generated token.
-    let mut prompt_tokens = tokenizer.encode(&args.prompt, true);
+    // Encode/synthesize prompt, leaving room for at least one generated token.
+    let mut prompt_tokens = if args.bench_prefill > 0 {
+        eprintln!(
+            "--bench-prefill: synthesizing deterministic {}-token prompt",
+            args.bench_prefill
+        );
+        build_bench_prefill_tokens(&tokenizer, args.bench_prefill)
+    } else {
+        tokenizer.encode(&args.prompt, true)
+    };
     if prompt_tokens.is_empty() {
         prompt_tokens.push(tokenizer.bos_id());
     }
-    let available_ctx = args.max_ctx.saturating_sub(1);
+    let available_ctx = effective_max_ctx.saturating_sub(1);
     if prompt_tokens.len() > available_ctx {
         eprintln!(
             "warning: prompt has {} tokens, truncating to {} to fit max_ctx {}",
             prompt_tokens.len(),
             available_ctx,
-            args.max_ctx
+            effective_max_ctx
         );
         prompt_tokens.truncate(available_ctx);
     }
@@ -352,9 +408,12 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
 
     let max_new = args
         .max_tokens
-        .min(args.max_ctx.saturating_sub(prompt_tokens.len()));
+        .min(effective_max_ctx.saturating_sub(prompt_tokens.len()));
     if max_new == 0 {
-        bail!("no room to generate tokens (max_ctx={})", args.max_ctx);
+        bail!(
+            "no room to generate tokens (max_ctx={})",
+            effective_max_ctx
+        );
     }
 
     // Prefill.
@@ -404,7 +463,7 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
                 }
                 if !anchor_emitted {
                     generated.push(anchor);
-                    if generated.len() >= max_new || pos >= args.max_ctx {
+                    if generated.len() >= max_new || pos >= effective_max_ctx {
                         break;
                     }
                 }
@@ -445,7 +504,7 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
                     }
                     None => break,
                 }
-                if pos >= args.max_ctx {
+                if pos >= effective_max_ctx {
                     break;
                 }
             }
@@ -456,7 +515,7 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
                     break;
                 }
                 generated.push(next);
-                if generated.len() >= max_new || pos >= args.max_ctx {
+                if generated.len() >= max_new || pos >= effective_max_ctx {
                     break;
                 }
                 next = model
@@ -474,7 +533,7 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
                 break;
             }
             generated.push(next);
-            if generated.len() >= max_new || pos >= args.max_ctx {
+            if generated.len() >= max_new || pos >= effective_max_ctx {
                 break;
             }
             logits = model
@@ -499,7 +558,11 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
     println!("prompt_tokens: {}", prompt_tokens.len());
     println!("generated_tokens: {}", generated.len());
     println!("prefill tok/s: {prefill_tps:.2}");
+    println!("prefill_ms: {:.2}", prefill_secs * 1000.0);
     println!("decode tok/s: {decode_tps:.2}");
+    if args.bench_prefill > 0 {
+        println!("bench_prefill: {}", args.bench_prefill);
+    }
     if used_drafter {
         let acceptance = if total_drafted > 0 {
             total_accepted as f64 / total_drafted as f64 * 100.0
@@ -581,7 +644,28 @@ mod tests {
         assert_eq!(args.draft, None);
         assert_eq!(args.draft_n, 7);
         assert!((args.draft_p_min - 0.10).abs() < 1e-6);
+        assert_eq!(args.bench_prefill, 0);
         assert!(!args.no_cuda_graph);
+    }
+
+    #[test]
+    fn cli_args_parse_bench_prefill() {
+        let args = Args::try_parse_from([
+            "baku2_cli",
+            "--model",
+            "/models/model.gguf",
+            "--bench-prefill",
+            "8192",
+        ])
+        .unwrap();
+        assert_eq!(args.bench_prefill, 8192);
+        assert_eq!(args.max_tokens, 128);
+        assert_eq!(effective_max_ctx_for(&args), 8192 + 128 + 16);
+
+        let default_args =
+            Args::try_parse_from(["baku2_cli", "--model", "/models/model.gguf"]).unwrap();
+        assert_eq!(default_args.bench_prefill, 0);
+        assert_eq!(effective_max_ctx_for(&default_args), 4096);
     }
 
     #[test]

@@ -2968,6 +2968,354 @@ fn test_q4k_microbenchmark() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn bench_attention_ms(
+    stream: &CudaStream,
+    q: &DeviceBuf,
+    out: &mut DeviceBuf,
+    positions: &DeviceBuf,
+    k_f16: Option<&DeviceBuf>,
+    v_f16: Option<&DeviceBuf>,
+    k_q4_1: Option<&DeviceBuf>,
+    v_q4_1: Option<&DeviceBuf>,
+    kv_is_q4_1: bool,
+    n_tokens: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    is_swa: bool,
+    swa_window: usize,
+    max_ctx: usize,
+    attn_scale: f32,
+    iters: usize,
+) -> f64 {
+    for _ in 0..2 {
+        attention_f16(
+            q,
+            k_f16,
+            v_f16,
+            k_q4_1,
+            v_q4_1,
+            kv_is_q4_1,
+            out,
+            positions,
+            n_tokens,
+            n_head,
+            n_head_kv,
+            head_dim,
+            is_swa,
+            swa_window,
+            max_ctx,
+            attn_scale,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        attention_f16(
+            q,
+            k_f16,
+            v_f16,
+            k_q4_1,
+            v_q4_1,
+            kv_is_q4_1,
+            out,
+            positions,
+            n_tokens,
+            n_head,
+            n_head_kv,
+            head_dim,
+            is_swa,
+            swa_window,
+            max_ctx,
+            attn_scale,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let secs = t0.elapsed().as_secs_f64();
+    secs / iters as f64 * 1e3
+}
+
+#[test]
+fn test_prefill_microbenchmarks() {
+    let _g = gpu_guard();
+    let stream = CudaStream::new().unwrap();
+    let cublas = CublasHandle::new().unwrap();
+    cublas.set_stream(&stream).unwrap();
+
+    // 1a. Fused FFN Gate+Up+SwiGLU numerical accuracy on the prefill path
+    // (M=64 > GEMV threshold) against separate linear + SwiGLU.
+    {
+        let m = 64usize;
+        let n_ff = 256usize;
+        let k_in = 2048usize;
+        let mut rng = StdRng::seed_from_u64(0xF00D);
+        let gate_raw = make_q4_k_random(&mut rng, n_ff * k_in, 0.0015);
+        let up_raw = make_q4_k_random(&mut rng, n_ff * k_in, 0.0015);
+        let gate_dev = DeviceBuf::from_slice(&gate_raw).unwrap();
+        let up_dev = DeviceBuf::from_slice(&up_raw).unwrap();
+        let x_host: Vec<f32> = (0..m * k_in)
+            .map(|i| ((i * 29 + 17) % 199) as f32 / 99.0 - 1.0)
+            .collect();
+        let x_dev = DeviceBuf::from_slice(&bytes_f16(&x_host)).unwrap();
+
+        let mut out_dev = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+        let mut gate_tmp = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+        let mut up_tmp = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+        let mut scratch = DeviceBuf::alloc(16 << 20).unwrap();
+        ffn_gate_up_swiglu_quant_f16(
+            &cublas,
+            &gate_dev,
+            GgmlType::Q4K,
+            &up_dev,
+            GgmlType::Q4K,
+            &x_dev,
+            &mut out_dev,
+            Some(&mut gate_tmp),
+            Some(&mut up_tmp),
+            &mut scratch,
+            m,
+            n_ff,
+            k_in,
+            &stream,
+        )
+        .unwrap();
+        let fused = read_f16(&out_dev, &stream, m * n_ff);
+
+        let mut gate_ref = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+        let mut up_ref = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+        let mut act_ref = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+        linear_quant_f16(
+            &cublas,
+            &gate_dev,
+            GgmlType::Q4K,
+            &x_dev,
+            &mut gate_ref,
+            &mut scratch,
+            m,
+            n_ff,
+            k_in,
+            &stream,
+        )
+        .unwrap();
+        linear_quant_f16(
+            &cublas,
+            &up_dev,
+            GgmlType::Q4K,
+            &x_dev,
+            &mut up_ref,
+            &mut scratch,
+            m,
+            n_ff,
+            k_in,
+            &stream,
+        )
+        .unwrap();
+        swiglu_f16(
+            &gate_ref,
+            &up_ref,
+            &mut act_ref,
+            m * n_ff,
+            &stream,
+        )
+        .unwrap();
+        let reference = read_f16(&act_ref, &stream, m * n_ff);
+        assert_close(
+            &fused,
+            &reference,
+            3e-2,
+            3e-2,
+            "fused FFN prefill M=64 vs separate linear+SwiGLU",
+        );
+    }
+
+    // 1b. Fused FFN prefill benchmark: real Muse Glimmer shape M=512,
+    // n_ff=19968, k_in=6656, Q4_K gate + Q4_K up.
+    {
+        let m = 512usize;
+        let n_ff = 19968usize;
+        let k_in = 6656usize;
+        let gate_len = GgmlType::Q4K.tensor_bytes(n_ff * k_in);
+        let up_len = GgmlType::Q4K.tensor_bytes(n_ff * k_in);
+        let gate_dev = DeviceBuf::from_slice(&vec![0x20u8; gate_len]).unwrap();
+        let up_dev = DeviceBuf::from_slice(&vec![0x20u8; up_len]).unwrap();
+        let x_dev = DeviceBuf::from_slice(&bytes_f16(&vec![0.125f32; m * k_in])).unwrap();
+        let mut out_dev = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+        let mut gate_tmp = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+        let mut up_tmp = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+        let mut scratch = DeviceBuf::alloc(64 << 20).unwrap();
+
+        for _ in 0..2 {
+            ffn_gate_up_swiglu_quant_f16(
+                &cublas,
+                &gate_dev,
+                GgmlType::Q4K,
+                &up_dev,
+                GgmlType::Q4K,
+                &x_dev,
+                &mut out_dev,
+                Some(&mut gate_tmp),
+                Some(&mut up_tmp),
+                &mut scratch,
+                m,
+                n_ff,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+        }
+        stream.sync().unwrap();
+        let iters = 8usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            ffn_gate_up_swiglu_quant_f16(
+                &cublas,
+                &gate_dev,
+                GgmlType::Q4K,
+                &up_dev,
+                GgmlType::Q4K,
+                &x_dev,
+                &mut out_dev,
+                Some(&mut gate_tmp),
+                Some(&mut up_tmp),
+                &mut scratch,
+                m,
+                n_ff,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+        }
+        stream.sync().unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        let ms_per_call = secs / iters as f64 * 1e3;
+        let flops = 2.0 * 2.0 * (m as f64) * (n_ff as f64) * (k_in as f64);
+        let tflops = flops * iters as f64 / secs / 1e12;
+        println!(
+            "[baku2 benchmark] Fused FFN Gate+Up+SwiGLU prefill (M={m}, n_ff={n_ff}, k_in={k_in}, Q4_K+Q4_K): {ms_per_call:.3} ms/call, {tflops:.2} TFLOPS effective"
+        );
+        assert!(ms_per_call.is_finite() && ms_per_call > 0.0);
+        assert!(tflops.is_finite() && tflops > 0.0);
+    }
+
+    // 2. 4K prefill attention benchmarks: 512 query tokens at positions
+    // 3584..4095, 32 Q heads / 2 KV heads / head_dim=128.
+    {
+        let n_tokens = 512usize;
+        let pos_start = 3584usize;
+        let n_head = 32usize;
+        let n_head_kv = 2usize;
+        let head_dim = 128usize;
+        let q_dim = n_head * head_dim;
+        let max_ctx = 4096usize;
+        let swa_window = 2048usize;
+        let attn_scale = 1.0 / (head_dim as f32).sqrt();
+
+        let q_dev = DeviceBuf::from_slice(&vec![0u8; n_tokens * q_dim * 2]).unwrap();
+        let mut out_dev = DeviceBuf::from_slice(&vec![0u8; n_tokens * q_dim * 2]).unwrap();
+        let pos_host: Vec<i32> = (pos_start..pos_start + n_tokens)
+            .map(|p| p as i32)
+            .collect();
+        let pos_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&pos_host)).unwrap();
+
+        // SWA FP16 ring cache: [2048, 2, 128] FP16 per K/V (~2 MiB total).
+        let swa_kv_bytes = swa_window * n_head_kv * head_dim * 2;
+        let swa_k = DeviceBuf::from_slice(&vec![0u8; swa_kv_bytes]).unwrap();
+        let swa_v = DeviceBuf::from_slice(&vec![0u8; swa_kv_bytes]).unwrap();
+        // Global FP16: [4096, 2, 128] FP16 per K/V (~4 MiB total).
+        let g_f16_bytes = max_ctx * n_head_kv * head_dim * 2;
+        let g16_k = DeviceBuf::from_slice(&vec![0u8; g_f16_bytes]).unwrap();
+        let g16_v = DeviceBuf::from_slice(&vec![0u8; g_f16_bytes]).unwrap();
+        // Global Q4_1: [4096, 2, 128/32] blocks of 20 B (~1.25 MiB total).
+        let g_q4_bytes = max_ctx * n_head_kv * (head_dim / 32) * 20;
+        let gq_k = DeviceBuf::from_slice(&vec![0u8; g_q4_bytes]).unwrap();
+        let gq_v = DeviceBuf::from_slice(&vec![0u8; g_q4_bytes]).unwrap();
+
+        let iters = 10usize;
+        let ms_swa = bench_attention_ms(
+            &stream,
+            &q_dev,
+            &mut out_dev,
+            &pos_dev,
+            Some(&swa_k),
+            Some(&swa_v),
+            None,
+            None,
+            false,
+            n_tokens,
+            n_head,
+            n_head_kv,
+            head_dim,
+            true,
+            swa_window,
+            swa_window,
+            attn_scale,
+            iters,
+        );
+        println!(
+            "[baku2 benchmark] 4K Prefill Attention SWA FP16 (n_tokens={n_tokens}, pos={pos_start}..{}, window={swa_window}): {ms_swa:.3} ms/layer",
+            pos_start + n_tokens - 1
+        );
+        assert!(ms_swa.is_finite() && ms_swa > 0.0);
+
+        let ms_g16 = bench_attention_ms(
+            &stream,
+            &q_dev,
+            &mut out_dev,
+            &pos_dev,
+            Some(&g16_k),
+            Some(&g16_v),
+            None,
+            None,
+            false,
+            n_tokens,
+            n_head,
+            n_head_kv,
+            head_dim,
+            false,
+            swa_window,
+            max_ctx,
+            attn_scale,
+            iters,
+        );
+        println!(
+            "[baku2 benchmark] 4K Prefill Attention Global FP16 (n_tokens={n_tokens}, pos={pos_start}..{}, max_ctx={max_ctx}): {ms_g16:.3} ms/layer",
+            pos_start + n_tokens - 1
+        );
+        assert!(ms_g16.is_finite() && ms_g16 > 0.0);
+
+        let ms_gq = bench_attention_ms(
+            &stream,
+            &q_dev,
+            &mut out_dev,
+            &pos_dev,
+            None,
+            None,
+            Some(&gq_k),
+            Some(&gq_v),
+            true,
+            n_tokens,
+            n_head,
+            n_head_kv,
+            head_dim,
+            false,
+            swa_window,
+            max_ctx,
+            attn_scale,
+            iters,
+        );
+        println!(
+            "[baku2 benchmark] 4K Prefill Attention Global Q4_1 (n_tokens={n_tokens}, pos={pos_start}..{}, max_ctx={max_ctx}): {ms_gq:.3} ms/layer",
+            pos_start + n_tokens - 1
+        );
+        assert!(ms_gq.is_finite() && ms_gq > 0.0);
+    }
+}
+
 // Keep bytemuck referenced explicitly in case the CUDA build lacks the feature
 // flags elsewhere; this also documents the cast used for i32 position upload.
 #[allow(dead_code)]

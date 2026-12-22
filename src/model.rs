@@ -711,10 +711,29 @@ impl MuseGlimmerModel {
         } else {
             LogitsMode::None
         };
-        self.forward_core_mode(n_tokens, mode)
+        self.forward_core_mode(n_tokens, mode, false)
     }
 
-    fn forward_core_mode(&mut self, n_tokens: usize, logits_mode: LogitsMode) -> Result<()> {
+    fn forward_core_with_capture(
+        &mut self,
+        n_tokens: usize,
+        compute_logits: bool,
+        capture_features: bool,
+    ) -> Result<()> {
+        let mode = if compute_logits {
+            LogitsMode::Last
+        } else {
+            LogitsMode::None
+        };
+        self.forward_core_mode(n_tokens, mode, capture_features)
+    }
+
+    fn forward_core_mode(
+        &mut self,
+        n_tokens: usize,
+        logits_mode: LogitsMode,
+        capture_features: bool,
+    ) -> Result<()> {
         let n_embd = self.cfg.n_embd;
         let n_ff = self.cfg.n_ff;
         let n_head = self.cfg.n_head;
@@ -774,27 +793,30 @@ impl MuseGlimmerModel {
 
             // DFlash-2 target feature extraction: capture the layer input
             // (`inpL`, i.e. current residual stream self.x before attention)
-            // for every drafter target layer occurrence.
-            if let Some(state) = self.dflash2.as_mut() {
-                ensure!(
-                    u <= state.feature_rows,
-                    "chunk size {u} exceeds DFlash-2 feature buffer rows {}",
-                    state.feature_rows
-                );
-                let copy_bytes = u * n_embd * 2;
-                for k in 0..5 {
-                    if state.target_layers[k] == il {
-                        copy_d2d(
-                            &mut state.features[k],
-                            0,
-                            &self.x,
-                            0,
-                            copy_bytes,
-                            &self.stream,
-                        )
-                        .with_context(|| {
-                            format!("layer {il}: capture DFlash-2 target feature {k}")
-                        })?;
+            // for every drafter target layer occurrence. Skipped entirely on
+            // non-tail prefill chunks and plain single-token decode.
+            if capture_features {
+                if let Some(state) = self.dflash2.as_mut() {
+                    ensure!(
+                        u <= state.feature_rows,
+                        "chunk size {u} exceeds DFlash-2 feature buffer rows {}",
+                        state.feature_rows
+                    );
+                    let copy_bytes = u * n_embd * 2;
+                    for k in 0..5 {
+                        if state.target_layers[k] == il {
+                            copy_d2d(
+                                &mut state.features[k],
+                                0,
+                                &self.x,
+                                0,
+                                copy_bytes,
+                                &self.stream,
+                            )
+                            .with_context(|| {
+                                format!("layer {il}: capture DFlash-2 target feature {k}")
+                            })?;
+                        }
                     }
                 }
             }
@@ -1302,45 +1324,55 @@ impl MuseGlimmerModel {
             chunk = chunk.max(1);
 
             let chunk_tokens = &tokens[offset..offset + chunk];
-            let positions: Vec<usize> = (pos..pos + chunk).collect();
-            self.upload_token_and_positions(chunk_tokens, &positions)?;
+            let mut positions_arr = [0usize; UBATCH_MAX];
+            for (i, p) in positions_arr.iter_mut().enumerate().take(chunk) {
+                *p = pos + i;
+            }
+            self.upload_token_and_positions(chunk_tokens, &positions_arr[..chunk])?;
 
             let is_last = offset + chunk == total;
-            self.forward_core(chunk, is_last)?;
-            if inject_dflash {
-                let chunk_end = pos + chunk;
-                if chunk_end > dflash_tail_start {
-                    // Target stream must finish writing feature buffers before
-                    // the drafter stream reads them.
-                    self.stream.sync()?;
-                    let inject_positions: Vec<i32> =
-                        (pos..chunk_end).map(|p| p as i32).collect();
-                    {
-                        let state = self.dflash2.as_mut().unwrap();
-                        let DFlashState {
-                            drafter,
-                            features,
-                            pending_feature_inject,
-                            ..
-                        } = state;
-                        let feature_refs = [
-                            &features[0],
-                            &features[1],
-                            &features[2],
-                            &features[3],
-                            &features[4],
-                        ];
-                        drafter
-                            .inject_target_features(&feature_refs, &inject_positions)
-                            .with_context(|| {
-                                format!(
-                                    "prefill positions {pos}..{chunk_end}: DFlash-2 feature injection"
-                                )
-                            })?;
-                        *pending_feature_inject = true;
-                    }
+            let chunk_end = pos + chunk;
+            let should_capture = inject_dflash && chunk_end > dflash_tail_start;
+            self.forward_core_with_capture(chunk, is_last, should_capture)?;
+            if should_capture {
+                // Target stream must finish writing feature buffers before
+                // the drafter stream reads them.
+                self.stream.sync()?;
+                let mut inject_positions = [0i32; UBATCH_MAX];
+                for (i, p) in inject_positions.iter_mut().enumerate().take(chunk) {
+                    *p = (pos + i) as i32;
+                }
+                {
+                    let state = self.dflash2.as_mut().unwrap();
+                    let DFlashState {
+                        drafter,
+                        features,
+                        pending_feature_inject,
+                        ..
+                    } = state;
+                    let feature_refs = [
+                        &features[0],
+                        &features[1],
+                        &features[2],
+                        &features[3],
+                        &features[4],
+                    ];
+                    drafter
+                        .inject_target_features(&feature_refs, &inject_positions[..chunk])
+                        .with_context(|| {
+                            format!(
+                                "prefill positions {pos}..{chunk_end}: DFlash-2 feature injection"
+                            )
+                        })?;
+                    *pending_feature_inject = true;
+                }
+                if !is_last {
                     // Wait for the drafter to finish reading the feature
-                    // buffers before the next chunk overwrites them.
+                    // buffers before the next chunk overwrites them. On the
+                    // last chunk, drafter injection runs asynchronously in
+                    // parallel with host logits readback/sampling; the next
+                    // draft/verify on drafter.stream is stream-ordered after
+                    // it and needs no extra host sync.
                     self.sync_drafter_stream()?;
                 }
             }
@@ -1426,7 +1458,7 @@ impl MuseGlimmerModel {
                 // (only on the one-time capture, never on graph replay).
                 self.stream.sync()?;
                 self.verify_graphs[slot].begin_capture(&self.stream)?;
-                let capture_res = match self.forward_core_mode(m, LogitsMode::All) {
+                let capture_res = match self.forward_core_mode(m, LogitsMode::All, true) {
                     Ok(()) => {
                         let n_vocab = self.cfg.n_vocab;
                         let state = self.dflash2.as_mut().ok_or_else(|| {
@@ -1453,7 +1485,7 @@ impl MuseGlimmerModel {
             }
             self.verify_graphs[slot].launch(&self.stream)?;
         } else {
-            self.forward_core_mode(m, LogitsMode::All)?;
+            self.forward_core_mode(m, LogitsMode::All, true)?;
             let n_vocab = self.cfg.n_vocab;
             let state = self.dflash2.as_mut().ok_or_else(|| {
                 anyhow::anyhow!("forward_verify_batch requires an attached DFlash-2 drafter")
