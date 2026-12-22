@@ -16,7 +16,10 @@ enum Baku2Dtype {
     BAKU2_Q8_0 = 8,
     BAKU2_Q4_K = 12,
     BAKU2_Q6_K = 14,
-    BAKU2_BF16 = 30
+    BAKU2_BF16 = 30,
+    // Internal GPU-only Tensor-Core-repacked quantized weight formats (load-time converted).
+    BAKU2_Q4_K_REPACK = 104,
+    BAKU2_Q6_K_REPACK = 106
 };
 
 // --- Runtime / Memory / Stream / cuBLAS / CUDA Graph helpers ---
@@ -92,6 +95,89 @@ int baku2_linear_quant_f32(
 // For M <= 8, fuses both GEMVs and SwiGLU into a single kernel sharing quantized x (zero intermediate VRAM traffic).
 // For M > 8, uses fast prefill GEMM + SwiGLU using scratch_f16 (and optional gate_tmp/up_tmp if needed).
 int baku2_ffn_gate_up_swiglu_quant_f16(
+    void* cublas_handle,
+    const void* w_gate,
+    int gate_dtype,
+    const void* w_up,
+    int up_dtype,
+    const uint16_t* x_f16,
+    uint16_t* out_f16,
+    uint16_t* gate_tmp_f16,
+    uint16_t* up_tmp_f16,
+    uint16_t* scratch_f16,
+    size_t scratch_bytes,
+    int m,
+    int n_ff,
+    int k_in,
+    void* stream);
+
+// --- Load-time GPU Weight Repacking & Repacked GEMM/GEMV (kernels/quant_repack.cu) ---
+
+// Returns byte size needed for a GPU-repacked weight matrix [n_out, k_in] converted from
+// src_dtype in {BAKU2_Q4_K, BAKU2_Q6_K}. Returns 0 if unsupported (e.g. k_in % 256 != 0).
+size_t baku2_repack_quant_bytes(
+    int src_dtype,
+    int n_out,
+    int k_in);
+
+// Convert raw GGML weights [n_out, k_in] in src_dev (BAKU2_Q4_K or BAKU2_Q6_K) on GPU into
+// SM86 Tensor-Core-native repacked layout in dst_dev (BAKU2_Q4_K_REPACK or BAKU2_Q6_K_REPACK).
+int baku2_repack_quant_weights(
+    int src_dtype,
+    const void* src_dev,
+    void* dst_dev,
+    int n_out,
+    int k_in,
+    void* stream);
+
+// Fused Q/K/V/Gate linear projection over stacked weight [Q(q_dim) | K(kv_dim) | V(kv_dim) | Gate(q_dim)]:
+// Supports BAKU2_Q4_K_REPACK (and BAKU2_Q4_K fallback), both M=1..16 decode (CUDA-Graph safe) and M>16 prefill.
+int baku2_linear_qkvg_quant_f16(
+    void* cublas_handle,
+    const void* w_qkvg,
+    int w_dtype,
+    const uint16_t* x_f16,
+    uint16_t* out_q,
+    uint16_t* out_k,
+    uint16_t* out_v,
+    uint16_t* out_gate,
+    uint16_t* scratch_f16,
+    size_t scratch_bytes,
+    int m,
+    int q_dim,
+    int kv_dim,
+    int k_in,
+    void* stream);
+
+// Internal dispatch entry points implemented in kernels/quant_repack.cu (called by quant_gemm.cu
+// when w_dtype is BAKU2_Q4_K_REPACK or BAKU2_Q6_K_REPACK).
+int baku2_repack_linear_f16(
+    void* cublas_handle,
+    const void* weight,
+    int w_dtype,
+    const uint16_t* x_f16,
+    uint16_t* y_f16,
+    uint16_t* scratch_f16,
+    size_t scratch_bytes,
+    int m,
+    int n_out,
+    int k_in,
+    void* stream);
+
+int baku2_repack_linear_f32(
+    void* cublas_handle,
+    const void* weight,
+    int w_dtype,
+    const uint16_t* x_f16,
+    float* y_f32,
+    uint16_t* scratch_f16,
+    size_t scratch_bytes,
+    int m,
+    int n_out,
+    int k_in,
+    void* stream);
+
+int baku2_repack_ffn_gate_up_swiglu_f16(
     void* cublas_handle,
     const void* w_gate,
     int gate_dtype,

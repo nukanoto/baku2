@@ -12,6 +12,10 @@ pub enum GgmlType {
     Q4K = 12,
     Q6K = 14,
     Bf16 = 30,
+    /// Internal GPU-only Tensor-Core-repacked Q4_K layout.
+    Q4KRepack = 104,
+    /// Internal GPU-only Tensor-Core-repacked Q6_K layout.
+    Q6KRepack = 106,
 }
 
 impl GgmlType {
@@ -34,7 +38,7 @@ impl GgmlType {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
             Self::Q4_0 | Self::Q4_1 | Self::Q8_0 => 32,
-            Self::Q4K | Self::Q6K => 256,
+            Self::Q4K | Self::Q6K | Self::Q4KRepack | Self::Q6KRepack => 256,
         }
     }
 
@@ -46,8 +50,17 @@ impl GgmlType {
             Self::Q4_0 => 18,
             Self::Q4_1 => 20,
             Self::Q8_0 => 34,
-            Self::Q4K => 144,
-            Self::Q6K => 210,
+            Self::Q4K | Self::Q4KRepack => 144,
+            Self::Q6K | Self::Q6KRepack => 210,
+        }
+    }
+
+    /// Returns the corresponding internal repacked GPU dtype if supported.
+    pub fn repacked_dtype(self) -> Option<Self> {
+        match self {
+            Self::Q4K => Some(Self::Q4KRepack),
+            Self::Q6K => Some(Self::Q6KRepack),
+            _ => None,
         }
     }
 

@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use baku2::cuda_ffi::{
     argmax_batch_f32, argmax_f32, attention_f16, ffn_gate_up_swiglu_quant_f16,
-    gate_sigmoid_mul_f16, linear_quant_f16, linear_quant_f32, logit_scale_softcap_f32,
-    qk_norm_rope_kv_write_f16, residual_add_rms_norm_f16, rms_norm_f16, swiglu_f16,
-    CublasHandle, CudaStream, DeviceBuf,
+    gate_sigmoid_mul_f16, linear_qkvg_quant_f16, linear_quant_f16, linear_quant_f32,
+    logit_scale_softcap_f32, qk_norm_rope_kv_write_f16, repack_quant_bytes, repack_quant_weights,
+    residual_add_rms_norm_f16, rms_norm_f16, swiglu_f16, CublasHandle, CudaStream, DeviceBuf,
 };
 use baku2::gguf::GgufFile;
 use baku2::model::{LayerWeights, MuseGlimmerModel};
@@ -1844,6 +1844,7 @@ fn build_tiny_model(seed: u64, global_dtype: KvDtype) -> (MuseGlimmerModel, CpuM
             attn_k_dtype: GgmlType::Q4K,
             attn_v: DeviceBuf::from_slice(&attn_v_raw).unwrap(),
             attn_v_dtype: GgmlType::Q6K,
+            attn_qkvg: None,
             attn_q_norm: DeviceBuf::from_slice(&bytes_f32(&attn_q_norm)).unwrap(),
             attn_k_norm: DeviceBuf::from_slice(&bytes_f32(&attn_k_norm)).unwrap(),
             attn_gate: DeviceBuf::from_slice(&attn_gate_raw).unwrap(),
@@ -3313,6 +3314,632 @@ fn test_prefill_microbenchmarks() {
             pos_start + n_tokens - 1
         );
         assert!(ms_gq.is_finite() && ms_gq > 0.0);
+    }
+}
+
+fn repack_test_weight(
+    stream: &CudaStream,
+    dtype: GgmlType,
+    n_out: usize,
+    k_in: usize,
+    raw_bytes: &[u8],
+    keep_raw: bool,
+) -> (DeviceBuf, Option<DeviceBuf>, GgmlType, usize) {
+    let rep_bytes = repack_quant_bytes(dtype, n_out, k_in);
+    assert!(
+        rep_bytes > 0,
+        "repack_quant_bytes({dtype:?}, {n_out}, {k_in}) returned 0"
+    );
+    let raw_dev = DeviceBuf::from_slice(raw_bytes).unwrap();
+    let mut dst = DeviceBuf::alloc(rep_bytes).unwrap();
+    repack_quant_weights(dtype, &raw_dev, &mut dst, n_out, k_in, stream).unwrap();
+    if keep_raw {
+        (dst, Some(raw_dev), dtype.repacked_dtype().unwrap(), rep_bytes)
+    } else {
+        stream.sync().unwrap();
+        drop(raw_dev);
+        (dst, None, dtype.repacked_dtype().unwrap(), rep_bytes)
+    }
+}
+
+fn repack_pattern_weight(
+    stream: &CudaStream,
+    dtype: GgmlType,
+    n_out: usize,
+    k_in: usize,
+) -> (DeviceBuf, GgmlType, usize) {
+    let raw_len = dtype.tensor_bytes(n_out * k_in);
+    let raw = vec![0x20u8; raw_len];
+    let (dst, _, rep_dtype, rep_bytes) =
+        repack_test_weight(stream, dtype, n_out, k_in, &raw, false);
+    (dst, rep_dtype, rep_bytes)
+}
+
+#[test]
+fn test_repack_q4k_q6k_correctness() {
+    let _g = gpu_guard();
+    let stream = CudaStream::new().unwrap();
+    let cublas = CublasHandle::new().unwrap();
+    cublas.set_stream(&stream).unwrap();
+    let mut scratch = DeviceBuf::alloc(16 << 20).unwrap();
+    let mut rng = StdRng::seed_from_u64(0xCAFE_BEEF);
+
+    // 1. Repacked vs raw linear for Q4_K and Q6_K, including non-multiple-of-32
+    //    n_out=137 tail rows.
+    for &(dtype, tag) in &[
+        (GgmlType::Q4K, "Q4_K"),
+        (GgmlType::Q6K, "Q6_K"),
+    ] {
+        for &(n_out, k_in) in &[(256usize, 2048usize), (137, 2048)] {
+            let raw = match dtype {
+                GgmlType::Q4K => make_q4_k_random(&mut rng, n_out * k_in, 0.0015),
+                GgmlType::Q6K => make_q6_k_random(&mut rng, n_out * k_in, 0.0008),
+                _ => unreachable!(),
+            };
+            let (w_rep, raw_opt, rep_dtype, _) =
+                repack_test_weight(&stream, dtype, n_out, k_in, &raw, true);
+            let w_raw = raw_opt.unwrap();
+            assert_eq!(rep_dtype, dtype.repacked_dtype().unwrap());
+
+            for &m in &[1usize, 8, 16, 64] {
+                let x_host: Vec<f32> = (0..m * k_in)
+                    .map(|i| ((i * 29 + 17) % 199) as f32 / 99.0 - 1.0)
+                    .collect();
+                let x_dev = DeviceBuf::from_slice(&bytes_f16(&x_host)).unwrap();
+                let mut y_raw = DeviceBuf::alloc(m * n_out * 2).unwrap();
+                let mut y_rep = DeviceBuf::alloc(m * n_out * 2).unwrap();
+                linear_quant_f16(
+                    &cublas,
+                    &w_raw,
+                    dtype,
+                    &x_dev,
+                    &mut y_raw,
+                    &mut scratch,
+                    m,
+                    n_out,
+                    k_in,
+                    &stream,
+                )
+                .unwrap();
+                linear_quant_f16(
+                    &cublas,
+                    &w_rep,
+                    rep_dtype,
+                    &x_dev,
+                    &mut y_rep,
+                    &mut scratch,
+                    m,
+                    n_out,
+                    k_in,
+                    &stream,
+                )
+                .unwrap();
+                let raw_out = read_f16(&y_raw, &stream, m * n_out);
+                let rep_out = read_f16(&y_rep, &stream, m * n_out);
+                assert_close(
+                    &rep_out,
+                    &raw_out,
+                    5e-2,
+                    5e-2,
+                    &format!("repack {tag} linear n_out={n_out} k_in={k_in} M={m}"),
+                );
+            }
+        }
+    }
+
+    // 2. Fused Q/K/V/Gate projection on stacked Q4_K_REPACK weight against
+    //    four separate raw Q4_K linear calls.
+    {
+        let q_dim = 256usize;
+        let kv_dim = 64usize;
+        let k_in = 2048usize;
+        let total_out = 2 * q_dim + 2 * kv_dim;
+        let q_raw = make_q4_k_random(&mut rng, q_dim * k_in, 0.0015);
+        let k_raw = make_q4_k_random(&mut rng, kv_dim * k_in, 0.0015);
+        let v_raw = make_q4_k_random(&mut rng, kv_dim * k_in, 0.0015);
+        let g_raw = make_q4_k_random(&mut rng, q_dim * k_in, 0.0015);
+        let mut stacked =
+            Vec::with_capacity(q_raw.len() + k_raw.len() + v_raw.len() + g_raw.len());
+        stacked.extend_from_slice(&q_raw);
+        stacked.extend_from_slice(&k_raw);
+        stacked.extend_from_slice(&v_raw);
+        stacked.extend_from_slice(&g_raw);
+
+        let (w_qkvg, _, rep_dtype, _) = repack_test_weight(
+            &stream,
+            GgmlType::Q4K,
+            total_out,
+            k_in,
+            &stacked,
+            false,
+        );
+        assert_eq!(rep_dtype, GgmlType::Q4KRepack);
+        let w_q = DeviceBuf::from_slice(&q_raw).unwrap();
+        let w_k = DeviceBuf::from_slice(&k_raw).unwrap();
+        let w_v = DeviceBuf::from_slice(&v_raw).unwrap();
+        let w_g = DeviceBuf::from_slice(&g_raw).unwrap();
+
+        for &m in &[1usize, 8, 64] {
+            let x_host: Vec<f32> = (0..m * k_in)
+                .map(|i| ((i * 37 + 11) % 197) as f32 / 98.0 - 1.0)
+                .collect();
+            let x_dev = DeviceBuf::from_slice(&bytes_f16(&x_host)).unwrap();
+            let mut q_out = DeviceBuf::alloc(m * q_dim * 2).unwrap();
+            let mut k_out = DeviceBuf::alloc(m * kv_dim * 2).unwrap();
+            let mut v_out = DeviceBuf::alloc(m * kv_dim * 2).unwrap();
+            let mut g_out = DeviceBuf::alloc(m * q_dim * 2).unwrap();
+            linear_qkvg_quant_f16(
+                &cublas,
+                &w_qkvg,
+                rep_dtype,
+                &x_dev,
+                &mut q_out,
+                &mut k_out,
+                &mut v_out,
+                &mut g_out,
+                &mut scratch,
+                m,
+                q_dim,
+                kv_dim,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+            let q_gpu = read_f16(&q_out, &stream, m * q_dim);
+            let k_gpu = read_f16(&k_out, &stream, m * kv_dim);
+            let v_gpu = read_f16(&v_out, &stream, m * kv_dim);
+            let g_gpu = read_f16(&g_out, &stream, m * q_dim);
+
+            let mut q_ref_dev = DeviceBuf::alloc(m * q_dim * 2).unwrap();
+            let mut k_ref_dev = DeviceBuf::alloc(m * kv_dim * 2).unwrap();
+            let mut v_ref_dev = DeviceBuf::alloc(m * kv_dim * 2).unwrap();
+            let mut g_ref_dev = DeviceBuf::alloc(m * q_dim * 2).unwrap();
+            linear_quant_f16(
+                &cublas,
+                &w_q,
+                GgmlType::Q4K,
+                &x_dev,
+                &mut q_ref_dev,
+                &mut scratch,
+                m,
+                q_dim,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+            linear_quant_f16(
+                &cublas,
+                &w_k,
+                GgmlType::Q4K,
+                &x_dev,
+                &mut k_ref_dev,
+                &mut scratch,
+                m,
+                kv_dim,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+            linear_quant_f16(
+                &cublas,
+                &w_v,
+                GgmlType::Q4K,
+                &x_dev,
+                &mut v_ref_dev,
+                &mut scratch,
+                m,
+                kv_dim,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+            linear_quant_f16(
+                &cublas,
+                &w_g,
+                GgmlType::Q4K,
+                &x_dev,
+                &mut g_ref_dev,
+                &mut scratch,
+                m,
+                q_dim,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+            let q_ref = read_f16(&q_ref_dev, &stream, m * q_dim);
+            let k_ref = read_f16(&k_ref_dev, &stream, m * kv_dim);
+            let v_ref = read_f16(&v_ref_dev, &stream, m * kv_dim);
+            let g_ref = read_f16(&g_ref_dev, &stream, m * q_dim);
+            assert_close(&q_gpu, &q_ref, 5e-2, 5e-2, &format!("qkvg Q M={m}"));
+            assert_close(&k_gpu, &k_ref, 5e-2, 5e-2, &format!("qkvg K M={m}"));
+            assert_close(&v_gpu, &v_ref, 5e-2, 5e-2, &format!("qkvg V M={m}"));
+            assert_close(&g_gpu, &g_ref, 5e-2, 5e-2, &format!("qkvg Gate M={m}"));
+        }
+    }
+
+    // 3. Fused FFN gate+up+SwiGLU with Q4KRepack + Q4KRepack against separate
+    //    repacked linear calls + swiglu.
+    {
+        let n_ff = 256usize;
+        let k_in = 2048usize;
+        let gate_raw = make_q4_k_random(&mut rng, n_ff * k_in, 0.0015);
+        let up_raw = make_q4_k_random(&mut rng, n_ff * k_in, 0.0015);
+        let (gate_rep, _, gate_dtype, _) = repack_test_weight(
+            &stream,
+            GgmlType::Q4K,
+            n_ff,
+            k_in,
+            &gate_raw,
+            false,
+        );
+        let (up_rep, _, up_dtype, _) =
+            repack_test_weight(&stream, GgmlType::Q4K, n_ff, k_in, &up_raw, false);
+        assert_eq!(gate_dtype, GgmlType::Q4KRepack);
+        assert_eq!(up_dtype, GgmlType::Q4KRepack);
+
+        for &m in &[1usize, 8, 16, 64] {
+            let x_host: Vec<f32> = (0..m * k_in)
+                .map(|i| ((i * 43 + 7) % 193) as f32 / 96.0 - 1.0)
+                .collect();
+            let x_dev = DeviceBuf::from_slice(&bytes_f16(&x_host)).unwrap();
+            let mut out_dev = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+            ffn_gate_up_swiglu_quant_f16(
+                &cublas,
+                &gate_rep,
+                gate_dtype,
+                &up_rep,
+                up_dtype,
+                &x_dev,
+                &mut out_dev,
+                None,
+                None,
+                &mut scratch,
+                m,
+                n_ff,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+            let fused = read_f16(&out_dev, &stream, m * n_ff);
+
+            let mut g_ref_dev = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+            let mut u_ref_dev = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+            let mut act_ref = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+            linear_quant_f16(
+                &cublas,
+                &gate_rep,
+                gate_dtype,
+                &x_dev,
+                &mut g_ref_dev,
+                &mut scratch,
+                m,
+                n_ff,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+            linear_quant_f16(
+                &cublas,
+                &up_rep,
+                up_dtype,
+                &x_dev,
+                &mut u_ref_dev,
+                &mut scratch,
+                m,
+                n_ff,
+                k_in,
+                &stream,
+            )
+            .unwrap();
+            swiglu_f16(
+                &g_ref_dev,
+                &u_ref_dev,
+                &mut act_ref,
+                m * n_ff,
+                &stream,
+            )
+            .unwrap();
+            let reference = read_f16(&act_ref, &stream, m * n_ff);
+            assert_close(
+                &fused,
+                &reference,
+                5e-2,
+                5e-2,
+                &format!("repacked fused FFN M={m}"),
+            );
+        }
+    }
+}
+
+fn bench_repack_linear_metrics(
+    stream: &CudaStream,
+    cublas: &CublasHandle,
+    w_dev: &DeviceBuf,
+    w_dtype: GgmlType,
+    weight_bytes: usize,
+    n_out: usize,
+    k_in: usize,
+    m: usize,
+    iters: usize,
+) -> (f64, f64, f64) {
+    let x_dev = DeviceBuf::from_slice(&bytes_f16(&vec![0.125f32; m * k_in])).unwrap();
+    let mut y_dev = DeviceBuf::alloc(m * n_out * 2).unwrap();
+    let mut scratch = DeviceBuf::alloc(64 << 20).unwrap();
+    for _ in 0..2 {
+        linear_quant_f16(
+            cublas,
+            w_dev,
+            w_dtype,
+            &x_dev,
+            &mut y_dev,
+            &mut scratch,
+            m,
+            n_out,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        linear_quant_f16(
+            cublas,
+            w_dev,
+            w_dtype,
+            &x_dev,
+            &mut y_dev,
+            &mut scratch,
+            m,
+            n_out,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let secs = t0.elapsed().as_secs_f64();
+    let gbps = (weight_bytes as f64 * iters as f64) / secs / 1e9;
+    let flops = 2.0 * (m as f64) * (n_out as f64) * (k_in as f64);
+    let tflops = flops * iters as f64 / secs / 1e12;
+    let us = secs / iters as f64 * 1e6;
+    (gbps, tflops, us)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_repack_qkvg_metrics(
+    stream: &CudaStream,
+    cublas: &CublasHandle,
+    w_dev: &DeviceBuf,
+    w_dtype: GgmlType,
+    weight_bytes: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    k_in: usize,
+    m: usize,
+    iters: usize,
+) -> (f64, f64, f64) {
+    let x_dev = DeviceBuf::from_slice(&bytes_f16(&vec![0.125f32; m * k_in])).unwrap();
+    let mut q_out = DeviceBuf::alloc(m * q_dim * 2).unwrap();
+    let mut k_out = DeviceBuf::alloc(m * kv_dim * 2).unwrap();
+    let mut v_out = DeviceBuf::alloc(m * kv_dim * 2).unwrap();
+    let mut g_out = DeviceBuf::alloc(m * q_dim * 2).unwrap();
+    let mut scratch = DeviceBuf::alloc(64 << 20).unwrap();
+    for _ in 0..2 {
+        linear_qkvg_quant_f16(
+            cublas,
+            w_dev,
+            w_dtype,
+            &x_dev,
+            &mut q_out,
+            &mut k_out,
+            &mut v_out,
+            &mut g_out,
+            &mut scratch,
+            m,
+            q_dim,
+            kv_dim,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        linear_qkvg_quant_f16(
+            cublas,
+            w_dev,
+            w_dtype,
+            &x_dev,
+            &mut q_out,
+            &mut k_out,
+            &mut v_out,
+            &mut g_out,
+            &mut scratch,
+            m,
+            q_dim,
+            kv_dim,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let secs = t0.elapsed().as_secs_f64();
+    let gbps = (weight_bytes as f64 * iters as f64) / secs / 1e9;
+    let flops = 2.0 * (m as f64) * ((2 * q_dim + 2 * kv_dim) as f64) * (k_in as f64);
+    let tflops = flops * iters as f64 / secs / 1e12;
+    let us = secs / iters as f64 * 1e6;
+    (gbps, tflops, us)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_repack_ffn_metrics(
+    stream: &CudaStream,
+    cublas: &CublasHandle,
+    gate_dev: &DeviceBuf,
+    up_dev: &DeviceBuf,
+    w_dtype: GgmlType,
+    weight_bytes_each: usize,
+    n_ff: usize,
+    k_in: usize,
+    m: usize,
+    iters: usize,
+) -> (f64, f64, f64) {
+    let x_dev = DeviceBuf::from_slice(&bytes_f16(&vec![0.125f32; m * k_in])).unwrap();
+    let mut out_dev = DeviceBuf::alloc(m * n_ff * 2).unwrap();
+    let mut scratch = DeviceBuf::alloc(64 << 20).unwrap();
+    for _ in 0..2 {
+        ffn_gate_up_swiglu_quant_f16(
+            cublas,
+            gate_dev,
+            w_dtype,
+            up_dev,
+            w_dtype,
+            &x_dev,
+            &mut out_dev,
+            None,
+            None,
+            &mut scratch,
+            m,
+            n_ff,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        ffn_gate_up_swiglu_quant_f16(
+            cublas,
+            gate_dev,
+            w_dtype,
+            up_dev,
+            w_dtype,
+            &x_dev,
+            &mut out_dev,
+            None,
+            None,
+            &mut scratch,
+            m,
+            n_ff,
+            k_in,
+            stream,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let secs = t0.elapsed().as_secs_f64();
+    let gbps = (2.0 * weight_bytes_each as f64 * iters as f64) / secs / 1e9;
+    let flops = 4.0 * (m as f64) * (n_ff as f64) * (k_in as f64);
+    let tflops = flops * iters as f64 / secs / 1e12;
+    let us = secs / iters as f64 * 1e6;
+    (gbps, tflops, us)
+}
+
+#[test]
+fn test_repack_microbenchmarks() {
+    let _g = gpu_guard();
+    let stream = CudaStream::new().unwrap();
+    let cublas = CublasHandle::new().unwrap();
+    cublas.set_stream(&stream).unwrap();
+
+    // 1. Q4_K_REPACK 6656x6656 at M=1,8,16,512.
+    {
+        let (n_out, k_in) = (6656usize, 6656usize);
+        let (w, w_dtype, w_bytes) =
+            repack_pattern_weight(&stream, GgmlType::Q4K, n_out, k_in);
+        for &(m, iters) in &[(1usize, 100usize), (8, 100), (16, 50), (512, 16)] {
+            let (gbps, tflops, us) = bench_repack_linear_metrics(
+                &stream, &cublas, &w, w_dtype, w_bytes, n_out, k_in, m, iters,
+            );
+            println!(
+                "[baku2 benchmark] Q4_K_REPACK 6656x6656 M={m}: {gbps:.1} GB/s, {tflops:.2} TFLOPS, {us:.2} us/call"
+            );
+            assert!(gbps.is_finite() && gbps > 0.0 && tflops.is_finite() && tflops > 0.0);
+        }
+    }
+
+    // 2. Q4_K_REPACK fused QKVG 8704x6656 at M=1,8,512.
+    {
+        let q_dim = 4096usize;
+        let kv_dim = 256usize;
+        let k_in = 6656usize;
+        let total_out = 2 * q_dim + 2 * kv_dim; // 8704
+        let (w, w_dtype, w_bytes) =
+            repack_pattern_weight(&stream, GgmlType::Q4K, total_out, k_in);
+        for &(m, iters) in &[(1usize, 80usize), (8, 60), (512, 16)] {
+            let (gbps, tflops, us) = bench_repack_qkvg_metrics(
+                &stream, &cublas, &w, w_dtype, w_bytes, q_dim, kv_dim, k_in, m, iters,
+            );
+            println!(
+                "[baku2 benchmark] Q4_K_REPACK fused QKVG 8704x6656 M={m}: {gbps:.1} GB/s, {tflops:.2} TFLOPS, {us:.2} us/call"
+            );
+            assert!(gbps.is_finite() && gbps > 0.0 && tflops.is_finite() && tflops > 0.0);
+        }
+    }
+
+    // 3. Q4_K_REPACK 19968x6656 at M=512.
+    {
+        let (n_out, k_in) = (19968usize, 6656usize);
+        let (w, w_dtype, w_bytes) =
+            repack_pattern_weight(&stream, GgmlType::Q4K, n_out, k_in);
+        let m = 512usize;
+        let (gbps, tflops, us) = bench_repack_linear_metrics(
+            &stream, &cublas, &w, w_dtype, w_bytes, n_out, k_in, m, 8,
+        );
+        println!(
+            "[baku2 benchmark] Q4_K_REPACK 19968x6656 M={m}: {gbps:.1} GB/s, {tflops:.2} TFLOPS, {us:.2} us/call"
+        );
+        assert!(gbps.is_finite() && gbps > 0.0 && tflops.is_finite() && tflops > 0.0);
+    }
+
+    // 4. Q4_K_REPACK Fused FFN Gate+Up+SwiGLU 19968x6656 at M=1,8,512.
+    {
+        let n_ff = 19968usize;
+        let k_in = 6656usize;
+        let (gate, gate_dtype, gate_bytes) =
+            repack_pattern_weight(&stream, GgmlType::Q4K, n_ff, k_in);
+        let (up, up_dtype, up_bytes) =
+            repack_pattern_weight(&stream, GgmlType::Q4K, n_ff, k_in);
+        assert_eq!(gate_dtype, up_dtype);
+        assert_eq!(gate_bytes, up_bytes);
+        for &(m, iters) in &[(1usize, 60usize), (8, 50), (512, 6)] {
+            let (gbps, tflops, us) = bench_repack_ffn_metrics(
+                &stream,
+                &cublas,
+                &gate,
+                &up,
+                gate_dtype,
+                gate_bytes,
+                n_ff,
+                k_in,
+                m,
+                iters,
+            );
+            println!(
+                "[baku2 benchmark] Q4_K_REPACK Fused FFN Gate+Up+SwiGLU 19968x6656 M={m}: {gbps:.1} GB/s, {tflops:.2} TFLOPS, {us:.2} us/call"
+            );
+            assert!(gbps.is_finite() && gbps > 0.0 && tflops.is_finite() && tflops > 0.0);
+        }
+    }
+
+    // 5. Q6_K_REPACK 6656x19968 at M=1,8,512.
+    {
+        let (n_out, k_in) = (6656usize, 19968usize);
+        let (w, w_dtype, w_bytes) =
+            repack_pattern_weight(&stream, GgmlType::Q6K, n_out, k_in);
+        for &(m, iters) in &[(1usize, 80usize), (8, 60), (512, 8)] {
+            let (gbps, tflops, us) = bench_repack_linear_metrics(
+                &stream, &cublas, &w, w_dtype, w_bytes, n_out, k_in, m, iters,
+            );
+            println!(
+                "[baku2 benchmark] Q6_K_REPACK 6656x19968 M={m}: {gbps:.1} GB/s, {tflops:.2} TFLOPS, {us:.2} us/call"
+            );
+            assert!(gbps.is_finite() && gbps > 0.0 && tflops.is_finite() && tflops > 0.0);
+        }
     }
 }
 

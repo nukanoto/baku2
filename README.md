@@ -54,25 +54,27 @@ All host orchestration is Rust. Performance-critical GPU compute lives in handwr
 
 | Kernel | Performance |
 | --- | --- |
-| `Q4_K` GEMV (`6656×6656`, `M=1` / `M=8` / `M=16`) | **723.6** / **675.6** / **558.1 GB/s** (`34.4` / `36.9` / `44.7 µs`) |
-| `Q6_K` GEMV `ffn_down` (`6656×19968`, `M=1` / `M=8`) | **650.2** / **574.4 GB/s** (`167.7` / `189.8 µs`) |
-| `Q8_0` GEMV FP32-out `lm_head` (`8192×6656`, `M=8` / `M=16`) | **749.1** / **744.3 GB/s** (`77.3` / `77.8 µs`) |
-| Fused FFN Gate+Up+SwiGLU (`M=1` / `M=512` Prefill) | **760.3 GB/s** / **2.267 ms (120.1 TFLOPS)** |
-| Fused INT8 TC Prefill MMQ `Q4_K` (`M=512`, `6656²` / `19968×6656`) | **129.5** / **137.7 TFLOPS** |
-| Fused INT8 TC Prefill MMQ `Q6_K` (`M=512`, `6656×19968`) | **98.9 TFLOPS** (`1.376 ms`) |
-| 4K Prefill FlashAttention-2 (`BQ=7`, `ldmatrix.x4`, FP16-acc) | SWA **0.401 ms** / Global FP16 **0.722 ms** / Global Q4_1 **0.726 ms** |
-| GPU `argmax_f32` (`M=1` / `M=8`, `n_vocab=202048`) | **4.53 µs** / **9.36 µs** |
+| `Q4_K_REPACK` linear (`6656×6656`, `M=1` / `M=8` / `M=16` / `M=512`) | **704.1** / **696.6** / **689.2 GB/s** / **135.8 TFLOPS** |
+| `Q4_K_REPACK` linear (`19968×6656`, `M=512`) | **156.7 TFLOPS** (`868.8 µs`) |
+| `Q4_K_REPACK` fused QKVG (`8704×6656`, `M=1` / `M=8` / `M=512`) | **735.9** / **733.9 GB/s** / **137.4 TFLOPS** (`431.8 µs`) |
+| `Q4_K_REPACK` Fused FFN Decode (`19968×6656`, `M=1` / `M=8`) | **830.1** / **827.9 GB/s** effective (~98% physical `cudaMemcpy` ceiling) |
+| `Q6_K_REPACK` `ffn_down` (`6656×19968`, `M=1` / `M=8` / `M=512`) | **799.9** / **791.6 GB/s** / **121.5 TFLOPS** (`1.120 ms`) |
+| `Q8_0` GEMV FP32-out `lm_head` (`8192×6656`, `M=8` / `M=16`) | **751.2** / **740.4 GB/s** (`77.1` / `78.2 µs`) |
+| 4K Prefill FlashAttention-2 (`BQ=8`, `ldmatrix.x4`, FP16-acc) | SWA **0.343 ms** / Global FP16 **0.610 ms** / Global Q4_1 **0.608 ms** |
+| Vectorized `ops.cu` (`M=512`, `n_embd=6656`) | `qk_norm+rope+kv` **7.9 µs** / `swiglu` **820 GB/s** / `rms_norm` **775 GB/s** |
+| GPU `argmax_f32` (`M=1` / `M=8`, `n_vocab=202048`) | **4.69 µs** / **10.08 µs** |
 
-#### End-to-end 30B + DFlash-2 (`Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf`, `--global-kv q4_1`, `--draft-p-min 0.10`, greedy)
+#### End-to-end 30B + DFlash-2 (`Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf` 17.92 GB, `--global-kv q4_1`, `--draft-p-min 0.10`, greedy)
 
 | Workload | `baku2` Prefill | `baku2` Decode | `llama.cpp` Baseline |
 | --- | ---: | ---: | --- |
-| EN-256 (Pure 30B, CUDA Graph ON) | 374.1 tok/s (26 tok) | **39.26 tok/s** | ~38–42 tok/s |
-| EN-256 (+ DFlash-2, `draft-n=7`) | 374.1 tok/s (26 tok) | **78–91 tok/s** (29.4 steps/s) | 89.2 tok/s |
-| 4K Context (Pure 30B / + DFlash-2) | **1,880.8** / **1,852.1 tok/s** | **151–188 tok/s** | 1,493.7 prefill / 146.2 decode |
-| 8K Context (+ DFlash-2, `draft-n=7`) | **1,830.9 tok/s** (4.47 s) | **176.4 tok/s** | — |
-| 16K Context (+ DFlash-2, `draft-n=7`) | **1,767.0 tok/s** (9.27 s) | **155.8 tok/s** | — |
-| 32K Context (+ DFlash-2, `draft-n=7`) | **1,659.3 tok/s** (19.75 s) | **122.5 tok/s** | — |
+| EN-256 (Pure 30B, CUDA Graph ON) | 405.5 tok/s (26 tok) | **38.58 tok/s** | ~38–42 tok/s |
+| EN-256 (+ DFlash-2, `draft-n=7`) | 415.6 tok/s (26 tok) | **91.72 tok/s** (32.0 steps/s, lossless!) | 89.2 tok/s |
+| JA-256 (+ DFlash-2, `draft-n=7`) | 757.4 tok/s (48 tok) | **82.91 tok/s** (31.6 steps/s) | 108.2 tok/s |
+| 4K Context (Pure 30B / + DFlash-2) | **2,058.6** / **2,023.5 tok/s** (1.99 s) | **206.02 tok/s** (mean 8.0) | 1,493.7 prefill / 146.2 decode (**+38% prefill**) |
+| 8K Context (+ DFlash-2, `draft-n=7`) | **1,971.4 tok/s** (4.16 s) | **197.52 tok/s** | — |
+| 16K Context (+ DFlash-2, `draft-n=7`) | **1,939.6 tok/s** (8.45 s) | **179.18 tok/s** | — |
+| 32K Context (+ DFlash-2, `draft-n=7`) | **1,803.4 tok/s** (18.17 s) | **147.45 tok/s** | — |
 
 Run the microbenchmarks yourself with:
 

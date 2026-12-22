@@ -39,6 +39,7 @@ fn main() {
         "kernels/ggml_quants.cuh",
         "kernels/runtime.cu",
         "kernels/quant_gemm.cu",
+        "kernels/quant_repack.cu",
         "kernels/ops.cu",
         "kernels/attention.cu",
         "kernels/dflash2.cu",
@@ -53,7 +54,7 @@ fn main() {
         return;
     };
 
-    let cu_sources = ["runtime", "quant_gemm", "ops", "attention", "dflash2"];
+    let cu_sources = ["runtime", "quant_gemm", "quant_repack", "ops", "attention", "dflash2"];
     let mut objects = Vec::new();
 
     for name in cu_sources {

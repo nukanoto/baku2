@@ -22,7 +22,7 @@ namespace {
 constexpr int kAttnMaxHeadDim = 128;
 constexpr int kDecodeMaxTokens = 16;
 constexpr int kDecodeMaxHeads = 64;
-constexpr int kDecodeMaxSplits = 16;
+constexpr int kDecodeMaxSplits = 32;
 constexpr int kDecodeWarpsPerBlock = 4;
 constexpr int kDecodeBlockThreads = kDecodeWarpsPerBlock * 32;
 constexpr int kPrefillBlockN = 32;
@@ -44,6 +44,11 @@ __device__ __forceinline__ void mma_m16n8k16_f16_f16(
 __device__ __forceinline__ float2 unpack_half2_to_float2(uint32_t v) {
     __half2 h = *reinterpret_cast<const __half2*>(&v);
     return __half22float2(h);
+}
+
+__device__ __forceinline__ uint32_t pack_half2_to_bits(float lo, float hi) {
+    __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&h);
 }
 
 __device__ __forceinline__ void ldmatrix_x4(
@@ -481,11 +486,11 @@ __global__ void attention_prefill_gqa_kernel(
 constexpr int kTcHD = 128;
 constexpr int kTcQStride = 136;
 constexpr int kTcVStride = 72;
-constexpr int kTcBQ = 7;
+constexpr int kTcBQ = 8;
 constexpr int kTcSStride = 72;
 
 template <int BQ>
-constexpr int tc2_block_threads = BQ * 128 + (BQ == 1 ? 256 : 0);
+constexpr int tc2_block_threads = BQ * 128;
 
 template <bool IS_SWA, bool Q41, int BQ>
 constexpr size_t tc2_smem_bytes() {
@@ -807,27 +812,42 @@ attention_prefill_gqa_tc2_kernel(
             __syncthreads();
 
             // Online softmax: four rows per warp using 8-lane subwarps
-            // (8 keys per lane). Contiguous rows within stride-72 S/P give
-            // each subwarp disjoint shared banks.
+            // (8 contiguous keys per lane -> one uint4 S load / P store).
             if (tok_valid) {
                 uint16_t* pp = sh_p + qslot * 16 * kTcVStride;
                 const uint16_t* ss = sh_s + qslot * 16 * kTcSStride;
                 const int l8 = lane & 7;
                 const int subwarp = lane >> 3;
                 const int hh = lwarp * 4 + subwarp;
+                const int jbase = l8 * 8;
                 const uint16_t* srow = ss + hh * kTcSStride;
+                const uint4 raw =
+                    *reinterpret_cast<const uint4*>(srow + jbase);
+                const float2 f0 = unpack_half2_to_float2(raw.x);
+                const float2 f1 = unpack_half2_to_float2(raw.y);
+                const float2 f2 = unpack_half2_to_float2(raw.z);
+                const float2 f3 = unpack_half2_to_float2(raw.w);
                 float s[8];
-                bool ok[8];
+                s[0] = f0.x; s[1] = f0.y; s[2] = f1.x; s[3] = f1.y;
+                s[4] = f2.x; s[5] = f2.y; s[6] = f3.x; s[7] = f3.y;
+                const bool all_valid = (n_tile == kTcBlockN) &&
+                                       (ktile >= row_start) &&
+                                       (ktile + kTcBlockN - 1 <= row_end);
+                uint32_t okmask = 0xFFu;
+                if (!all_valid) {
+                    okmask = 0u;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int jj = l8 + 8 * e;
-                    const int kp = ktile + jj;
-                    ok[e] = (jj < n_tile) && (kp >= row_start) &&
-                            (kp <= row_end);
-                    const float raw = (jj < n_tile)
-                                          ? baku2_half_bits_to_float(srow[jj])
-                                          : 0.0f;
-                    s[e] = ok[e] ? raw : -INFINITY;
+                    for (int e = 0; e < 8; ++e) {
+                        const int jj = jbase + e;
+                        const int kp = ktile + jj;
+                        const bool ok = (jj < n_tile) && (kp >= row_start) &&
+                                        (kp <= row_end);
+                        if (ok) {
+                            okmask |= (1u << e);
+                        } else {
+                            s[e] = -INFINITY;
+                        }
+                    }
                 }
                 float tmax = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
                 tmax = fmaxf(tmax, fmaxf(fmaxf(s[4], s[5]),
@@ -841,15 +861,30 @@ attention_prefill_gqa_tc2_kernel(
                 const float alpha =
                     (mprev == -INFINITY) ? 0.0f : exp2f(mprev - mnew);
                 const bool has_p = (mnew > -INFINITY);
-                uint16_t* prow = pp + hh * kTcVStride;
+                float p[8];
                 float tsum = 0.0f;
+                if (all_valid) {
+                    if (has_p) {
 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int jj = l8 + 8 * e;
-                    const float pe =
-                        (has_p && ok[e]) ? exp2f(s[e] - mnew) : 0.0f;
-                    tsum += pe;
-                    prow[jj] = baku2_float_to_half_bits(pe);
+                        for (int e = 0; e < 8; ++e) {
+                            const float pe = exp2f(s[e] - mnew);
+                            p[e] = pe;
+                            tsum += pe;
+                        }
+                    } else {
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) p[e] = 0.0f;
+                    }
+                } else {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const float pe =
+                            (has_p && ((okmask >> e) & 1u))
+                                ? exp2f(s[e] - mnew)
+                                : 0.0f;
+                        p[e] = pe;
+                        tsum += pe;
+                    }
                 }
 #pragma unroll
                 for (int off = 4; off > 0; off >>= 1) {
@@ -858,6 +893,12 @@ attention_prefill_gqa_tc2_kernel(
                 l_state = l_state * alpha + tsum;
                 m_state = mnew;
                 if (l8 == 0) sh_alpha[qslot * 16 + hh] = alpha;
+                uint4 pout;
+                pout.x = pack_half2_to_bits(p[0], p[1]);
+                pout.y = pack_half2_to_bits(p[2], p[3]);
+                pout.z = pack_half2_to_bits(p[4], p[5]);
+                pout.w = pack_half2_to_bits(p[6], p[7]);
+                *reinterpret_cast<uint4*>(pp + hh * kTcVStride + jbase) = pout;
             }
             __syncthreads();
 
@@ -1192,12 +1233,14 @@ __global__ void attention_decode_partial_gqa_q41_kernel(
         q + (static_cast<size_t>(tok) * n_head + static_cast<size_t>(h)) * head_dim;
     const int dbase = lane * 4;
     const bool owns = dbase < head_dim;
+    const float scale_log2 = attn_scale * 1.4426950408889634f;
     float qreg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (owns) {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) qreg[k] = baku2_half_bits_to_float(qp[dbase + k]);
+        for (int k = 0; k < 4; ++k) {
+            qreg[k] = baku2_half_bits_to_float(qp[dbase + k]) * scale_log2;
+        }
     }
-    const float score_scale = attn_scale;
     float m = -INFINITY;
     float l = 0.0f;
     bool any = false;
@@ -1209,29 +1252,58 @@ __global__ void attention_decode_partial_gqa_q41_kernel(
     const int ring_cap = (max_ctx > swa_window) ? max_ctx : swa_window;
 
     if (bstart <= bend) {
+        const int tasks_per_key = blocks_per_head * 4;
         for (int ktile = bstart; ktile <= bend; ktile += kPrefillBlockN) {
             const int n_tile = min(kPrefillBlockN, bend - ktile + 1);
-            const int total = n_tile * head_dim;
-            for (int idx = tid; idx < total; idx += static_cast<int>(blockDim.x)) {
-                const int j = idx / head_dim;
-                const int d = idx - j * head_dim;
+            const int ntasks = n_tile * tasks_per_key;
+            for (int tsk = tid; tsk < ntasks; tsk += static_cast<int>(blockDim.x)) {
+                const int j = tsk / tasks_per_key;
+                const int rem = tsk - j * tasks_per_key;
+                const int db = rem >> 2;
+                const int w = rem & 3;
                 const int pos_j = ktile + j;
                 const int slot = IS_SWA ? (pos_j % ring_cap) : pos_j;
                 const size_t head_base =
                     (static_cast<size_t>(slot) * n_head_kv + static_cast<size_t>(kh)) *
-                    static_cast<size_t>(blocks_per_head);
-                const int db = d >> 5;
-                const int el = d & 31;
-                const int byte_idx = el & 15;
-                const int shift = (el & 16) ? 4 : 0;
-                const block_q4_1* kb = kblocks + head_base + db;
-                const block_q4_1* vb = vblocks + head_base + db;
-                const int kq = (kb->qs[byte_idx] >> shift) & 0xF;
-                const int vq = (vb->qs[byte_idx] >> shift) & 0xF;
-                sh_k[idx] = baku2_half_bits_to_float(kb->d) * static_cast<float>(kq) +
-                            baku2_half_bits_to_float(kb->m);
-                sh_v[idx] = baku2_half_bits_to_float(vb->d) * static_cast<float>(vq) +
-                            baku2_half_bits_to_float(vb->m);
+                        static_cast<size_t>(blocks_per_head) +
+                    db;
+                const block_q4_1* kb = kblocks + head_base;
+                const block_q4_1* vb = vblocks + head_base;
+                const float2 kdm = unpack_half2_to_float2(
+                    *reinterpret_cast<const uint32_t*>(kb));
+                const float2 vdm = unpack_half2_to_float2(
+                    *reinterpret_cast<const uint32_t*>(vb));
+                const uint32_t kq =
+                    *reinterpret_cast<const uint32_t*>(kb->qs + 4 * w);
+                const uint32_t vq =
+                    *reinterpret_cast<const uint32_t*>(vb->qs + 4 * w);
+                const float kd = kdm.x, km = kdm.y;
+                const float vd = vdm.x, vm = vdm.y;
+                const int kvd_base = j * head_dim + db * 32 + 4 * w;
+                const float4 klo = make_float4(
+                    kd * static_cast<float>((kq >> 0) & 0xF) + km,
+                    kd * static_cast<float>((kq >> 8) & 0xF) + km,
+                    kd * static_cast<float>((kq >> 16) & 0xF) + km,
+                    kd * static_cast<float>((kq >> 24) & 0xF) + km);
+                const float4 khi = make_float4(
+                    kd * static_cast<float>((kq >> 4) & 0xF) + km,
+                    kd * static_cast<float>((kq >> 12) & 0xF) + km,
+                    kd * static_cast<float>((kq >> 20) & 0xF) + km,
+                    kd * static_cast<float>((kq >> 28) & 0xF) + km);
+                const float4 vlo = make_float4(
+                    vd * static_cast<float>((vq >> 0) & 0xF) + vm,
+                    vd * static_cast<float>((vq >> 8) & 0xF) + vm,
+                    vd * static_cast<float>((vq >> 16) & 0xF) + vm,
+                    vd * static_cast<float>((vq >> 24) & 0xF) + vm);
+                const float4 vhi = make_float4(
+                    vd * static_cast<float>((vq >> 4) & 0xF) + vm,
+                    vd * static_cast<float>((vq >> 12) & 0xF) + vm,
+                    vd * static_cast<float>((vq >> 20) & 0xF) + vm,
+                    vd * static_cast<float>((vq >> 28) & 0xF) + vm);
+                *reinterpret_cast<float4*>(sh_k + kvd_base) = klo;
+                *reinterpret_cast<float4*>(sh_k + kvd_base + 16) = khi;
+                *reinterpret_cast<float4*>(sh_v + kvd_base) = vlo;
+                *reinterpret_cast<float4*>(sh_v + kvd_base + 16) = vhi;
             }
             __syncthreads();
 
@@ -1251,13 +1323,14 @@ __global__ void attention_decode_partial_gqa_q41_kernel(
                 for (int off = 16; off > 0; off >>= 1) {
                     score += __shfl_xor_sync(0xffffffffu, score, off);
                 }
-                score *= score_scale;
                 const float mnew = fmaxf(m, score);
-                const float alpha = any ? expf(m - mnew) : 0.0f;
-                const float p = expf(score - mnew);
-                l = l * alpha + p;
+                const float alpha = any ? exp2f(m - mnew) : 0.0f;
+                const float p = exp2f(score - mnew);
+                l = fmaf(l, alpha, p);
 #pragma unroll
-                for (int k = 0; k < 4; ++k) acc[k] = acc[k] * alpha + p * vv[k];
+                for (int k = 0; k < 4; ++k) {
+                    acc[k] = fmaf(p, vv[k], acc[k] * alpha);
+                }
                 m = mnew;
                 any = true;
             }
@@ -1350,6 +1423,8 @@ int launch_attention_impl(
             IS_SWA ? (swa_window > 0 ? swa_window : 1) : (max_ctx > 0 ? max_ctx : 1);
         int n_splits = (capacity + 127) / 128;
         if (n_splits < 1) n_splits = 1;
+        const int max_splits = (capacity > 4096) ? 32 : 16;
+        if (n_splits > max_splits) n_splits = max_splits;
         if (n_splits > kDecodeMaxSplits) n_splits = kDecodeMaxSplits;
 
         if constexpr (Q41) {
@@ -1410,70 +1485,36 @@ int launch_attention_impl(
 
     const int kv_group = n_head / n_head_kv;
     if (head_dim == kTcHD && kv_group <= 16) {
-        // SWA ring headroom must cover the BQ-token union span; otherwise
-        // fall back to one token per CTA (still uses the TC2 kernel).
-        bool use_multi_token = true;
-        if constexpr (IS_SWA) {
-            const int ring_cap = (max_ctx > swa_window) ? max_ctx : swa_window;
-            use_multi_token = ring_cap >= swa_window + (kTcBQ - 1);
-        }
-        if (use_multi_token) {
-            constexpr int BQ = kTcBQ;
-            constexpr size_t smem = tc2_smem_bytes<IS_SWA, Q41, BQ>();
-            static const cudaError_t attr_err = []() {
-                cudaError_t e = cudaFuncSetAttribute(
+        // BQ=7 is safe for SWA even when ring_cap == swa_window: duplicate
+        // union positions differing by ring_cap read the same ring slot, and
+        // a token's active window length is <= swa_window so it never includes
+        // both duplicates (the mask drops the one outside its window).
+        constexpr int BQ = kTcBQ;
+        constexpr size_t smem = tc2_smem_bytes<IS_SWA, Q41, BQ>();
+        static const cudaError_t attr_err = []() {
+            cudaError_t e = cudaFuncSetAttribute(
+                attention_prefill_gqa_tc2_kernel<IS_SWA, Q41, BQ>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(smem));
+            if (e == cudaSuccess) {
+                e = cudaFuncSetAttribute(
                     attention_prefill_gqa_tc2_kernel<IS_SWA, Q41, BQ>,
-                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    static_cast<int>(smem));
-                if (e == cudaSuccess) {
-                    e = cudaFuncSetAttribute(
-                        attention_prefill_gqa_tc2_kernel<IS_SWA, Q41, BQ>,
-                        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                }
-                return e;
-            }();
-            if (attr_err != cudaSuccess) return static_cast<int>(attr_err);
-            const int sm_count = cached_sm_count();
-            const int min_per_kh = (n_tokens + BQ - 1) / BQ;
-            const int min_total = min_per_kh * n_head_kv;
-            const int target_blocks =
-                ((min_total + sm_count - 1) / sm_count) * sm_count;
-            const int extra = target_blocks - min_total;
-            const int base_blocks = min_per_kh + extra / n_head_kv;
-            const int big_count = extra - (extra / n_head_kv) * n_head_kv;
-            const dim3 grid(static_cast<unsigned>(target_blocks));
-            attention_prefill_gqa_tc2_kernel<IS_SWA, Q41, BQ>
-                <<<grid, tc2_block_threads<BQ>, smem, stream>>>(
-                    q,
-                    k_cache_f16,
-                    v_cache_f16,
-                    k_cache_q4_1,
-                    v_cache_q4_1,
-                    out,
-                    positions_dev,
-                    n_tokens,
-                    base_blocks,
-                    big_count,
-                    n_head,
-                    n_head_kv,
-                    head_dim,
-                    swa_window,
-                    max_ctx,
-                    attn_scale);
-            return static_cast<int>(cudaGetLastError());
-        }
-        constexpr int BQ1 = 1;
-        constexpr size_t smem1 = tc2_smem_bytes<IS_SWA, Q41, BQ1>();
+                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            }
+            return e;
+        }();
+        if (attr_err != cudaSuccess) return static_cast<int>(attr_err);
         const int sm_count = cached_sm_count();
-        const int min_total = n_tokens * n_head_kv;
+        const int min_per_kh = (n_tokens + BQ - 1) / BQ;
+        const int min_total = min_per_kh * n_head_kv;
         const int target_blocks =
             ((min_total + sm_count - 1) / sm_count) * sm_count;
         const int extra = target_blocks - min_total;
-        const int base_blocks = n_tokens + extra / n_head_kv;
+        const int base_blocks = min_per_kh + extra / n_head_kv;
         const int big_count = extra - (extra / n_head_kv) * n_head_kv;
         const dim3 grid(static_cast<unsigned>(target_blocks));
-        attention_prefill_gqa_tc2_kernel<IS_SWA, Q41, BQ1>
-            <<<grid, tc2_block_threads<BQ1>, smem1, stream>>>(
+        attention_prefill_gqa_tc2_kernel<IS_SWA, Q41, BQ>
+            <<<grid, tc2_block_threads<BQ>, smem, stream>>>(
                 q,
                 k_cache_f16,
                 v_cache_f16,

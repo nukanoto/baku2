@@ -3074,6 +3074,11 @@ int baku2_linear_quant_f16(
     int n_out,
     int k_in,
     void* stream) {
+    if (w_dtype == BAKU2_Q4_K_REPACK || w_dtype == BAKU2_Q6_K_REPACK) {
+        return baku2_repack_linear_f16(
+            cublas_handle, weight, w_dtype, x_f16, y_f16, scratch_f16, scratch_bytes,
+            m, n_out, k_in, stream);
+    }
     return linear_quant_impl<uint16_t>(
         cublas_handle, weight, w_dtype, x_f16, y_f16, scratch_f16, scratch_bytes, m, n_out,
         k_in, reinterpret_cast<cudaStream_t>(stream));
@@ -3091,6 +3096,11 @@ int baku2_linear_quant_f32(
     int n_out,
     int k_in,
     void* stream) {
+    if (w_dtype == BAKU2_Q4_K_REPACK || w_dtype == BAKU2_Q6_K_REPACK) {
+        return baku2_repack_linear_f32(
+            cublas_handle, weight, w_dtype, x_f16, y_f32, scratch_f16, scratch_bytes,
+            m, n_out, k_in, stream);
+    }
     return linear_quant_impl<float>(
         cublas_handle, weight, w_dtype, x_f16, y_f32, scratch_f16, scratch_bytes, m, n_out,
         k_in, reinterpret_cast<cudaStream_t>(stream));
@@ -3112,6 +3122,11 @@ int baku2_ffn_gate_up_swiglu_quant_f16(
     int n_ff,
     int k_in,
     void* stream) {
+    if (gate_dtype == BAKU2_Q4_K_REPACK && up_dtype == BAKU2_Q4_K_REPACK) {
+        return baku2_repack_ffn_gate_up_swiglu_f16(
+            cublas_handle, w_gate, gate_dtype, w_up, up_dtype, x_f16, out_f16,
+            gate_tmp_f16, up_tmp_f16, scratch_f16, scratch_bytes, m, n_ff, k_in, stream);
+    }
     if (m <= 0) return 0;
     if (w_gate == nullptr || w_up == nullptr || x_f16 == nullptr || out_f16 == nullptr) {
         return static_cast<int>(cudaErrorInvalidValue);

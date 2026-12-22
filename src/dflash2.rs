@@ -829,12 +829,81 @@ fn load_bf16_tensor(gguf: &GgufFile, name: &str, elems: usize) -> Result<DeviceB
     Ok(buf)
 }
 
+fn ensure_repack_staging(
+    staging: &mut Option<DeviceBuf>,
+    bytes: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    if staging
+        .as_ref()
+        .map(|b| b.bytes() >= bytes)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    stream.sync()?;
+    *staging = Some(
+        DeviceBuf::alloc(bytes).context("growing DFlash-2 repack staging buffer")?,
+    );
+    Ok(())
+}
+
 fn load_quant_tensor(
     gguf: &GgufFile,
     name: &str,
-    elems: usize,
+    n_out: usize,
+    k_in: usize,
+    staging: &mut Option<DeviceBuf>,
+    stream: &CudaStream,
 ) -> Result<(DeviceBuf, GgmlType)> {
-    tensor_bytes_checked(gguf, name, elems, None, Some(&QUANT_LINEAR_DTYPES))
+    let info = gguf
+        .tensor_info(name)
+        .ok_or_else(|| anyhow::anyhow!("missing tensor in DFlash-2 GGUF: {name}"))?;
+    let dtype = info.dtype;
+    ensure!(
+        QUANT_LINEAR_DTYPES.contains(&dtype),
+        "tensor {name}: dtype {dtype:?} not in supported raw quant set {QUANT_LINEAR_DTYPES:?}"
+    );
+    let elems = n_out
+        .checked_mul(k_in)
+        .ok_or_else(|| anyhow::anyhow!("tensor {name}: element count overflow"))?;
+    let block_size = dtype.block_size();
+    ensure!(
+        elems % block_size == 0,
+        "tensor {name}: {elems} elements not divisible by {dtype:?} block size {block_size}"
+    );
+    let bytes = gguf
+        .tensor_bytes(name)
+        .with_context(|| format!("failed to access tensor bytes for {name}"))?;
+    let expected_bytes = dtype.tensor_bytes(elems);
+    ensure!(
+        bytes.len() == expected_bytes,
+        "tensor {name}: expected {expected_bytes} bytes for {elems} {dtype:?} elements, got {}",
+        bytes.len()
+    );
+
+    let repacked = dtype.repacked_dtype();
+    let repack_bytes = if k_in > 1024 && k_in % 256 == 0 && repacked.is_some() {
+        cuda_ffi::repack_quant_bytes(dtype, n_out, k_in)
+    } else {
+        0
+    };
+    if repack_bytes > 0 {
+        let rep_dtype = repacked.unwrap();
+        ensure_repack_staging(staging, bytes.len(), stream)?;
+        let st = staging.as_mut().unwrap();
+        st.copy_from_host_on(bytes, stream.raw())
+            .with_context(|| format!("uploading tensor {name} to DFlash-2 repack staging"))?;
+        let mut dst = DeviceBuf::alloc(repack_bytes)
+            .with_context(|| format!("allocating repacked DFlash-2 tensor {name} ({repack_bytes} bytes)"))?;
+        cuda_ffi::repack_quant_weights(dtype, st, &mut dst, n_out, k_in, stream)
+            .with_context(|| format!("repacking DFlash-2 tensor {name} ({dtype:?} -> {rep_dtype:?})"))?;
+        Ok((dst, rep_dtype))
+    } else {
+        let buf = DeviceBuf::from_slice(bytes)
+            .with_context(|| format!("uploading tensor {name} ({} bytes)", bytes.len()))?;
+        Ok((buf, dtype))
+    }
 }
 
 /// Loaded DFlash-2 drafter (weights, SWA context caches, workspaces).
@@ -975,9 +1044,22 @@ impl DFlash2Drafter {
         let conv_proj_dim = cfg.conv_proj_dim();
         let rank = cfg.selector_rank;
 
+        let stream = CudaStream::new().context("creating DFlash-2 CUDA stream")?;
+        let cublas = CublasHandle::new().context("creating DFlash-2 cuBLAS handle")?;
+        cublas
+            .set_stream(&stream)
+            .context("binding cuBLAS handle to DFlash-2 stream")?;
+        let mut staging: Option<DeviceBuf> = None;
+
         // Global encoder / selector weights.
-        let (fc_weight, fc_dtype) =
-            load_quant_tensor(draft_gguf, "fc.weight", n_embd * fc_in)?;
+        let (fc_weight, fc_dtype) = load_quant_tensor(
+            draft_gguf,
+            "fc.weight",
+            n_embd,
+            fc_in,
+            &mut staging,
+            &stream,
+        )?;
         let enc_output_norm =
             load_f32_tensor(draft_gguf, "enc.output_norm.weight", n_embd)?;
         let output_norm = load_f32_tensor(draft_gguf, "output_norm.weight", n_embd)?;
@@ -996,12 +1078,30 @@ impl DFlash2Drafter {
             let p = format!("blk.{il}");
             let attn_norm =
                 load_f32_tensor(draft_gguf, &format!("{p}.attn_norm.weight"), n_embd)?;
-            let (attn_q, attn_q_dtype) =
-                load_quant_tensor(draft_gguf, &format!("{p}.attn_q.weight"), attn_dim * n_embd)?;
-            let (attn_k, attn_k_dtype) =
-                load_quant_tensor(draft_gguf, &format!("{p}.attn_k.weight"), kv_dim * n_embd)?;
-            let (attn_v, attn_v_dtype) =
-                load_quant_tensor(draft_gguf, &format!("{p}.attn_v.weight"), kv_dim * n_embd)?;
+            let (attn_q, attn_q_dtype) = load_quant_tensor(
+                draft_gguf,
+                &format!("{p}.attn_q.weight"),
+                attn_dim,
+                n_embd,
+                &mut staging,
+                &stream,
+            )?;
+            let (attn_k, attn_k_dtype) = load_quant_tensor(
+                draft_gguf,
+                &format!("{p}.attn_k.weight"),
+                kv_dim,
+                n_embd,
+                &mut staging,
+                &stream,
+            )?;
+            let (attn_v, attn_v_dtype) = load_quant_tensor(
+                draft_gguf,
+                &format!("{p}.attn_v.weight"),
+                kv_dim,
+                n_embd,
+                &mut staging,
+                &stream,
+            )?;
             let attn_q_norm =
                 load_f32_tensor(draft_gguf, &format!("{p}.attn_q_norm.weight"), head_dim)?;
             let attn_k_norm =
@@ -1009,7 +1109,10 @@ impl DFlash2Drafter {
             let (attn_output, attn_output_dtype) = load_quant_tensor(
                 draft_gguf,
                 &format!("{p}.attn_output.weight"),
-                n_embd * attn_dim,
+                n_embd,
+                attn_dim,
+                &mut staging,
+                &stream,
             )?;
             let attn_conv_base = load_f32_tensor(
                 draft_gguf,
@@ -1023,12 +1126,30 @@ impl DFlash2Drafter {
             )?;
             let ffn_norm =
                 load_f32_tensor(draft_gguf, &format!("{p}.ffn_norm.weight"), n_embd)?;
-            let (ffn_gate, ffn_gate_dtype) =
-                load_quant_tensor(draft_gguf, &format!("{p}.ffn_gate.weight"), n_ff * n_embd)?;
-            let (ffn_up, ffn_up_dtype) =
-                load_quant_tensor(draft_gguf, &format!("{p}.ffn_up.weight"), n_ff * n_embd)?;
-            let (ffn_down, ffn_down_dtype) =
-                load_quant_tensor(draft_gguf, &format!("{p}.ffn_down.weight"), n_embd * n_ff)?;
+            let (ffn_gate, ffn_gate_dtype) = load_quant_tensor(
+                draft_gguf,
+                &format!("{p}.ffn_gate.weight"),
+                n_ff,
+                n_embd,
+                &mut staging,
+                &stream,
+            )?;
+            let (ffn_up, ffn_up_dtype) = load_quant_tensor(
+                draft_gguf,
+                &format!("{p}.ffn_up.weight"),
+                n_ff,
+                n_embd,
+                &mut staging,
+                &stream,
+            )?;
+            let (ffn_down, ffn_down_dtype) = load_quant_tensor(
+                draft_gguf,
+                &format!("{p}.ffn_down.weight"),
+                n_embd,
+                n_ff,
+                &mut staging,
+                &stream,
+            )?;
             let ffn_conv_base = load_f32_tensor(
                 draft_gguf,
                 &format!("{p}.ffn_conv_base"),
@@ -1065,11 +1186,12 @@ impl DFlash2Drafter {
             });
         }
 
-        let stream = CudaStream::new().context("creating DFlash-2 CUDA stream")?;
-        let cublas = CublasHandle::new().context("creating DFlash-2 cuBLAS handle")?;
-        cublas
-            .set_stream(&stream)
-            .context("binding cuBLAS handle to DFlash-2 stream")?;
+        // Finish all pending repacks and release the temporary staging buffer
+        // before allocating the long-lived drafter workspaces.
+        stream
+            .sync()
+            .context("syncing DFlash-2 weight-repack stream")?;
+        drop(staging);
         let scratch = DeviceBuf::alloc(SCRATCH_BYTES)
             .with_context(|| format!("allocating DFlash-2 scratch ({SCRATCH_BYTES} bytes)"))?;
 

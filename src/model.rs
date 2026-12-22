@@ -4,8 +4,9 @@ use anyhow::{bail, ensure, Context, Result};
 
 use crate::cuda_ffi::{
     argmax_batch_f32, argmax_f32, attention_f16, copy_d2d, embed_lookup_q8_0,
-    ffn_gate_up_swiglu_quant_f16, gate_sigmoid_mul_f16, linear_quant_f16, linear_quant_f32,
-    logit_scale_softcap_f32, qk_norm_rope_kv_write_f16, residual_add_rms_norm_f16, rms_norm_f16,
+    ffn_gate_up_swiglu_quant_f16, gate_sigmoid_mul_f16, linear_qkvg_quant_f16,
+    linear_quant_f16, linear_quant_f32, logit_scale_softcap_f32, qk_norm_rope_kv_write_f16,
+    repack_quant_bytes, repack_quant_weights, residual_add_rms_norm_f16, rms_norm_f16,
     CublasHandle, CudaGraph, CudaStream, DeviceBuf,
 };
 use crate::dflash2::DFlash2Drafter;
@@ -84,6 +85,9 @@ pub struct LayerWeights {
     pub attn_k_dtype: GgmlType,
     pub attn_v: DeviceBuf,
     pub attn_v_dtype: GgmlType,
+    /// Fused stacked `[Q | K | V | Gate]` weight loaded for real models
+    /// (`Q4KRepack`); when present, `attn_q/k/v/gate` are empty placeholders.
+    pub attn_qkvg: Option<(DeviceBuf, GgmlType)>,
     pub attn_q_norm: DeviceBuf,
     pub attn_k_norm: DeviceBuf,
     pub attn_gate: DeviceBuf,
@@ -127,6 +131,25 @@ fn load_f32_tensor(gguf: &GgufFile, name: &str, n_elems: usize) -> Result<Device
     DeviceBuf::from_slice(bytes)
 }
 
+fn detect_quant_dtype(
+    name: &str,
+    bytes_len: usize,
+    n_elems: usize,
+    allowed: &[GgmlType],
+) -> Result<GgmlType> {
+    for &ty in allowed {
+        if n_elems % ty.block_size() != 0 {
+            continue;
+        }
+        if ty.tensor_bytes(n_elems) == bytes_len {
+            return Ok(ty);
+        }
+    }
+    bail!(
+        "tensor {name}: no supported quantization matches {n_elems} elements / {bytes_len} bytes"
+    )
+}
+
 fn load_quant_tensor(
     gguf: &GgufFile,
     name: &str,
@@ -137,25 +160,66 @@ fn load_quant_tensor(
     let bytes = gguf
         .tensor_bytes(name)
         .with_context(|| format!("failed to access tensor bytes for {name}"))?;
-    let mut found = None;
-    for &ty in allowed {
-        if n_elems % ty.block_size() != 0 {
-            continue;
-        }
-        if ty.tensor_bytes(n_elems) == bytes.len() {
-            found = Some(ty);
-            break;
-        }
-    }
-    let dtype = found.ok_or_else(|| {
-        anyhow::anyhow!(
-            "tensor {name}: no supported quantization matches {} elements / {} bytes",
-            n_elems,
-            bytes.len()
-        )
-    })?;
+    let dtype = detect_quant_dtype(name, bytes.len(), n_elems, allowed)?;
     let buf = DeviceBuf::from_slice(bytes)?;
     Ok((buf, dtype))
+}
+
+fn ensure_staging(
+    staging: &mut Option<DeviceBuf>,
+    bytes: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    if staging
+        .as_ref()
+        .map(|b| b.bytes() >= bytes)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    // Any previous repack reading the old staging buffer must finish before
+    // it is freed/replaced.
+    stream.sync()?;
+    let new_buf = DeviceBuf::alloc(bytes).context("growing load-time repack staging")?;
+    *staging = Some(new_buf);
+    Ok(())
+}
+
+fn load_and_repack_quant_tensor(
+    gguf: &GgufFile,
+    name: &str,
+    n_out: usize,
+    k_in: usize,
+    staging: &mut Option<DeviceBuf>,
+    stream: &CudaStream,
+) -> Result<(DeviceBuf, GgmlType)> {
+    tensor_exists(gguf, name)?;
+    let bytes = gguf
+        .tensor_bytes(name)
+        .with_context(|| format!("failed to access tensor bytes for {name}"))?;
+    let n_elems = checked_elems(n_out, k_in, name)?;
+    let dtype = detect_quant_dtype(name, bytes.len(), n_elems, &QUANT_LINEAR_DTYPES)?;
+    let repacked = dtype.repacked_dtype();
+    let repack_bytes = if k_in > 1024 && k_in % 256 == 0 && repacked.is_some() {
+        repack_quant_bytes(dtype, n_out, k_in)
+    } else {
+        0
+    };
+    if repack_bytes > 0 {
+        let rep_dtype = repacked.unwrap();
+        ensure_staging(staging, bytes.len(), stream)?;
+        let st = staging.as_mut().unwrap();
+        st.copy_from_host_on(bytes, stream.raw())
+            .with_context(|| format!("uploading {name} to repack staging"))?;
+        let mut dst = DeviceBuf::alloc(repack_bytes)
+            .with_context(|| format!("allocating repacked weight {name} ({repack_bytes} bytes)"))?;
+        repack_quant_weights(dtype, st, &mut dst, n_out, k_in, stream)
+            .with_context(|| format!("repacking weight {name} ({dtype:?} -> {rep_dtype:?})"))?;
+        Ok((dst, rep_dtype))
+    } else {
+        let buf = DeviceBuf::from_slice(bytes)?;
+        Ok((buf, dtype))
+    }
 }
 
 fn checked_elems(a: usize, b: usize, what: &str) -> Result<usize> {
@@ -279,62 +343,185 @@ impl MuseGlimmerModel {
             &QUANT_LINEAR_DTYPES,
         )?;
 
+        // Reusable temporary staging for load-time GPU weight repacking; max
+        // size ~105 MiB (largest raw ffn_down tensor), dropped after sync.
+        let repack_stream =
+            CudaStream::new().context("creating load-time weight-repack stream")?;
+        let mut staging: Option<DeviceBuf> = None;
+
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let p = format!("blk.{il}");
             let attn_norm = load_f32_tensor(gguf, &format!("{p}.attn_norm.weight"), n_embd)?;
-            let (attn_q, attn_q_dtype) = load_quant_tensor(
-                gguf,
-                &format!("{p}.attn_q.weight"),
-                checked_elems(attn_dim, n_embd, "attn_q")?,
-                &QUANT_LINEAR_DTYPES,
-            )?;
-            let (attn_k, attn_k_dtype) = load_quant_tensor(
-                gguf,
-                &format!("{p}.attn_k.weight"),
-                checked_elems(kv_dim, n_embd, "attn_k")?,
-                &QUANT_LINEAR_DTYPES,
-            )?;
-            let (attn_v, attn_v_dtype) = load_quant_tensor(
-                gguf,
-                &format!("{p}.attn_v.weight"),
-                checked_elems(kv_dim, n_embd, "attn_v")?,
-                &QUANT_LINEAR_DTYPES,
-            )?;
+
+            let q_name = format!("{p}.attn_q.weight");
+            let k_name = format!("{p}.attn_k.weight");
+            let v_name = format!("{p}.attn_v.weight");
+            let gate_name = format!("{p}.attn_gate.weight");
+            let total_qkvg_out = attn_dim
+                .checked_mul(2)
+                .and_then(|v| kv_dim.checked_mul(2).and_then(|kv| v.checked_add(kv)))
+                .ok_or_else(|| anyhow::anyhow!("QKVG weight row count overflow"))?;
+            let qkvg_repack_bytes =
+                repack_quant_bytes(GgmlType::Q4K, total_qkvg_out, n_embd);
+            let all_q4k = [&q_name, &k_name, &v_name, &gate_name]
+                .iter()
+                .all(|name| {
+                    gguf.tensor_info(name)
+                        .map(|info| info.dtype == GgmlType::Q4K)
+                        .unwrap_or(false)
+                });
+            let fuse_qkvg = all_q4k
+                && n_embd > 1024
+                && n_embd % 256 == 0
+                && qkvg_repack_bytes > 0;
+
+            let (
+                attn_q,
+                attn_q_dtype,
+                attn_k,
+                attn_k_dtype,
+                attn_v,
+                attn_v_dtype,
+                attn_gate,
+                attn_gate_dtype,
+                attn_qkvg,
+            ) = if fuse_qkvg {
+                let q_bytes = gguf.tensor_bytes(&q_name)?;
+                let k_bytes = gguf.tensor_bytes(&k_name)?;
+                let v_bytes = gguf.tensor_bytes(&v_name)?;
+                let gate_bytes = gguf.tensor_bytes(&gate_name)?;
+                ensure!(
+                    q_bytes.len() == GgmlType::Q4K.tensor_bytes(attn_dim * n_embd)
+                        && k_bytes.len() == GgmlType::Q4K.tensor_bytes(kv_dim * n_embd)
+                        && v_bytes.len() == GgmlType::Q4K.tensor_bytes(kv_dim * n_embd)
+                        && gate_bytes.len() == GgmlType::Q4K.tensor_bytes(attn_dim * n_embd),
+                    "layer {il}: unexpected attn Q/K/V/Gate raw byte sizes for QKVG fusion"
+                );
+                let total_raw = q_bytes.len() + k_bytes.len() + v_bytes.len() + gate_bytes.len();
+                ensure_staging(&mut staging, total_raw, &repack_stream)?;
+                {
+                    let st = staging.as_mut().unwrap();
+                    st.copy_from_host_at_on(0, q_bytes, repack_stream.raw())?;
+                    st.copy_from_host_at_on(q_bytes.len(), k_bytes, repack_stream.raw())?;
+                    st.copy_from_host_at_on(
+                        q_bytes.len() + k_bytes.len(),
+                        v_bytes,
+                        repack_stream.raw(),
+                    )?;
+                    st.copy_from_host_at_on(
+                        q_bytes.len() + k_bytes.len() + v_bytes.len(),
+                        gate_bytes,
+                        repack_stream.raw(),
+                    )?;
+                }
+                let mut qkvg_buf = DeviceBuf::alloc(qkvg_repack_bytes).with_context(|| {
+                    format!(
+                        "allocating fused QKVG weight for layer {il} ({qkvg_repack_bytes} bytes)"
+                    )
+                })?;
+                repack_quant_weights(
+                    GgmlType::Q4K,
+                    staging.as_ref().unwrap(),
+                    &mut qkvg_buf,
+                    total_qkvg_out,
+                    n_embd,
+                    &repack_stream,
+                )
+                .with_context(|| format!("layer {il}: repacking fused QKVG weight"))?;
+                (
+                    DeviceBuf::alloc(0)?,
+                    GgmlType::Q4KRepack,
+                    DeviceBuf::alloc(0)?,
+                    GgmlType::Q4KRepack,
+                    DeviceBuf::alloc(0)?,
+                    GgmlType::Q4KRepack,
+                    DeviceBuf::alloc(0)?,
+                    GgmlType::Q4KRepack,
+                    Some((qkvg_buf, GgmlType::Q4KRepack)),
+                )
+            } else {
+                let (attn_q, attn_q_dtype) = load_and_repack_quant_tensor(
+                    gguf,
+                    &q_name,
+                    attn_dim,
+                    n_embd,
+                    &mut staging,
+                    &repack_stream,
+                )?;
+                let (attn_k, attn_k_dtype) = load_and_repack_quant_tensor(
+                    gguf,
+                    &k_name,
+                    kv_dim,
+                    n_embd,
+                    &mut staging,
+                    &repack_stream,
+                )?;
+                let (attn_v, attn_v_dtype) = load_and_repack_quant_tensor(
+                    gguf,
+                    &v_name,
+                    kv_dim,
+                    n_embd,
+                    &mut staging,
+                    &repack_stream,
+                )?;
+                let (attn_gate, attn_gate_dtype) = load_and_repack_quant_tensor(
+                    gguf,
+                    &gate_name,
+                    attn_dim,
+                    n_embd,
+                    &mut staging,
+                    &repack_stream,
+                )?;
+                (
+                    attn_q,
+                    attn_q_dtype,
+                    attn_k,
+                    attn_k_dtype,
+                    attn_v,
+                    attn_v_dtype,
+                    attn_gate,
+                    attn_gate_dtype,
+                    None,
+                )
+            };
+
             let attn_q_norm = load_f32_tensor(gguf, &format!("{p}.attn_q_norm.weight"), head_dim)?;
             let attn_k_norm = load_f32_tensor(gguf, &format!("{p}.attn_k_norm.weight"), head_dim)?;
-            let (attn_gate, attn_gate_dtype) = load_quant_tensor(
-                gguf,
-                &format!("{p}.attn_gate.weight"),
-                checked_elems(attn_dim, n_embd, "attn_gate")?,
-                &QUANT_LINEAR_DTYPES,
-            )?;
-            let (attn_output, attn_output_dtype) = load_quant_tensor(
+            let (attn_output, attn_output_dtype) = load_and_repack_quant_tensor(
                 gguf,
                 &format!("{p}.attn_output.weight"),
-                checked_elems(n_embd, attn_dim, "attn_output")?,
-                &QUANT_LINEAR_DTYPES,
+                n_embd,
+                attn_dim,
+                &mut staging,
+                &repack_stream,
             )?;
             let post_attention_norm =
                 load_f32_tensor(gguf, &format!("{p}.post_attention_norm.weight"), n_embd)?;
             let ffn_norm = load_f32_tensor(gguf, &format!("{p}.ffn_norm.weight"), n_embd)?;
-            let (ffn_gate, ffn_gate_dtype) = load_quant_tensor(
+            let (ffn_gate, ffn_gate_dtype) = load_and_repack_quant_tensor(
                 gguf,
                 &format!("{p}.ffn_gate.weight"),
-                checked_elems(n_ff, n_embd, "ffn_gate")?,
-                &QUANT_LINEAR_DTYPES,
+                n_ff,
+                n_embd,
+                &mut staging,
+                &repack_stream,
             )?;
-            let (ffn_up, ffn_up_dtype) = load_quant_tensor(
+            let (ffn_up, ffn_up_dtype) = load_and_repack_quant_tensor(
                 gguf,
                 &format!("{p}.ffn_up.weight"),
-                checked_elems(n_ff, n_embd, "ffn_up")?,
-                &QUANT_LINEAR_DTYPES,
+                n_ff,
+                n_embd,
+                &mut staging,
+                &repack_stream,
             )?;
-            let (ffn_down, ffn_down_dtype) = load_quant_tensor(
+            let (ffn_down, ffn_down_dtype) = load_and_repack_quant_tensor(
                 gguf,
                 &format!("{p}.ffn_down.weight"),
-                checked_elems(n_embd, n_ff, "ffn_down")?,
-                &QUANT_LINEAR_DTYPES,
+                n_embd,
+                n_ff,
+                &mut staging,
+                &repack_stream,
             )?;
             let post_ffw_norm =
                 load_f32_tensor(gguf, &format!("{p}.post_ffw_norm.weight"), n_embd)?;
@@ -347,6 +534,7 @@ impl MuseGlimmerModel {
                 attn_k_dtype,
                 attn_v,
                 attn_v_dtype,
+                attn_qkvg,
                 attn_q_norm,
                 attn_k_norm,
                 attn_gate,
@@ -364,6 +552,12 @@ impl MuseGlimmerModel {
                 post_ffw_norm,
             });
         }
+
+        // Finish all pending repacks and release the temporary staging buffer.
+        repack_stream
+            .sync()
+            .context("syncing load-time weight-repack stream")?;
+        drop(staging);
 
         Self::from_raw_weights_for_test(
             cfg,
@@ -741,6 +935,7 @@ impl MuseGlimmerModel {
         let head_dim = self.cfg.head_dim;
         let n_vocab = self.cfg.n_vocab;
         let attn_dim = n_head * head_dim;
+        let kv_dim = n_head_kv * head_dim;
         let attn_scale = self.cfg.attn_scale();
         let rms_eps = self.cfg.rms_norm_eps;
         let post_eps = self.cfg.post_norm_eps;
@@ -825,46 +1020,67 @@ impl MuseGlimmerModel {
             // from the previous layer's fused post-FFN residual kernel (or
             // the pre-loop norm above for layer 0).
 
-            // Q/K/V projections.
-            linear_quant_f16(
-                &self.cublas,
-                &self.layers[il].attn_q,
-                self.layers[il].attn_q_dtype,
-                &self.attn_inp,
-                &mut self.q,
-                &mut self.scratch,
-                u,
-                attn_dim,
-                n_embd,
-                &self.stream,
-            )
-            .with_context(|| format!("layer {il}: attn_q"))?;
-            linear_quant_f16(
-                &self.cublas,
-                &self.layers[il].attn_k,
-                self.layers[il].attn_k_dtype,
-                &self.attn_inp,
-                &mut self.k,
-                &mut self.scratch,
-                u,
-                n_head_kv * head_dim,
-                n_embd,
-                &self.stream,
-            )
-            .with_context(|| format!("layer {il}: attn_k"))?;
-            linear_quant_f16(
-                &self.cublas,
-                &self.layers[il].attn_v,
-                self.layers[il].attn_v_dtype,
-                &self.attn_inp,
-                &mut self.v,
-                &mut self.scratch,
-                u,
-                n_head_kv * head_dim,
-                n_embd,
-                &self.stream,
-            )
-            .with_context(|| format!("layer {il}: attn_v"))?;
+            // Q/K/V projections (fused single QKVG call when stacked weight
+            // was loaded; otherwise separate raw/repacked linear calls).
+            if let Some((qkvg_w, qkvg_dtype)) = &self.layers[il].attn_qkvg {
+                linear_qkvg_quant_f16(
+                    &self.cublas,
+                    qkvg_w,
+                    *qkvg_dtype,
+                    &self.attn_inp,
+                    &mut self.q,
+                    &mut self.k,
+                    &mut self.v,
+                    &mut self.gate,
+                    &mut self.scratch,
+                    u,
+                    attn_dim,
+                    kv_dim,
+                    n_embd,
+                    &self.stream,
+                )
+                .with_context(|| format!("layer {il}: attn_qkvg"))?;
+            } else {
+                linear_quant_f16(
+                    &self.cublas,
+                    &self.layers[il].attn_q,
+                    self.layers[il].attn_q_dtype,
+                    &self.attn_inp,
+                    &mut self.q,
+                    &mut self.scratch,
+                    u,
+                    attn_dim,
+                    n_embd,
+                    &self.stream,
+                )
+                .with_context(|| format!("layer {il}: attn_q"))?;
+                linear_quant_f16(
+                    &self.cublas,
+                    &self.layers[il].attn_k,
+                    self.layers[il].attn_k_dtype,
+                    &self.attn_inp,
+                    &mut self.k,
+                    &mut self.scratch,
+                    u,
+                    kv_dim,
+                    n_embd,
+                    &self.stream,
+                )
+                .with_context(|| format!("layer {il}: attn_k"))?;
+                linear_quant_f16(
+                    &self.cublas,
+                    &self.layers[il].attn_v,
+                    self.layers[il].attn_v_dtype,
+                    &self.attn_inp,
+                    &mut self.v,
+                    &mut self.scratch,
+                    u,
+                    kv_dim,
+                    n_embd,
+                    &self.stream,
+                )
+                .with_context(|| format!("layer {il}: attn_v"))?;
+            }
 
             // QK-norm (eps=1e-5), NORM-RoPE on SWA layers only, KV write.
             {
@@ -925,20 +1141,23 @@ impl MuseGlimmerModel {
                 .with_context(|| format!("layer {il}: attention"))?;
             }
 
-            // attn_gate projection, sigmoid-gate multiply, attn_output.
-            linear_quant_f16(
-                &self.cublas,
-                &self.layers[il].attn_gate,
-                self.layers[il].attn_gate_dtype,
-                &self.attn_inp,
-                &mut self.gate,
-                &mut self.scratch,
-                u,
-                attn_dim,
-                n_embd,
-                &self.stream,
-            )
-            .with_context(|| format!("layer {il}: attn_gate"))?;
+            // attn_gate projection (already produced by fused QKVG), then
+            // sigmoid-gate multiply and attn_output.
+            if self.layers[il].attn_qkvg.is_none() {
+                linear_quant_f16(
+                    &self.cublas,
+                    &self.layers[il].attn_gate,
+                    self.layers[il].attn_gate_dtype,
+                    &self.attn_inp,
+                    &mut self.gate,
+                    &mut self.scratch,
+                    u,
+                    attn_dim,
+                    n_embd,
+                    &self.stream,
+                )
+                .with_context(|| format!("layer {il}: attn_gate"))?;
+            }
             gate_sigmoid_mul_f16(
                 &self.attn_out,
                 &self.gate,

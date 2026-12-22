@@ -133,6 +133,35 @@ mod raw {
             stream: *mut c_void,
         ) -> i32;
 
+        pub fn baku2_repack_quant_bytes(src_dtype: i32, n_out: i32, k_in: i32) -> usize;
+
+        pub fn baku2_repack_quant_weights(
+            src_dtype: i32,
+            src_dev: *const c_void,
+            dst_dev: *mut c_void,
+            n_out: i32,
+            k_in: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_linear_qkvg_quant_f16(
+            cublas_handle: *mut c_void,
+            w_qkvg: *const c_void,
+            w_dtype: i32,
+            x_f16: *const u16,
+            out_q: *mut u16,
+            out_k: *mut u16,
+            out_v: *mut u16,
+            out_gate: *mut u16,
+            scratch_f16: *mut u16,
+            scratch_bytes: usize,
+            m: i32,
+            q_dim: i32,
+            kv_dim: i32,
+            k_in: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
         pub fn baku2_rms_norm_f16(
             x: *const u16,
             weight_or_null: *const f32,
@@ -414,6 +443,45 @@ mod raw {
             NO_CUDA
         }
         #[allow(unused_variables)]
+        pub unsafe fn baku2_repack_quant_bytes(
+            src_dtype: i32,
+            n_out: i32,
+            k_in: i32,
+        ) -> usize {
+            0
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_repack_quant_weights(
+            src_dtype: i32,
+            src_dev: *const c_void,
+            dst_dev: *mut c_void,
+            n_out: i32,
+            k_in: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_linear_qkvg_quant_f16(
+            cublas_handle: *mut c_void,
+            w_qkvg: *const c_void,
+            w_dtype: i32,
+            x_f16: *const u16,
+            out_q: *mut u16,
+            out_k: *mut u16,
+            out_v: *mut u16,
+            out_gate: *mut u16,
+            scratch_f16: *mut u16,
+            scratch_bytes: usize,
+            m: i32,
+            q_dim: i32,
+            kv_dim: i32,
+            k_in: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
         pub unsafe fn baku2_rms_norm_f16(
             x: *const u16,
             weight_or_null: *const f32,
@@ -621,6 +689,32 @@ impl DeviceBuf {
         check(unsafe {
             raw::baku2_cuda_memcpy_h2d(self.ptr, src.as_ptr() as *const c_void, src.len(), stream)
         })
+    }
+
+    /// Copy host bytes into the buffer at `byte_offset` using an explicit stream.
+    pub fn copy_from_host_at_on<T: Into<Option<*mut c_void>>>(
+        &mut self,
+        byte_offset: usize,
+        src: &[u8],
+        stream: T,
+    ) -> Result<()> {
+        if byte_offset
+            .checked_add(src.len())
+            .map(|end| end > self.bytes)
+            .unwrap_or(true)
+        {
+            bail!(
+                "host copy at offset {byte_offset} of {} bytes exceeds device buffer size {}",
+                src.len(),
+                self.bytes
+            );
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let stream = stream.into().unwrap_or_else(null_mut);
+        let dst = unsafe { (self.ptr as *mut u8).add(byte_offset) as *mut c_void };
+        check(unsafe { raw::baku2_cuda_memcpy_h2d(dst, src.as_ptr() as *const c_void, src.len(), stream) })
     }
 
     /// Copy the start of this buffer into host memory.
@@ -1295,6 +1389,90 @@ pub fn argmax_batch_f32(
             n_rows_i,
             n_vocab_i,
             out_ids_dev.as_mut_ptr() as *mut i32,
+            stream.raw(),
+        )
+    })
+}
+
+/// Byte size required for a load-time GPU-repacked quantized weight matrix
+/// `[n_out, k_in]` converted from `src_dtype` (`Q4K`/`Q6K`). Returns `0` when
+/// unsupported (including host-only builds without CUDA).
+pub fn repack_quant_bytes(src_dtype: GgmlType, n_out: usize, k_in: usize) -> usize {
+    let Ok(n_out_i) = i32::try_from(n_out) else {
+        return 0;
+    };
+    let Ok(k_in_i) = i32::try_from(k_in) else {
+        return 0;
+    };
+    if n_out_i <= 0 || k_in_i <= 0 {
+        return 0;
+    }
+    unsafe { raw::baku2_repack_quant_bytes(src_dtype as i32, n_out_i, k_in_i) }
+}
+
+/// Convert raw GGML `Q4K`/`Q6K` weights `[n_out, k_in]` on device into the
+/// Tensor-Core-native repacked layout on `stream`.
+pub fn repack_quant_weights(
+    src_dtype: GgmlType,
+    src_dev: &DeviceBuf,
+    dst_dev: &mut DeviceBuf,
+    n_out: usize,
+    k_in: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_out_i = as_i32(n_out, "n_out")?;
+    let k_in_i = as_i32(k_in, "k_in")?;
+    check(unsafe {
+        raw::baku2_repack_quant_weights(
+            src_dtype as i32,
+            src_dev.as_ptr(),
+            dst_dev.as_mut_ptr(),
+            n_out_i,
+            k_in_i,
+            stream.raw(),
+        )
+    })
+}
+
+/// Fused Q/K/V/Gate projection over a stacked `[Q | K | V | Gate]` weight
+/// matrix (supports repacked and raw Q4_K layouts).
+#[allow(clippy::too_many_arguments)]
+pub fn linear_qkvg_quant_f16(
+    cublas_handle: &CublasHandle,
+    w_qkvg: &DeviceBuf,
+    w_dtype: GgmlType,
+    x_f16: &DeviceBuf,
+    out_q: &mut DeviceBuf,
+    out_k: &mut DeviceBuf,
+    out_v: &mut DeviceBuf,
+    out_gate: &mut DeviceBuf,
+    scratch_f16: &mut DeviceBuf,
+    m: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    k_in: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let m_i = as_i32(m, "m")?;
+    let q_dim_i = as_i32(q_dim, "q_dim")?;
+    let kv_dim_i = as_i32(kv_dim, "kv_dim")?;
+    let k_in_i = as_i32(k_in, "k_in")?;
+    check(unsafe {
+        raw::baku2_linear_qkvg_quant_f16(
+            cublas_handle.raw(),
+            w_qkvg.as_ptr(),
+            w_dtype as i32,
+            x_f16.as_ptr() as *const u16,
+            out_q.as_mut_ptr() as *mut u16,
+            out_k.as_mut_ptr() as *mut u16,
+            out_v.as_mut_ptr() as *mut u16,
+            out_gate.as_mut_ptr() as *mut u16,
+            scratch_f16.as_mut_ptr() as *mut u16,
+            scratch_f16.bytes(),
+            m_i,
+            q_dim_i,
+            kv_dim_i,
+            k_in_i,
             stream.raw(),
         )
     })
