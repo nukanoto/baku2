@@ -262,11 +262,20 @@ fn alloc_bytes(elems: usize, elem_bytes: usize, what: &str) -> Result<DeviceBuf>
     DeviceBuf::alloc(bytes).with_context(|| format!("allocating {what} ({bytes} bytes)"))
 }
 
-fn scratch_bytes_for(cfg: &ModelConfig) -> usize {
-    // 64 MiB for the full 6656-wide 30B model, scaled down for tiny synthetic
-    // models, with a 4 MiB floor so tiled dequantization always fits.
-    let scaled = (64usize << 20).saturating_mul(cfg.n_embd.max(1)) / 6656;
-    let clamped = scaled.clamp(4 << 20, 64 << 20);
+fn scratch_bytes_for(cfg: &ModelConfig, ubatch: usize) -> usize {
+    // Repacked Q4_K/Q6_K prefill only needs Q8_K activation scratch:
+    //   M=256, K=19968 -> 5.9 MiB (16 MiB covers fallback tiles too)
+    //   M=512, K=19968 -> 11.7 MiB (24 MiB covers fallback tiles too)
+    //   M>512          -> 64 MiB
+    let cap_mib = if ubatch <= 256 {
+        16usize
+    } else if ubatch <= 512 {
+        24usize
+    } else {
+        64usize
+    };
+    let scaled = (cap_mib << 20).saturating_mul(cfg.n_embd.max(1)) / 6656;
+    let clamped = scaled.clamp(4 << 20, cap_mib << 20);
     // Round up to the next MiB.
     (clamped + (1 << 20) - 1) & !((1 << 20) - 1)
 }
@@ -679,7 +688,7 @@ impl MuseGlimmerModel {
         cublas.set_stream(&stream)?;
 
         let kv_cache = HybridKvCache::new_with_headroom(&cfg, ubatch_max)?;
-        let scratch = DeviceBuf::alloc(scratch_bytes_for(&cfg))
+        let scratch = DeviceBuf::alloc(scratch_bytes_for(&cfg, ubatch_max))
             .context("allocating FP16 dequant scratch")?;
 
         let x = alloc_u16(checked_elems(u, n_embd, "x")?, "x")?;

@@ -34,8 +34,8 @@ use crate::cuda_ffi::{
 use crate::gguf::{GgufFile, MetadataValue};
 use crate::types::GgmlType;
 
-const DEFAULT_INJECT_CAP: usize = 1024;
-const SCRATCH_BYTES: usize = 64 << 20;
+const DEFAULT_INJECT_CAP: usize = 256;
+const SCRATCH_BYTES: usize = 24 << 20;
 const QUANT_LINEAR_DTYPES: [GgmlType; 3] = [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0];
 
 #[cfg(has_cuda)]
@@ -1218,11 +1218,11 @@ impl DFlash2Drafter {
             .with_context(|| format!("allocating DFlash-2 scratch ({SCRATCH_BYTES} bytes)"))?;
 
         // Per-layer SWA context ring buffers (FP16, layout
-        // [ctx_capacity, n_head_kv, head_dim]). Extra 512-slot headroom lets
+        // [ctx_capacity, n_head_kv, head_dim]). Extra 256-slot headroom lets
         // small prefix rollbacks retain valid drafter context without
         // invalidating the ring.
         let ctx_capacity = if max_ctx > cfg.swa_window {
-            cfg.swa_window.saturating_add(512).min(max_ctx)
+            cfg.swa_window.saturating_add(256).min(max_ctx)
         } else {
             cfg.swa_window.min(max_ctx).max(1)
         };
