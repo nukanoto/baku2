@@ -300,6 +300,22 @@ int baku2_argmax_batch_f32(
     int32_t* out_idx_dev,
     void* stream);
 
+/**
+ * Batched top-k extraction over FP32 logits [n_rows, n_vocab].
+ * Writes the top `k` (1 <= k <= 64) entries per row in descending logit
+ * order (deterministic tie-break: smaller token index wins; NaNs ignored)
+ * into `out_ids_dev` [n_rows, k] and `out_vals_dev` [n_rows, k].
+ * CUDA-Graph safe (static device scratch, no runtime allocation).
+ */
+int baku2_topk_batch_f32(
+    const float* logits_f32,
+    int n_rows,
+    int n_vocab,
+    int k,
+    int32_t* out_ids_dev,
+    float* out_vals_dev,
+    void* stream);
+
 // --- Attention (kernels/attention.cu) ---
 
 // Causal GQA attention (supports both M=1 decode and M>1 prefill, SWA ring buffer and Global FP16/Q4_1).

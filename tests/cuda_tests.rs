@@ -8,7 +8,8 @@ use baku2::cuda_ffi::{
     argmax_batch_f32, argmax_f32, attention_f16, ffn_gate_up_swiglu_quant_f16,
     gate_sigmoid_mul_f16, linear_qkvg_quant_f16, linear_quant_f16, linear_quant_f32,
     logit_scale_softcap_f32, qk_norm_rope_kv_write_f16, repack_quant_bytes, repack_quant_weights,
-    residual_add_rms_norm_f16, rms_norm_f16, swiglu_f16, CublasHandle, CudaStream, DeviceBuf,
+    residual_add_rms_norm_f16, rms_norm_f16, swiglu_f16, topk_batch_f32, CublasHandle, CudaStream,
+    DeviceBuf,
 };
 use baku2::gguf::GgufFile;
 use baku2::model::{LayerWeights, MuseGlimmerModel};
@@ -2497,36 +2498,47 @@ fn test_dflash2_speculative_sampled_e2e() {
         "decode_speculative_step_sampled(temp=0) must match greedy decode"
     );
 
-    // Stochastic sampled speculative decoding (temp=0.8, top_p=0.95, top_k=16)
-    // across the SWA window boundary (swa_window=16).
-    let mut sampler = Sampler::new(SamplingParams {
-        temperature: 0.8,
-        top_p: 0.95,
-        top_k: 16,
-        seed: 42,
-    });
-    model.reset_cache().unwrap();
-    let logits = model.prefill(&prompt).unwrap();
-    let first_s = sampler.sample(&logits);
-    let mut generated = vec![first_s];
-    let mut anchor = first_s;
-    let mut pos0 = n_prefill;
-    while generated.len() < target_gen_len {
-        let step = model
-            .decode_speculative_step_sampled(anchor, pos0, 4, &mut sampler)
-            .unwrap();
-        assert!(!step.tokens.is_empty());
-        assert_eq!(step.tokens.len(), step.n_accepted + 1);
-        assert!(step.n_accepted <= step.n_drafted && step.n_drafted <= 4);
-        for &tok in &step.tokens {
-            assert!((tok as usize) < cfg.n_vocab);
+    // Stochastic sampled speculative decoding (temp=0.8, top_p=0.95) across
+    // the SWA window boundary (swa_window=16), covering both the GPU top-k
+    // fast path (top_k=16) and the full-logits fallback (top_k=0).
+    for &(top_k, label) in &[(16usize, "GPU top-k fast path (top_k=16)"), (0usize, "full-logits fallback (top_k=0)")] {
+        let mut sampler = Sampler::new(SamplingParams {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k,
+            seed: 42,
+        });
+        model.reset_cache().unwrap();
+        let logits = model.prefill(&prompt).unwrap();
+        let first_s = sampler.sample(&logits);
+        let mut generated = vec![first_s];
+        let mut anchor = first_s;
+        let mut pos0 = n_prefill;
+        let mut saw_drafts = false;
+        while generated.len() < target_gen_len {
+            let step = model
+                .decode_speculative_step_sampled(anchor, pos0, 4, &mut sampler)
+                .unwrap_or_else(|e| panic!("{label}: sampled spec step at pos0={pos0}: {e:#}"));
+            assert!(!step.tokens.is_empty());
+            assert_eq!(step.tokens.len(), step.n_accepted + 1);
+            assert!(step.n_accepted <= step.n_drafted && step.n_drafted <= 4);
+            if step.n_drafted > 0 {
+                saw_drafts = true;
+            }
+            for &tok in &step.tokens {
+                assert!((tok as usize) < cfg.n_vocab);
+            }
+            generated.extend_from_slice(&step.tokens);
+            anchor = *step.tokens.last().unwrap();
+            pos0 += step.n_accepted + 1;
         }
-        generated.extend_from_slice(&step.tokens);
-        anchor = *step.tokens.last().unwrap();
-        pos0 += step.n_accepted + 1;
+        assert!(generated.len() >= target_gen_len);
+        assert!(
+            pos0 > cfg.swa_window,
+            "{label}: expected to cross swa_window boundary"
+        );
+        assert!(saw_drafts, "{label}: expected probabilistic drafter output");
     }
-    assert!(generated.len() >= target_gen_len);
-    assert!(pos0 > cfg.swa_window);
 }
 
 #[test]
@@ -2600,6 +2612,177 @@ fn test_ram_kv_cache_multi_session_roundtrip() {
             1e-2,
             &format!("RAM-cache restored Session B vs fresh (drafter={with_drafter})"),
         );
+    }
+}
+
+#[test]
+fn test_topk_batch_f32() {
+    let _g = gpu_guard();
+    let stream = CudaStream::new().unwrap();
+    let n_vocab = 202_048usize;
+
+    for &n_rows in &[1usize, 8, 16] {
+        let mut host = vec![0f32; n_rows * n_vocab];
+        for r in 0..n_rows {
+            let base = r * n_vocab;
+            for i in 0..n_vocab {
+                host[base + i] = -1.0
+                    - (((i.wrapping_mul(2_654_435_761) + r * 131) & 1023) as f32) / 1024.0;
+            }
+            match r % 6 {
+                0 => {
+                    // Consecutive top-64 block crossing a block/sort boundary
+                    // (adversarial for block splitting).
+                    let start = 2000 + r * 2;
+                    for j in 0..64usize {
+                        host[base + start + j] = 10.0 + (j as f32) * 0.01;
+                    }
+                }
+                1 => {
+                    // Ties: many equal top values, lower token id must win.
+                    for t in 0..120usize {
+                        let idx = (r * 7919 + 17 + t * 127) % n_vocab;
+                        host[base + idx] = if t % 3 == 0 { 8.0 } else { 6.0 };
+                    }
+                }
+                2 => {
+                    // NaNs are ignored (including at very high values).
+                    for t in 0..96usize {
+                        let idx = (r * 104_729 + 13 + t * 991) % n_vocab;
+                        host[base + idx] = f32::NAN;
+                    }
+                    for j in 0..64usize {
+                        let idx = (n_vocab - 200 + j * 3) % n_vocab;
+                        host[base + idx] = 4.5 + (j as f32) * 0.02;
+                    }
+                    host[base] = f32::NAN;
+                    host[base + n_vocab - 1] = f32::NAN;
+                }
+                3 => {
+                    // Block boundary and descending consecutive run.
+                    for j in 0..64usize {
+                        host[base + j] = 20.0 - (j as f32) * 0.05;
+                    }
+                    for &idx in &[2047usize, 2048, 4095, 4096, 2049] {
+                        host[base + idx] = 15.0 + ((idx % 7) as f32);
+                    }
+                }
+                4 => {
+                    // All-negative logits with a few less-negative winners.
+                    for idx in base..base + n_vocab {
+                        host[idx] = -100.0 - host[idx].abs();
+                    }
+                    for j in 0..64usize {
+                        let idx = (r * 3571 + 99 + j * 2039) % n_vocab;
+                        host[base + idx] = -0.01 - (j as f32) * 0.0001;
+                    }
+                }
+                _ => {
+                    // Mixed ties plus NaNs.
+                    for t in 0..80usize {
+                        let idx = (r * 65537 + 5 + t * 313) % n_vocab;
+                        host[base + idx] = if t % 2 == 0 { 7.25 } else { f32::NAN };
+                    }
+                    for j in 0..16usize {
+                        let idx = (r * 997 + 50_000 + j * 4099) % n_vocab;
+                        host[base + idx] = 9.0;
+                    }
+                }
+            }
+        }
+        let logits_dev = DeviceBuf::from_slice(&bytes_f32(&host)).unwrap();
+
+        for &k in &[16usize, 64] {
+            // CPU reference: finite top-k sorted descending, ties by lower id.
+            let mut expected: Vec<Vec<(f32, i32)>> = Vec::with_capacity(n_rows);
+            for r in 0..n_rows {
+                let base = r * n_vocab;
+                let mut cand: Vec<(f32, i32)> = host[base..base + n_vocab]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &v)| {
+                        if v.is_nan() {
+                            None
+                        } else {
+                            Some((v, i as i32))
+                        }
+                    })
+                    .collect();
+                assert!(cand.len() >= k);
+                cand.select_nth_unstable_by(k - 1, |a, b| {
+                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                });
+                cand.truncate(k);
+                cand.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                expected.push(cand);
+            }
+
+            let mut ids_dev = DeviceBuf::alloc(n_rows * k * 4).unwrap();
+            let mut vals_dev = DeviceBuf::alloc(n_rows * k * 4).unwrap();
+            topk_batch_f32(
+                &logits_dev,
+                n_rows,
+                n_vocab,
+                k,
+                &mut ids_dev,
+                &mut vals_dev,
+                &stream,
+            )
+            .unwrap();
+            let ids_bytes = read_bytes(&ids_dev, &stream, n_rows * k * 4);
+            let vals_bytes = read_bytes(&vals_dev, &stream, n_rows * k * 4);
+            for r in 0..n_rows {
+                for j in 0..k {
+                    let off = (r * k + j) * 4;
+                    let got_id = i32::from_ne_bytes([
+                        ids_bytes[off],
+                        ids_bytes[off + 1],
+                        ids_bytes[off + 2],
+                        ids_bytes[off + 3],
+                    ]);
+                    let got_val = f32::from_ne_bytes([
+                        vals_bytes[off],
+                        vals_bytes[off + 1],
+                        vals_bytes[off + 2],
+                        vals_bytes[off + 3],
+                    ]);
+                    let (exp_val, exp_id) = expected[r][j];
+                    assert_eq!(
+                        got_id, exp_id,
+                        "topk_batch_f32 id mismatch n_rows={n_rows} k={k} row={r} rank={j}"
+                    );
+                    assert_eq!(
+                        got_val.to_bits(),
+                        exp_val.to_bits(),
+                        "topk_batch_f32 val mismatch n_rows={n_rows} k={k} row={r} rank={j}"
+                    );
+                }
+            }
+
+            // Microbenchmark (us/call, async launches followed by one sync).
+            let iters = 50usize;
+            stream.sync().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                topk_batch_f32(
+                    &logits_dev,
+                    n_rows,
+                    n_vocab,
+                    k,
+                    &mut ids_dev,
+                    &mut vals_dev,
+                    &stream,
+                )
+                .unwrap();
+            }
+            stream.sync().unwrap();
+            let us_per_call = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!(
+                "topk_batch_f32 n_rows={} k={} n_vocab={}: {:.2} us/call",
+                n_rows, k, n_vocab, us_per_call
+            );
+            assert!(us_per_call.is_finite() && us_per_call > 0.0);
+        }
     }
 }
 

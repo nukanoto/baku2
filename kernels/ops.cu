@@ -1372,3 +1372,281 @@ int baku2_argmax_f32(
 }
 
 }  // extern "C"
+
+
+// ===========================================================================
+// Batched GPU top-k over logits[n_rows, n_vocab] -> out_ids/out_vals[n_rows, k]
+// ---------------------------------------------------------------------------
+// Two-stage algorithm using static device-global scratch (CUDA-Graph safe,
+// no runtime allocation):
+//   Stage 1: each block scans one vocab slice, maintains an exact streaming
+//            top-k via a shared-memory threshold + 512-element bitonic merge.
+//   Stage 2: one block per row merges all block top-k lists with the same
+//            threshold + bitonic merge and writes the final sorted top-k.
+// Ordering: descending logit value; ties broken by smaller token index.
+// NaN logits are ignored. Missing slots (all-NaN / k > valid entries) are
+// emitted as (-FLT_MAX, -1).
+// ===========================================================================
+
+namespace {
+
+constexpr int kTopkMaxRows = 16;
+constexpr int kTopkMaxBlocks = 64;
+constexpr int kTopkMaxK = 64;
+constexpr int kTopkBlockThreads = 256;
+constexpr int kTopkSortN = 512;
+constexpr int kTopkCompactThreshold = 192;
+constexpr int kTopkIdxSentinel = 2147483647;
+constexpr float kTopkMissingVal = -3.402823466e+38F;
+
+// Static device scratch: 16 * 64 * 64 * 4B * 2 = 512 KiB.
+__device__ float g_topk_vals[kTopkMaxRows * kTopkMaxBlocks * kTopkMaxK];
+__device__ int32_t g_topk_ids[kTopkMaxRows * kTopkMaxBlocks * kTopkMaxK];
+
+__device__ __forceinline__ bool topk_better(
+    float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+// Shared-memory bitonic sort of kTopkSortN (val, idx) pairs in descending
+// "better-first" order. All 256 threads participate in every stage.
+__device__ __forceinline__ void topk_bitonic_sort_desc(
+    float* vals, int32_t* ids, int tid) {
+#pragma unroll
+    for (int size = 2; size <= kTopkSortN; size <<= 1) {
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int low_mask = stride - 1;
+            const int i = ((tid & ~low_mask) << 1) | (tid & low_mask);
+            const int j = i | stride;
+            const float va = vals[i];
+            const float vb = vals[j];
+            const int ia = ids[i];
+            const int ib = ids[j];
+            const bool i_better = topk_better(va, ia, vb, ib);
+            const bool want_i_better = ((i & size) == 0);
+            if (i_better != want_i_better) {
+                vals[i] = vb;
+                ids[i] = ib;
+                vals[j] = va;
+                ids[j] = ia;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__device__ __forceinline__ void topk_pad_512(
+    float* vals, int32_t* ids, int start, int tid) {
+    for (int s = start + tid; s < kTopkSortN; s += kTopkBlockThreads) {
+        vals[s] = -INFINITY;
+        ids[s] = kTopkIdxSentinel;
+    }
+}
+
+__global__ void baku2_topk_stage1_kernel(
+    const float* __restrict__ logits,
+    int n_vocab,
+    int elems_per_block,
+    int k) {
+    __shared__ float s_val[kTopkSortN];
+    __shared__ int32_t s_idx[kTopkSortN];
+    __shared__ int s_append;
+    __shared__ float s_thresh_val;
+    __shared__ int s_thresh_idx;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int block = static_cast<int>(blockIdx.x);
+    const float* row_logits =
+        logits + static_cast<size_t>(row) * static_cast<size_t>(n_vocab);
+    const int block_start = block * elems_per_block;
+    int block_end = block_start + elems_per_block;
+    if (block_end > n_vocab) block_end = n_vocab;
+    const int len = (block_end > block_start) ? (block_end - block_start) : 0;
+
+    // Kickoff: load first up to 512 elements into shared sort buffer.
+    for (int slot = tid; slot < kTopkSortN; slot += kTopkBlockThreads) {
+        float v = -INFINITY;
+        int idx = kTopkIdxSentinel;
+        if (slot < len) {
+            v = row_logits[block_start + slot];
+            if (v == v) {
+                idx = block_start + slot;
+            } else {
+                v = -INFINITY;
+            }
+        }
+        s_val[slot] = v;
+        s_idx[slot] = static_cast<int32_t>(idx);
+    }
+    __syncthreads();
+    topk_bitonic_sort_desc(s_val, s_idx, tid);
+    if (tid == 0) {
+        s_thresh_val = s_val[k - 1];
+        s_thresh_idx = s_idx[k - 1];
+        s_append = 0;
+    }
+    __syncthreads();
+
+    for (int pos0 = kTopkSortN; pos0 < len; pos0 += kTopkBlockThreads) {
+        const int off = pos0 + tid;
+        if (off < len) {
+            const float v = row_logits[block_start + off];
+            const int idx = block_start + off;
+            if (v == v && topk_better(v, idx, s_thresh_val, s_thresh_idx)) {
+                const int a = atomicAdd(&s_append, 1);
+                s_val[k + a] = v;
+                s_idx[k + a] = static_cast<int32_t>(idx);
+            }
+        }
+        __syncthreads();
+        const int appended = s_append;
+        if (appended >= kTopkCompactThreshold ||
+            (pos0 + kTopkBlockThreads >= len && appended > 0)) {
+            topk_pad_512(s_val, s_idx, k + appended, tid);
+            __syncthreads();
+            topk_bitonic_sort_desc(s_val, s_idx, tid);
+            if (tid == 0) {
+                s_thresh_val = s_val[k - 1];
+                s_thresh_idx = s_idx[k - 1];
+                s_append = 0;
+            }
+            __syncthreads();
+        }
+    }
+
+    const int row_base = row * (kTopkMaxBlocks * kTopkMaxK);
+    const int out_base = row_base + block * k;
+    if (tid < k) {
+        g_topk_vals[out_base + tid] = s_val[tid];
+        g_topk_ids[out_base + tid] = s_idx[tid];
+    }
+}
+
+__global__ void baku2_topk_stage2_kernel(
+    int n_blocks_per_row,
+    int k,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_vals) {
+    __shared__ float s_val[kTopkSortN];
+    __shared__ int32_t s_idx[kTopkSortN];
+    __shared__ int s_append;
+    __shared__ float s_thresh_val;
+    __shared__ int s_thresh_idx;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int row = static_cast<int>(blockIdx.x);
+    const int total = n_blocks_per_row * k;
+    const int row_base = row * (kTopkMaxBlocks * kTopkMaxK);
+
+    for (int slot = tid; slot < kTopkSortN; slot += kTopkBlockThreads) {
+        if (slot < total) {
+            s_val[slot] = g_topk_vals[row_base + slot];
+            s_idx[slot] = g_topk_ids[row_base + slot];
+        } else {
+            s_val[slot] = -INFINITY;
+            s_idx[slot] = kTopkIdxSentinel;
+        }
+    }
+    __syncthreads();
+    topk_bitonic_sort_desc(s_val, s_idx, tid);
+    if (tid == 0) {
+        s_thresh_val = s_val[k - 1];
+        s_thresh_idx = s_idx[k - 1];
+        s_append = 0;
+    }
+    __syncthreads();
+
+    for (int pos0 = kTopkSortN; pos0 < total; pos0 += kTopkBlockThreads) {
+        const int off = pos0 + tid;
+        if (off < total) {
+            const float v = g_topk_vals[row_base + off];
+            const int idx = g_topk_ids[row_base + off];
+            if (idx != kTopkIdxSentinel &&
+                topk_better(v, idx, s_thresh_val, s_thresh_idx)) {
+                const int a = atomicAdd(&s_append, 1);
+                s_val[k + a] = v;
+                s_idx[k + a] = static_cast<int32_t>(idx);
+            }
+        }
+        __syncthreads();
+        const int appended = s_append;
+        if (appended >= kTopkCompactThreshold ||
+            (pos0 + kTopkBlockThreads >= total && appended > 0)) {
+            topk_pad_512(s_val, s_idx, k + appended, tid);
+            __syncthreads();
+            topk_bitonic_sort_desc(s_val, s_idx, tid);
+            if (tid == 0) {
+                s_thresh_val = s_val[k - 1];
+                s_thresh_idx = s_idx[k - 1];
+                s_append = 0;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < k) {
+        const int idx = s_idx[tid];
+        if (idx == kTopkIdxSentinel) {
+            out_ids[row * k + tid] = -1;
+            out_vals[row * k + tid] = kTopkMissingVal;
+        } else {
+            out_ids[row * k + tid] = static_cast<int32_t>(idx);
+            out_vals[row * k + tid] = s_val[tid];
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+int baku2_topk_batch_f32(
+    const float* logits_f32,
+    int n_rows,
+    int n_vocab,
+    int k,
+    int32_t* out_ids_dev,
+    float* out_vals_dev,
+    void* stream) {
+    if (n_rows <= 0 || n_vocab <= 0 || k <= 0 || k > kTopkMaxK) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (logits_f32 == nullptr || out_ids_dev == nullptr || out_vals_dev == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    int n_blocks = (n_vocab + 2047) / 2048;
+    if (n_blocks < 1) n_blocks = 1;
+    if (n_blocks > kTopkMaxBlocks) n_blocks = kTopkMaxBlocks;
+    int elems_per_block = (n_vocab + n_blocks - 1) / n_blocks;
+    if (elems_per_block < 1) elems_per_block = 1;
+
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    for (int row_start = 0; row_start < n_rows; row_start += kTopkMaxRows) {
+        const int rows = (n_rows - row_start < kTopkMaxRows)
+                             ? (n_rows - row_start)
+                             : kTopkMaxRows;
+        const float* chunk_logits =
+            logits_f32 + static_cast<size_t>(row_start) * static_cast<size_t>(n_vocab);
+        const dim3 grid1(
+            static_cast<unsigned>(n_blocks), static_cast<unsigned>(rows));
+        baku2_topk_stage1_kernel<<<grid1, kTopkBlockThreads, 0, s>>>(
+            chunk_logits, n_vocab, elems_per_block, k);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
+
+        const dim3 grid2(static_cast<unsigned>(rows));
+        baku2_topk_stage2_kernel<<<grid2, kTopkBlockThreads, 0, s>>>(
+            n_blocks,
+            k,
+            out_ids_dev + static_cast<size_t>(row_start) * static_cast<size_t>(k),
+            out_vals_dev + static_cast<size_t>(row_start) * static_cast<size_t>(k));
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+    return 0;
+}
+
+}  // extern "C"

@@ -23,9 +23,9 @@
 
 use std::collections::HashSet;
 use std::os::raw::c_void;
-use std::ptr::null_mut;
 
 use anyhow::{bail, ensure, Context, Result};
+use rand::Rng;
 
 use crate::cuda_ffi::{
     self, ffn_gate_up_swiglu_quant_f16, logit_scale_softcap_f32, rms_norm_f16, CublasHandle,
@@ -983,6 +983,8 @@ pub struct DFlash2Drafter {
     logits: DeviceBuf,
     lattice_workspace: DeviceBuf,
     lattice_out_tokens: DeviceBuf,
+    lattice_out_candidates: DeviceBuf,
+    lattice_out_scores: DeviceBuf,
 
     // Per-n_block CUDA Graphs (indexed by n_block; 0/1 unused).
     draft_graphs: Vec<CudaGraph>,
@@ -994,6 +996,8 @@ pub struct DFlash2Drafter {
     stage_positions: Vec<i32>,
     stage_p_min: [f32; 1],
     stage_out: Vec<i32>,
+    stage_cand_ids: Vec<i32>,
+    stage_scores: Vec<f32>,
     inject_pos_host: Vec<i32>,
 }
 
@@ -1288,6 +1292,16 @@ impl DFlash2Drafter {
             .with_context(|| format!("allocating DFlash-2 lattice workspace ({ws_bytes} bytes)"))?;
         let lattice_out_tokens =
             alloc_i32(bt.saturating_sub(1), "DFlash-2 lattice out tokens")?;
+        let max_m_draft = bt.saturating_sub(1).max(1);
+        let cand_elems = max_m_draft
+            .checked_mul(cfg.selector_top_k)
+            .ok_or_else(|| anyhow::anyhow!("DFlash-2 lattice candidate count overflow"))?;
+        let score_elems = cand_elems
+            .checked_mul(cfg.selector_top_k)
+            .ok_or_else(|| anyhow::anyhow!("DFlash-2 lattice score count overflow"))?;
+        let lattice_out_candidates =
+            alloc_i32(cand_elems, "DFlash-2 lattice out candidates")?;
+        let lattice_out_scores = alloc_f32(score_elems, "DFlash-2 lattice out scores")?;
 
         Ok(Self {
             cfg,
@@ -1336,12 +1350,16 @@ impl DFlash2Drafter {
             logits,
             lattice_workspace,
             lattice_out_tokens,
+            lattice_out_candidates,
+            lattice_out_scores,
             draft_graphs: (0..=bt).map(|_| CudaGraph::new()).collect(),
             use_cuda_graph: true,
             stage_tokens: vec![0i32; bt],
             stage_positions: vec![0i32; bt],
             stage_p_min: [0.0f32; 1],
             stage_out: vec![0i32; bt],
+            stage_cand_ids: vec![0i32; cand_elems],
+            stage_scores: vec![0.0f32; score_elems],
             inject_pos_host: vec![0i32; inject_cap],
         })
     }
@@ -1647,26 +1665,26 @@ impl DFlash2Drafter {
         self.draft_tokens_with_pmin(anchor_token, pos0, n_draft, 0.0)
     }
 
-    /// Draft up to `n_draft` tokens with optional `p_min` confidence
-    /// truncation. Returns 0..=n_draft_eff tokens (empty if the first token's
-    /// softmax confidence is below `p_min`).
-    pub fn draft_tokens_with_pmin(
+    /// Upload block inputs, run (or capture) the shared draft graph, and
+    /// return `(cfg, m_draft, n_block)`. Returns `m_draft = 0` for empty
+    /// requests without touching the stream.
+    fn run_draft_block(
         &mut self,
         anchor_token: u32,
         pos0: usize,
         n_draft: usize,
-        p_min: f32,
-    ) -> Result<Vec<u32>> {
+        gpu_p_min: f32,
+    ) -> Result<(DFlash2Config, usize, usize)> {
         let cfg = self.cfg.clone();
         let max_draft_block = cfg.max_draft_tokens();
         let mut n_draft_eff = n_draft.min(max_draft_block);
         if pos0 >= self.max_ctx || n_draft_eff == 0 {
-            return Ok(Vec::new());
+            return Ok((cfg, 0, 0));
         }
         let room = self.max_ctx - pos0 - 1;
         n_draft_eff = n_draft_eff.min(room);
         if n_draft_eff == 0 {
-            return Ok(Vec::new());
+            return Ok((cfg, 0, 0));
         }
         let n_block = n_draft_eff + 1;
         let m_draft = n_draft_eff;
@@ -1690,7 +1708,7 @@ impl DFlash2Drafter {
             self.stage_tokens[i] = cfg.mask_token_id as i32;
             self.stage_positions[i] = pos0_i + i as i32;
         }
-        self.stage_p_min[0] = p_min;
+        self.stage_p_min[0] = gpu_p_min;
         let stream_raw = self.stream.raw();
         self.d_tokens.copy_from_host_on(
             bytemuck::cast_slice(&self.stage_tokens[..n_block]),
@@ -1722,6 +1740,24 @@ impl DFlash2Drafter {
         } else {
             self.launch_draft_compute(&cfg, n_block, m_draft)?;
         }
+        Ok((cfg, m_draft, n_block))
+    }
+
+    /// Draft up to `n_draft` tokens with optional `p_min` confidence
+    /// truncation. Returns 0..=n_draft_eff tokens (empty if the first token's
+    /// softmax confidence is below `p_min`).
+    pub fn draft_tokens_with_pmin(
+        &mut self,
+        anchor_token: u32,
+        pos0: usize,
+        n_draft: usize,
+        p_min: f32,
+    ) -> Result<Vec<u32>> {
+        let (cfg, m_draft, _n_block) =
+            self.run_draft_block(anchor_token, pos0, n_draft, p_min)?;
+        if m_draft == 0 {
+            return Ok(Vec::new());
+        }
 
         // Single end-of-step D2H + sync: read m_draft output token ids.
         let out_count = m_draft;
@@ -1742,6 +1778,135 @@ impl DFlash2Drafter {
             out.push(v as u32);
         }
         Ok(out)
+    }
+
+    /// Probabilistic DFlash-2 lattice drafting.
+    ///
+    /// Runs the same captured draft graph as [`Self::draft_tokens_with_pmin`]
+    /// (with the GPU greedy walk disabled), copies back only the selector
+    /// lattice candidates/scores for `m_draft <= block_size - 1` rows, and
+    /// performs temperature-scaled probabilistic lattice sampling on the CPU.
+    /// Returns `(drafts, draft_q)` where each `draft_q[r]` is the normalized
+    /// proposal distribution over `(token_id, probability)` at position `r`.
+    pub fn draft_tokens_probabilistic(
+        &mut self,
+        anchor_token: u32,
+        pos0: usize,
+        n_draft: usize,
+        p_min: f32,
+        temperature: f32,
+        rng: &mut impl Rng,
+    ) -> Result<(Vec<u32>, Vec<Vec<(u32, f32)>>)> {
+        ensure!(
+            temperature > 0.0 && temperature.is_finite(),
+            "DFlash-2 probabilistic drafting requires finite temperature > 0, got {temperature}"
+        );
+        let (cfg, m_draft, _n_block) =
+            self.run_draft_block(anchor_token, pos0, n_draft, 0.0)?;
+        if m_draft == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let top_k = cfg.selector_top_k;
+        let n_cand = m_draft
+            .checked_mul(top_k)
+            .ok_or_else(|| anyhow::anyhow!("DFlash-2 candidate count overflow"))?;
+        let n_scores = n_cand
+            .checked_mul(top_k)
+            .ok_or_else(|| anyhow::anyhow!("DFlash-2 score count overflow"))?;
+        ensure!(
+            n_cand <= self.stage_cand_ids.len() && n_scores <= self.stage_scores.len(),
+            "DFlash-2 lattice staging too small: need cand={n_cand} scores={n_scores}"
+        );
+
+        // Copy only cand_ids [m_draft, top_k] and scores [m_draft, top_k, top_k].
+        let stream_raw = self.stream.raw();
+        {
+            let cand_bytes: &mut [u8] =
+                bytemuck::cast_slice_mut(&mut self.stage_cand_ids[..n_cand]);
+            self.lattice_out_candidates
+                .copy_to_host_on(cand_bytes, stream_raw)?;
+            let score_bytes: &mut [u8] =
+                bytemuck::cast_slice_mut(&mut self.stage_scores[..n_scores]);
+            self.lattice_out_scores
+                .copy_to_host_on(score_bytes, stream_raw)?;
+        }
+        self.stream.sync()?;
+
+        let inv_temp = 1.0f64 / temperature as f64;
+        let p_min_f = p_min as f64;
+        let mut pred = 0usize;
+        let mut drafts = Vec::with_capacity(m_draft);
+        let mut draft_q = Vec::with_capacity(m_draft);
+        let mut probs = vec![0.0f64; top_k];
+        let mut order: Vec<usize> = (0..top_k).collect();
+
+        for r in 0..m_draft {
+            let row_cands = &self.stage_cand_ids[r * top_k..(r + 1) * top_k];
+            let score_base = (r * top_k + pred) * top_k;
+            let row_scores = &self.stage_scores[score_base..score_base + top_k];
+
+            let mut best_k = 0usize;
+            let mut best_v = row_scores[0];
+            for k in 1..top_k {
+                let v = row_scores[k];
+                if v > best_v {
+                    best_v = v;
+                    best_k = k;
+                }
+            }
+            let mut sum = 0.0f64;
+            for k in 0..top_k {
+                let diff = (row_scores[k] as f64 - best_v as f64) * inv_temp;
+                let p = if diff.is_finite() { diff.exp() } else { 0.0 };
+                probs[k] = p;
+                sum += p;
+            }
+            if !(sum > 0.0) || !sum.is_finite() {
+                probs.fill(0.0);
+                probs[best_k] = 1.0;
+                sum = 1.0;
+            }
+            if p_min > 0.0 && (1.0 / sum) < p_min_f {
+                break;
+            }
+            for p in probs.iter_mut() {
+                *p /= sum;
+            }
+
+            // Deterministic ordering by candidate token id for seed stability.
+            for (idx, slot) in order.iter_mut().enumerate() {
+                *slot = idx;
+            }
+            order.sort_by_key(|&k| row_cands[k]);
+            let u = rng.gen::<f64>();
+            let mut acc = 0.0f64;
+            let mut chosen = *order.last().unwrap();
+            for &k in &order {
+                acc += probs[k];
+                if u < acc {
+                    chosen = k;
+                    break;
+                }
+            }
+            pred = chosen;
+            let chosen_id = row_cands[pred];
+            ensure!(
+                chosen_id >= 0 && (chosen_id as usize) < cfg.n_vocab,
+                "DFlash-2 lattice produced out-of-range token id {chosen_id}"
+            );
+            drafts.push(chosen_id as u32);
+            let mut q_row = Vec::with_capacity(top_k);
+            for k in 0..top_k {
+                let cid = row_cands[k];
+                ensure!(
+                    cid >= 0 && (cid as usize) < cfg.n_vocab,
+                    "DFlash-2 lattice produced out-of-range candidate id {cid}"
+                );
+                q_row.push((cid as u32, probs[k] as f32));
+            }
+            draft_q.push(q_row);
+        }
+        Ok((drafts, draft_q))
     }
 
     /// Launch the full draft kernel sequence for one block size. Restores the
@@ -2156,8 +2321,8 @@ impl DFlash2Drafter {
                 self.lattice_workspace.as_mut_ptr(),
                 self.lattice_workspace.bytes(),
                 self.lattice_out_tokens.as_mut_ptr() as *mut i32,
-                null_mut(),
-                null_mut(),
+                self.lattice_out_candidates.as_mut_ptr() as *mut i32,
+                self.lattice_out_scores.as_mut_ptr() as *mut f32,
                 as_i32(m_draft, "m_draft")?,
                 as_i32(n_embd, "n_embd")?,
                 as_i32(cfg.n_vocab, "n_vocab")?,

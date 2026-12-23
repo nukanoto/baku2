@@ -1,13 +1,15 @@
 //! Muse Glimmer 1.5 model loader and forward-pass orchestrator.
 
 use anyhow::{bail, ensure, Context, Result};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 use crate::cuda_ffi::{
     argmax_batch_f32, argmax_f32, attention_f16, copy_d2d, embed_lookup_q8_0,
     ffn_gate_up_swiglu_quant_f16, gate_sigmoid_mul_f16, linear_qkvg_quant_f16,
     linear_quant_f16, linear_quant_f32, logit_scale_softcap_f32, qk_norm_rope_kv_write_f16,
     repack_quant_bytes, repack_quant_weights, residual_add_rms_norm_f16, rms_norm_f16,
-    CublasHandle, CudaGraph, CudaStream, DeviceBuf,
+    topk_batch_f32, CublasHandle, CudaGraph, CudaStream, DeviceBuf,
 };
 use crate::dflash2::{DFlash2Drafter, DFlashKvSnapshot};
 use crate::gguf::GgufFile;
@@ -23,6 +25,9 @@ pub const MAX_UBATCH: usize = 2048;
 /// Default maximum number of tokens verified in one speculative forward batch
 /// (`n_draft + 1`). Larger drafter `block_size` values grow this lazily.
 pub const MAX_VERIFY_TOKENS: usize = 16;
+
+/// Maximum GPU top-k width used by sampled speculative verification.
+pub const VERIFY_TOPK_MAX: usize = 64;
 
 /// Result of one DFlash-2 speculative decoding step.
 #[derive(Debug, Clone)]
@@ -69,6 +74,15 @@ struct DFlashState {
     verify_logits_host: Vec<f32>,
     /// Reusable batched argmax token ids (I32 `[verify_rows]`).
     verify_argmax_ids: DeviceBuf,
+    /// Reusable GPU top-k ids/vals (I32/F32 `[verify_rows, 64]`).
+    verify_topk_ids: DeviceBuf,
+    verify_topk_vals: DeviceBuf,
+    /// Persistent host staging for GPU top-k verification.
+    verify_topk_ids_host: Vec<i32>,
+    verify_topk_vals_host: Vec<f32>,
+    /// Speculative rejection-sampling RNG (reseeded when sampler seed changes).
+    spec_rng: StdRng,
+    spec_rng_seed: Option<u64>,
     /// True when feature injection was enqueued on the drafter stream and the
     /// drafter stream has not yet been synchronized since.
     pending_feature_inject: bool,
@@ -76,12 +90,198 @@ struct DFlashState {
 
 impl DFlashState {
     fn vram_bytes(&self) -> usize {
-        let mut total = self.verify_logits.bytes() + self.verify_argmax_ids.bytes();
+        let mut total = self.verify_logits.bytes()
+            + self.verify_argmax_ids.bytes()
+            + self.verify_topk_ids.bytes()
+            + self.verify_topk_vals.bytes();
         for f in &self.features {
             total += f.bytes();
         }
         total
     }
+}
+
+/// Build the normalized target distribution `(token_id, probability)` from
+/// raw candidate logits using the exact same temperature-scale, top-k,
+/// tie-breaking and top-p nucleus truncation as [`crate::sampler::Sampler`].
+fn verify_distribution_from_candidates(
+    candidates: &mut Vec<(u32, f32)>,
+    top_k: usize,
+    temperature: f32,
+    top_p: f32,
+    out: &mut Vec<(u32, f64)>,
+) {
+    out.clear();
+    candidates.retain(|&(_, v)| !v.is_nan());
+    if candidates.is_empty() {
+        return;
+    }
+    if top_k > 0 && top_k < candidates.len() {
+        candidates.select_nth_unstable_by(top_k - 1, |a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
+        candidates.truncate(top_k);
+    }
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let max_logit = candidates[0].1;
+    let inv_temp = 1.0f64 / temperature as f64;
+    let mut probs: Vec<f64> = candidates
+        .iter()
+        .map(|&(_, v)| {
+            let diff = (v as f64 - max_logit as f64) * inv_temp;
+            if diff.is_finite() {
+                diff.exp()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let total: f64 = probs.iter().sum();
+    if !(total > 0.0) || !total.is_finite() {
+        out.push((candidates[0].0, 1.0));
+        return;
+    }
+    for p in &mut probs {
+        *p /= total;
+    }
+
+    let keep = if top_p > 0.0 && top_p < 1.0 {
+        let mut cum = 0.0f64;
+        let mut keep = 0usize;
+        for &p in &probs {
+            cum += p;
+            keep += 1;
+            if cum >= top_p as f64 {
+                break;
+            }
+        }
+        keep.max(1)
+    } else if top_p <= 0.0 {
+        1
+    } else {
+        probs.len()
+    };
+    let kept_total: f64 = probs[..keep].iter().sum();
+    if !(kept_total > 0.0) || !kept_total.is_finite() {
+        out.push((candidates[0].0, 1.0));
+        return;
+    }
+    for i in 0..keep {
+        out.push((candidates[i].0, probs[i] / kept_total));
+    }
+}
+
+fn sample_token_from_dist(dist: &[(u32, f64)], rng: &mut impl Rng) -> u32 {
+    if dist.is_empty() {
+        return 0;
+    }
+    let u = rng.gen::<f64>();
+    let mut acc = 0.0f64;
+    for &(id, p) in dist {
+        acc += p;
+        if u < acc {
+            return id;
+        }
+    }
+    dist[dist.len() - 1].0
+}
+
+fn reject_resample_from_dist(
+    p: &[(u32, f64)],
+    q: &[(u32, f32)],
+    rng: &mut impl Rng,
+) -> u32 {
+    let mut residual: Vec<(u32, f64)> = Vec::with_capacity(p.len());
+    let mut r_sum = 0.0f64;
+    for &(id, p_id) in p {
+        let q_id = q
+            .iter()
+            .find(|&&(qid, _)| qid == id)
+            .map(|&(_, pr)| pr as f64)
+            .unwrap_or(0.0);
+        let r = (p_id - q_id).max(0.0);
+        if r > 0.0 {
+            residual.push((id, r));
+            r_sum += r;
+        }
+    }
+    if r_sum > 0.0 && r_sum.is_finite() {
+        let u = rng.gen::<f64>() * r_sum;
+        let mut acc = 0.0f64;
+        for &(id, r) in &residual {
+            acc += r;
+            if u < acc {
+                return id;
+            }
+        }
+        residual[residual.len() - 1].0
+    } else {
+        sample_token_from_dist(p, rng)
+    }
+}
+
+/// Exact Leviathan rejection sampling over a single verify batch, given a
+/// per-row candidate provider (`fill_row`). Returns `(emitted, n_accepted)`.
+fn sample_verify_step<F>(
+    m: usize,
+    n_drafted: usize,
+    drafts: &[u32],
+    draft_q: &[Vec<(u32, f32)>],
+    top_k: usize,
+    temperature: f32,
+    top_p: f32,
+    rng: &mut impl Rng,
+    mut fill_row: F,
+) -> (Vec<u32>, usize)
+where
+    F: FnMut(usize, &mut Vec<(u32, f32)>),
+{
+    let mut candidates: Vec<(u32, f32)> = Vec::new();
+    let mut p: Vec<(u32, f64)> = Vec::new();
+    let mut emitted: Vec<u32> = Vec::with_capacity(m);
+    let mut n_accepted = 0usize;
+    for i in 0..=n_drafted {
+        candidates.clear();
+        fill_row(i, &mut candidates);
+        verify_distribution_from_candidates(
+            &mut candidates,
+            top_k,
+            temperature,
+            top_p,
+            &mut p,
+        );
+        if p.is_empty() {
+            break;
+        }
+        if i == n_drafted {
+            let tok = sample_token_from_dist(&p, rng);
+            emitted.push(tok);
+            break;
+        }
+        let d = drafts[i];
+        let q_row = &draft_q[i];
+        let p_d = p
+            .iter()
+            .find(|&&(id, _)| id == d)
+            .map(|&(_, pr)| pr)
+            .unwrap_or(0.0);
+        let q_d = q_row
+            .iter()
+            .find(|&&(id, _)| id == d)
+            .map(|&(_, pr)| pr as f64)
+            .unwrap_or(0.0);
+        let u = rng.gen::<f64>();
+        if q_d > 0.0 && u * q_d < p_d {
+            emitted.push(d);
+            n_accepted += 1;
+        } else {
+            let tok = reject_resample_from_dist(&p, q_row, rng);
+            emitted.push(tok);
+            break;
+        }
+    }
+    (emitted, n_accepted)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -975,6 +1175,15 @@ impl MuseGlimmerModel {
         let verify_elems = checked_elems(verify_rows, self.cfg.n_vocab, "DFlash-2 verify logits")?;
         let verify_logits = alloc_bytes(verify_elems, 4, "DFlash-2 verify logits")?;
         let verify_argmax_ids = alloc_bytes(verify_rows, 4, "DFlash-2 verify argmax ids")?;
+        let topk_elems = checked_elems(
+            verify_rows,
+            VERIFY_TOPK_MAX,
+            "DFlash-2 verify top-k staging",
+        )?;
+        let verify_topk_ids =
+            alloc_bytes(topk_elems, 4, "DFlash-2 verify top-k ids")?;
+        let verify_topk_vals =
+            alloc_bytes(topk_elems, 4, "DFlash-2 verify top-k vals")?;
 
         // Start from a clean drafter context cache on attach, and propagate
         // the target's CUDA Graph setting to the drafter.
@@ -990,6 +1199,12 @@ impl MuseGlimmerModel {
             verify_rows,
             verify_logits_host: Vec::new(),
             verify_argmax_ids,
+            verify_topk_ids,
+            verify_topk_vals,
+            verify_topk_ids_host: vec![0i32; topk_elems],
+            verify_topk_vals_host: vec![0.0f32; topk_elems],
+            spec_rng: StdRng::seed_from_u64(0),
+            spec_rng_seed: None,
             pending_feature_inject: false,
         });
         Ok(())
@@ -2273,9 +2488,13 @@ impl MuseGlimmerModel {
         })
     }
 
-    /// Sampled DFlash-2 speculative step (for `temperature > 0`). Uses the
-    /// same captured verify graphs and GPU forward path as greedy speculation,
-    /// then applies lossless rejection sampling against the drafted tokens.
+    /// Sampled DFlash-2 speculative step (for `temperature > 0`).
+    ///
+    /// Runs probabilistic CPU lattice drafting from the shared draft graph,
+    /// verifies `[anchor, d0..d_{k-1}]` in one batched target forward pass,
+    /// computes the exact target distribution (GPU top-k fast path for
+    /// `0 < top_k <= 64`, full-logits fallback otherwise), and applies exact
+    /// Leviathan rejection sampling.
     pub fn decode_speculative_step_sampled(
         &mut self,
         anchor_token: u32,
@@ -2283,7 +2502,8 @@ impl MuseGlimmerModel {
         n_draft: usize,
         sampler: &mut crate::sampler::Sampler,
     ) -> Result<SpecStepResult> {
-        if !(sampler.params().temperature > 0.0) || !sampler.params().temperature.is_finite() {
+        let params = sampler.params().clone();
+        if !(params.temperature > 0.0) || !params.temperature.is_finite() {
             return self.decode_speculative_step(anchor_token, pos0, n_draft);
         }
         ensure!(
@@ -2317,20 +2537,45 @@ impl MuseGlimmerModel {
         }
 
         let p_min = self.draft_p_min;
-        let drafts = {
+        let (drafts, draft_q) = {
             let state = self.dflash2.as_mut().unwrap();
-            let drafts = state
-                .drafter
-                .draft_tokens_with_pmin(anchor_token, pos0, req_draft, p_min)
+            if state.spec_rng_seed != Some(params.seed) {
+                state.spec_rng = StdRng::seed_from_u64(params.seed ^ 0xD1A5_5EED);
+                state.spec_rng_seed = Some(params.seed);
+            }
+            let DFlashState {
+                drafter,
+                spec_rng,
+                pending_feature_inject,
+                ..
+            } = state;
+            let res = drafter
+                .draft_tokens_probabilistic(
+                    anchor_token,
+                    pos0,
+                    req_draft,
+                    p_min,
+                    params.temperature,
+                    spec_rng,
+                )
                 .with_context(|| {
-                    format!("DFlash-2 draft_tokens_with_pmin at pos0={pos0} p_min={p_min}")
+                    format!(
+                        "DFlash-2 probabilistic draft at pos0={pos0} p_min={p_min} temp={}",
+                        params.temperature
+                    )
                 })?;
             if will_run_draft {
-                state.pending_feature_inject = false;
+                *pending_feature_inject = false;
             }
-            drafts
+            res
         };
         let n_drafted = drafts.len();
+        ensure!(
+            draft_q.len() == n_drafted,
+            "DFlash-2 probabilistic draft length mismatch: {} tokens vs {} distributions",
+            n_drafted,
+            draft_q.len()
+        );
         let m = n_drafted + 1;
         ensure!(
             pos0 + m <= self.cfg.max_ctx,
@@ -2375,48 +2620,124 @@ impl MuseGlimmerModel {
         self.forward_verify_batch(&batch_tokens[..m], &positions[..m])
             .with_context(|| format!("DFlash-2 sampled verify batch at pos0={pos0} m={m}"))?;
 
-        // Copy all m verify logit rows to the lazily sized host buffer for
-        // lossless rejection sampling.
+        // Build the exact target distribution per verify row and apply
+        // Leviathan rejection sampling against the probabilistic drafter.
         let n_vocab = self.cfg.n_vocab;
-        let total = m
-            .checked_mul(n_vocab)
-            .ok_or_else(|| anyhow::anyhow!("verify logits element count overflow"))?;
-        let stream_raw = self.stream.raw();
-        {
-            let state = self.dflash2.as_mut().unwrap();
-            if state.verify_logits_host.len() < total {
-                state.verify_logits_host.resize(total, 0.0);
+        let top_k = params.top_k;
+        let use_fast_topk = top_k > 0 && top_k <= VERIFY_TOPK_MAX && top_k <= n_vocab;
+        let (emitted, n_accepted) = if use_fast_topk {
+            let total_topk = m
+                .checked_mul(top_k)
+                .ok_or_else(|| anyhow::anyhow!("verify top-k element count overflow"))?;
+            {
+                let state = self.dflash2.as_mut().unwrap();
+                ensure!(
+                    state.verify_topk_ids_host.len() >= total_topk
+                        && state.verify_topk_vals_host.len() >= total_topk,
+                    "DFlash-2 verify top-k staging too small for {total_topk} elements"
+                );
+                topk_batch_f32(
+                    &state.verify_logits,
+                    m,
+                    n_vocab,
+                    top_k,
+                    &mut state.verify_topk_ids,
+                    &mut state.verify_topk_vals,
+                    &self.stream,
+                )
+                .context("DFlash-2 verify top-k")?;
+                let stream_raw = self.stream.raw();
+                let DFlashState {
+                    verify_topk_ids,
+                    verify_topk_vals,
+                    verify_topk_ids_host,
+                    verify_topk_vals_host,
+                    ..
+                } = state;
+                let ids_bytes: &mut [u8] =
+                    bytemuck::cast_slice_mut(&mut verify_topk_ids_host[..total_topk]);
+                verify_topk_ids.copy_to_host_on(ids_bytes, stream_raw)?;
+                let vals_bytes: &mut [u8] =
+                    bytemuck::cast_slice_mut(&mut verify_topk_vals_host[..total_topk]);
+                verify_topk_vals.copy_to_host_on(vals_bytes, stream_raw)?;
             }
+            self.stream.sync()?;
+            let state = self.dflash2.as_mut().unwrap();
             let DFlashState {
-                verify_logits,
+                spec_rng,
+                verify_topk_ids_host,
+                verify_topk_vals_host,
+                ..
+            } = state;
+            let ids: &[i32] = &verify_topk_ids_host[..total_topk];
+            let vals: &[f32] = &verify_topk_vals_host[..total_topk];
+            sample_verify_step(
+                m,
+                n_drafted,
+                &drafts,
+                &draft_q,
+                top_k,
+                params.temperature,
+                params.top_p,
+                spec_rng,
+                |i, cands| {
+                    let base = i * top_k;
+                    for j in 0..top_k {
+                        let id = ids[base + j];
+                        if id >= 0 && (id as usize) < n_vocab {
+                            cands.push((id as u32, vals[base + j]));
+                        }
+                    }
+                },
+            )
+        } else {
+            // Fallback: copy all m verify logit rows and build the target
+            // distribution over the full vocabulary.
+            let total = m
+                .checked_mul(n_vocab)
+                .ok_or_else(|| anyhow::anyhow!("verify logits element count overflow"))?;
+            let stream_raw = self.stream.raw();
+            {
+                let state = self.dflash2.as_mut().unwrap();
+                if state.verify_logits_host.len() < total {
+                    state.verify_logits_host.resize(total, 0.0);
+                }
+                let DFlashState {
+                    verify_logits,
+                    verify_logits_host,
+                    ..
+                } = state;
+                let host_bytes: &mut [u8] =
+                    bytemuck::cast_slice_mut(&mut verify_logits_host[..total]);
+                verify_logits.copy_to_host_on(host_bytes, stream_raw)?;
+            }
+            self.stream.sync()?;
+            let state = self.dflash2.as_mut().unwrap();
+            let DFlashState {
+                spec_rng,
                 verify_logits_host,
                 ..
             } = state;
-            let host_bytes: &mut [u8] =
-                bytemuck::cast_slice_mut(&mut verify_logits_host[..total]);
-            verify_logits.copy_to_host_on(host_bytes, stream_raw)?;
-        }
-        self.stream.sync()?;
-
-        // Exact lossless rejection sampling against the deterministic greedy
-        // drafter: accept stochastic target samples matching draft tokens;
-        // on the first mismatch emit the sampled target token and stop.
-        let mut emitted: Vec<u32> = Vec::with_capacity(m);
-        let mut n_accepted = 0usize;
-        {
-            let state = self.dflash2.as_ref().unwrap();
-            let host_logits = &state.verify_logits_host[..total];
-            for i in 0..m {
-                let row = &host_logits[i * n_vocab..(i + 1) * n_vocab];
-                let sampled = sampler.sample(row);
-                emitted.push(sampled);
-                if i < n_drafted && sampled == drafts[i] {
-                    n_accepted += 1;
-                } else {
-                    break;
-                }
-            }
-        }
+            let host_logits = &verify_logits_host[..total];
+            sample_verify_step(
+                m,
+                n_drafted,
+                &drafts,
+                &draft_q,
+                top_k,
+                params.temperature,
+                params.top_p,
+                spec_rng,
+                |i, cands| {
+                    let row = &host_logits[i * n_vocab..(i + 1) * n_vocab];
+                    for (j, &v) in row.iter().enumerate() {
+                        if !v.is_nan() {
+                            cands.push((j as u32, v));
+                        }
+                    }
+                },
+            )
+        };
         ensure!(
             !emitted.is_empty(),
             "DFlash-2 sampled verification produced no emitted tokens"
@@ -2424,6 +2745,11 @@ impl MuseGlimmerModel {
         ensure!(
             n_accepted <= n_drafted,
             "sampled verification accepted {n_accepted} of {n_drafted} drafts"
+        );
+        ensure!(
+            emitted.len() == n_accepted + 1,
+            "sampled verification emitted {} tokens for {n_accepted} accepted drafts",
+            emitted.len()
         );
 
         self.inject_accepted_features(pos0, n_accepted)?;

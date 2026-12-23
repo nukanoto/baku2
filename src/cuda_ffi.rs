@@ -133,6 +133,16 @@ mod raw {
             stream: *mut c_void,
         ) -> i32;
 
+        pub fn baku2_topk_batch_f32(
+            logits_f32: *const f32,
+            n_rows: i32,
+            n_vocab: i32,
+            k: i32,
+            out_ids_dev: *mut i32,
+            out_vals_dev: *mut f32,
+            stream: *mut c_void,
+        ) -> i32;
+
         pub fn baku2_repack_quant_bytes(src_dtype: i32, n_out: i32, k_in: i32) -> usize;
 
         pub fn baku2_repack_quant_weights(
@@ -438,6 +448,18 @@ mod raw {
             n_rows: i32,
             n_vocab: i32,
             out_idx_dev: *mut i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_topk_batch_f32(
+            logits_f32: *const f32,
+            n_rows: i32,
+            n_vocab: i32,
+            k: i32,
+            out_ids_dev: *mut i32,
+            out_vals_dev: *mut f32,
             stream: *mut c_void,
         ) -> i32 {
             NO_CUDA
@@ -1389,6 +1411,35 @@ pub fn argmax_batch_f32(
             n_rows_i,
             n_vocab_i,
             out_ids_dev.as_mut_ptr() as *mut i32,
+            stream.raw(),
+        )
+    })
+}
+
+/// Batched GPU top-k over `logits[n_rows, n_vocab]`; writes the top `k`
+/// entries per row in descending logit order (ties: lower token id wins,
+/// NaNs ignored) into `out_ids_dev[n_rows, k]` and `out_vals_dev[n_rows, k]`.
+#[allow(clippy::too_many_arguments)]
+pub fn topk_batch_f32(
+    logits: &DeviceBuf,
+    n_rows: usize,
+    n_vocab: usize,
+    k: usize,
+    out_ids_dev: &mut DeviceBuf,
+    out_vals_dev: &mut DeviceBuf,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_rows_i = as_i32(n_rows, "n_rows")?;
+    let n_vocab_i = as_i32(n_vocab, "n_vocab")?;
+    let k_i = as_i32(k, "k")?;
+    check(unsafe {
+        raw::baku2_topk_batch_f32(
+            logits.as_ptr() as *const f32,
+            n_rows_i,
+            n_vocab_i,
+            k_i,
+            out_ids_dev.as_mut_ptr() as *mut i32,
+            out_vals_dev.as_mut_ptr() as *mut f32,
             stream.raw(),
         )
     })
