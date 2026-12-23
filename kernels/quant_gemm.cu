@@ -550,6 +550,15 @@ __device__ __forceinline__ int4 ldg128_ca(const void* p) {
     return v;
 }
 
+// Streaming (evict-first) 128-bit load for one-pass weight matrices (lm_head
+// GEMV): avoids polluting L1/L2 with 1.4 GB of weights that are read once.
+__device__ __forceinline__ uint4 ldcs128_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+    return v;
+}
+
 template <typename OutT>
 __global__ void __launch_bounds__(kMmq2Threads, 4) mmq_q4_K_prefill_kernel(
     const block_q4_K* __restrict__ w,
@@ -1648,7 +1657,7 @@ __global__ void __launch_bounds__(SPLIT * 32, (M <= 8 ? 4 : 2)) gemv_q6_K_tensor
 // Tensor-core Q8_0 GEMV for M <= 16 (m16n8k32.s8).
 // Requires k multiple of 256 so each weight row is 16-byte aligned.
 template <int M, int SPLIT, typename OutT>
-__global__ void __launch_bounds__(SPLIT * 32, 4) gemv_q8_0_tensor_kernel(
+__global__ void __launch_bounds__(SPLIT * 32, 12) gemv_q8_0_tensor_kernel(
     const block_q8_0* __restrict__ w,
     OutT* __restrict__ y,
     int n_out,
@@ -1689,7 +1698,8 @@ __global__ void __launch_bounds__(SPLIT * 32, 4) gemv_q8_0_tensor_kernel(
         if (lane < 17) {
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                const uint4 v = *reinterpret_cast<const uint4*>(row_src[r] + goff + lane * 16);
+                const uint4 v =
+                    ldcs128_u4(row_src[r] + goff + lane * 16);
                 *reinterpret_cast<uint4*>(&sw[warp][r][lane * 16]) = v;
             }
         }

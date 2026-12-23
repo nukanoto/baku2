@@ -1,5 +1,6 @@
 #![cfg(has_cuda)]
 
+use std::os::raw::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -18,6 +19,26 @@ use baku2::types::{GgmlType, KvDtype, ModelConfig, SamplingParams};
 use half::f16;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+
+extern "C" {
+    fn baku2_dflash_noncausal_swa_attn_f16_v2(
+        q: *const u16,
+        k_block: *const u16,
+        v_block: *const u16,
+        k_ctx_cache: *const u16,
+        v_ctx_cache: *const u16,
+        out: *mut u16,
+        d_positions: *const i32,
+        n_block: i32,
+        swa_window: i32,
+        ctx_capacity: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        attn_scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+}
 
 // All GPU tests acquire this lock so their device allocations never stack up
 // concurrently (total test VRAM stays far below 350 MiB).
@@ -300,6 +321,43 @@ fn dequant_q4_1(bytes: &[u8], n_elems: usize) -> Vec<f32> {
     out
 }
 
+/// Quantize FP32 values to raw GGML Q4_1 block bytes (20 B / 32 elems).
+fn quantize_q4_1_raw(vals: &[f32]) -> Vec<u8> {
+    assert_eq!(vals.len() % 32, 0);
+    let mut out = Vec::with_capacity(vals.len() / 32 * 20);
+    for block in vals.chunks_exact(32) {
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for &v in block {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        let d_raw = (max_v - min_v) / 15.0;
+        out.extend_from_slice(&f16::from_f32(d_raw).to_le_bytes());
+        out.extend_from_slice(&f16::from_f32(min_v).to_le_bytes());
+        let mut nibbles = [0u8; 16];
+        for j in 0..16 {
+            let q0 = if d_raw > 0.0 {
+                ((block[j] - min_v) / d_raw)
+                    .round_ties_even()
+                    .clamp(0.0, 15.0) as u8
+            } else {
+                0
+            };
+            let q1 = if d_raw > 0.0 {
+                ((block[j + 16] - min_v) / d_raw)
+                    .round_ties_even()
+                    .clamp(0.0, 15.0) as u8
+            } else {
+                0
+            };
+            nibbles[j] = q0 | (q1 << 4);
+        }
+        out.extend_from_slice(&nibbles);
+    }
+    out
+}
+
 /// Standard asymmetric Q4_1 quantize/dequantize for CPU reference KV cache.
 fn quantize_q4_1_dequant(vals: &[f32]) -> Vec<f32> {
     assert_eq!(vals.len() % 32, 0);
@@ -423,6 +481,195 @@ fn cpu_softmax(scores: &[f32]) -> Vec<f32> {
     let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
     let sum: f32 = exps.iter().sum();
     exps.into_iter().map(|e| e / sum).collect()
+}
+
+/// Exact FP32 CPU reference for causal decode attention over an FP16 ring
+/// (SWA) or full (Global) KV cache laid out `[slot][n_head_kv][head_dim]`.
+/// `k_cache`/`v_cache` are FP32 dequantized values of the exact cached bytes.
+#[allow(clippy::too_many_arguments)]
+fn cpu_decode_attention_ref(
+    q: &[f32],
+    positions: &[usize],
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    attn_scale: f32,
+    k_cache: &[f32],
+    v_cache: &[f32],
+    cache_slots: usize,
+    is_swa: bool,
+    swa_window: usize,
+) -> Vec<f32> {
+    let n_tokens = positions.len();
+    let kv_group = n_head / n_head_kv;
+    let kv_dim = n_head_kv * head_dim;
+    assert_eq!(k_cache.len(), cache_slots * kv_dim);
+    assert_eq!(v_cache.len(), cache_slots * kv_dim);
+    let mut out = vec![0.0f32; n_tokens * n_head * head_dim];
+    let mut scores: Vec<f32> = Vec::with_capacity(swa_window.max(cache_slots));
+
+    for (t, &pos) in positions.iter().enumerate() {
+        let start = if is_swa {
+            pos.saturating_sub(swa_window - 1)
+        } else {
+            0
+        };
+        let end = if is_swa {
+            pos
+        } else {
+            pos.min(cache_slots - 1)
+        };
+        if start > end {
+            continue;
+        }
+        let n_keys = end - start + 1;
+        for h in 0..n_head {
+            let kh = h / kv_group;
+            let qh = &q[(t * n_head + h) * head_dim..(t * n_head + h + 1) * head_dim];
+            scores.clear();
+            let mut slot = if is_swa { start % cache_slots } else { start };
+            for _ in start..=end {
+                let kbase = slot * kv_dim + kh * head_dim;
+                let krow = &k_cache[kbase..kbase + head_dim];
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += qh[d] * krow[d];
+                }
+                scores.push(dot * attn_scale);
+                if is_swa {
+                    slot += 1;
+                    if slot == cache_slots {
+                        slot = 0;
+                    }
+                } else {
+                    slot += 1;
+                }
+            }
+            let max_s = scores
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for s in scores.iter_mut() {
+                *s = (*s - max_s).exp();
+                sum += *s;
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            let outrow = &mut out[(t * n_head + h) * head_dim..(t * n_head + h + 1) * head_dim];
+            let mut slot = if is_swa { start % cache_slots } else { start };
+            for &e in &scores[..n_keys] {
+                let w = e * inv;
+                let vbase = slot * kv_dim + kh * head_dim;
+                let vrow = &v_cache[vbase..vbase + head_dim];
+                for d in 0..head_dim {
+                    outrow[d] += w * vrow[d];
+                }
+                if is_swa {
+                    slot += 1;
+                    if slot == cache_slots {
+                        slot = 0;
+                    }
+                } else {
+                    slot += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exact FP32 CPU reference for DFlash-2 non-causal SWA GQA attention over
+/// `[context ring | draft block]`.
+#[allow(clippy::too_many_arguments)]
+fn cpu_dflash_noncausal_attention_ref(
+    q: &[f32],
+    pos0: usize,
+    n_block: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    attn_scale: f32,
+    k_ctx: &[f32],
+    v_ctx: &[f32],
+    ctx_capacity: usize,
+    k_block: &[f32],
+    v_block: &[f32],
+    swa_window: usize,
+) -> Vec<f32> {
+    let kv_group = n_head / n_head_kv;
+    let kv_dim = n_head_kv * head_dim;
+    assert_eq!(k_ctx.len(), ctx_capacity * kv_dim);
+    assert_eq!(v_ctx.len(), ctx_capacity * kv_dim);
+    assert_eq!(k_block.len(), n_block * kv_dim);
+    assert_eq!(v_block.len(), n_block * kv_dim);
+
+    let mut ctx_start = pos0.saturating_sub(swa_window - 1);
+    if pos0 > ctx_capacity {
+        let retained_start = pos0 - ctx_capacity;
+        if ctx_start < retained_start {
+            ctx_start = retained_start;
+        }
+    }
+    let ctx_end = pos0; // exclusive
+    let mut out = vec![0.0f32; n_block * n_head * head_dim];
+    let mut keys: Vec<(bool, usize)> = Vec::with_capacity(swa_window + n_block);
+    let mut scores: Vec<f32> = Vec::with_capacity(swa_window + n_block);
+
+    for i in 0..n_block {
+        let q_pos = pos0 + i;
+        keys.clear();
+        for p in ctx_start..ctx_end {
+            if q_pos >= p && q_pos - p < swa_window {
+                keys.push((true, p % ctx_capacity));
+            }
+        }
+        for j in 0..n_block {
+            let key_pos = pos0 + j;
+            if (q_pos as isize - key_pos as isize) < swa_window as isize {
+                keys.push((false, j));
+            }
+        }
+        for h in 0..n_head {
+            let kh = h / kv_group;
+            let qh = &q[(i * n_head + h) * head_dim..(i * n_head + h + 1) * head_dim];
+            scores.clear();
+            for &(is_ctx, idx) in &keys {
+                let base = if is_ctx {
+                    idx * kv_dim + kh * head_dim
+                } else {
+                    idx * kv_dim + kh * head_dim
+                };
+                let ksrc = if is_ctx { k_ctx } else { k_block };
+                let krow = &ksrc[base..base + head_dim];
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += qh[d] * krow[d];
+                }
+                scores.push(dot * attn_scale);
+            }
+            let max_s = scores
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for s in scores.iter_mut() {
+                *s = (*s - max_s).exp();
+                sum += *s;
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            let outrow = &mut out[(i * n_head + h) * head_dim..(i * n_head + h + 1) * head_dim];
+            for (ki, &(is_ctx, idx)) in keys.iter().enumerate() {
+                let w = scores[ki] * inv;
+                let base = idx * kv_dim + kh * head_dim;
+                let vsrc = if is_ctx { v_ctx } else { v_block };
+                let vrow = &vsrc[base..base + head_dim];
+                for d in 0..head_dim {
+                    outrow[d] += w * vrow[d];
+                }
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -4508,6 +4755,403 @@ fn test_repack_microbenchmarks() {
             );
             assert!(gbps.is_finite() && gbps > 0.0 && tflops.is_finite() && tflops > 0.0);
         }
+    }
+}
+
+#[test]
+fn test_decode_gqa16_tc_attention_accuracy_and_bench() {
+    let _g = gpu_guard();
+    let stream = CudaStream::new().unwrap();
+    let n_head = 32usize;
+    let n_head_kv = 2usize;
+    let head_dim = 128usize;
+    assert_eq!(n_head / n_head_kv, 16);
+    let q_dim = n_head * head_dim;
+    let kv_dim = n_head_kv * head_dim;
+    let attn_scale = 1.0 / (head_dim as f32).sqrt();
+    let max_m = 16usize;
+
+    let pseudo = |i: usize| -> f32 {
+        let h = ((i.wrapping_mul(2_654_435_761) >> 8) & 0xFFFF) as u32;
+        h as f32 / 32767.5 - 1.0
+    };
+
+    let q_host: Vec<f32> = (0..max_m * q_dim).map(|i| pseudo(i)).collect();
+    let q_bytes = bytes_f16(&q_host);
+    let q_ref = bytes_to_f16(&q_bytes);
+    let q_dev = DeviceBuf::from_slice(&q_bytes).unwrap();
+    let mut out_dev = DeviceBuf::alloc(max_m * q_dim * 2).unwrap();
+
+    // --- SWA FP16 ring: window=2048, ring_cap=2304, before & after wrap ---
+    let swa_window = 2048usize;
+    let swa_slots = 2304usize;
+    let swa_k_vals: Vec<f32> = (0..swa_slots * kv_dim).map(|i| pseudo(i + 11)).collect();
+    let swa_v_vals: Vec<f32> = (0..swa_slots * kv_dim).map(|i| pseudo(i + 23)).collect();
+    let swa_k_bytes = bytes_f16(&swa_k_vals);
+    let swa_v_bytes = bytes_f16(&swa_v_vals);
+    let swa_k_ref = bytes_to_f16(&swa_k_bytes);
+    let swa_v_ref = bytes_to_f16(&swa_v_bytes);
+    let swa_k_dev = DeviceBuf::from_slice(&swa_k_bytes).unwrap();
+    let swa_v_dev = DeviceBuf::from_slice(&swa_v_bytes).unwrap();
+
+    for &(pos0, label) in &[
+        (100usize, "SWA FP16 pos0=100"),
+        (3584usize, "SWA FP16 pos0=3584"),
+    ] {
+        let positions: Vec<usize> = (pos0..pos0 + max_m).collect();
+        let ref_out = cpu_decode_attention_ref(
+            &q_ref,
+            &positions,
+            n_head,
+            n_head_kv,
+            head_dim,
+            attn_scale,
+            &swa_k_ref,
+            &swa_v_ref,
+            swa_slots,
+            true,
+            swa_window,
+        );
+        let pos_i32: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
+        let pos_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&pos_i32)).unwrap();
+        for &m in &[1usize, 8, 16] {
+            attention_f16(
+                &q_dev,
+                Some(&swa_k_dev),
+                Some(&swa_v_dev),
+                None,
+                None,
+                false,
+                &mut out_dev,
+                &pos_dev,
+                m,
+                n_head,
+                n_head_kv,
+                head_dim,
+                true,
+                swa_window,
+                swa_slots,
+                attn_scale,
+                &stream,
+            )
+            .unwrap();
+            let out_gpu = read_f16(&out_dev, &stream, m * q_dim);
+            assert_close(
+                &out_gpu,
+                &ref_out[..m * q_dim],
+                1e-2,
+                1e-2,
+                &format!("{label} M={m}"),
+            );
+        }
+    }
+
+    // --- Global FP16 cache ---
+    let global_ctx = 4096usize;
+    let g_pos0 = 3584usize;
+    let g_positions: Vec<usize> = (g_pos0..g_pos0 + max_m).collect();
+    let g_pos_i32: Vec<i32> = g_positions.iter().map(|&p| p as i32).collect();
+    let g_pos_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&g_pos_i32)).unwrap();
+    {
+        let k_vals: Vec<f32> = (0..global_ctx * kv_dim).map(|i| pseudo(i + 31)).collect();
+        let v_vals: Vec<f32> = (0..global_ctx * kv_dim).map(|i| pseudo(i + 41)).collect();
+        let k_bytes = bytes_f16(&k_vals);
+        let v_bytes = bytes_f16(&v_vals);
+        let k_ref = bytes_to_f16(&k_bytes);
+        let v_ref = bytes_to_f16(&v_bytes);
+        let k_dev = DeviceBuf::from_slice(&k_bytes).unwrap();
+        let v_dev = DeviceBuf::from_slice(&v_bytes).unwrap();
+        let ref_out = cpu_decode_attention_ref(
+            &q_ref,
+            &g_positions,
+            n_head,
+            n_head_kv,
+            head_dim,
+            attn_scale,
+            &k_ref,
+            &v_ref,
+            global_ctx,
+            false,
+            swa_window,
+        );
+        for &m in &[1usize, 8, 16] {
+            attention_f16(
+                &q_dev,
+                Some(&k_dev),
+                Some(&v_dev),
+                None,
+                None,
+                false,
+                &mut out_dev,
+                &g_pos_dev,
+                m,
+                n_head,
+                n_head_kv,
+                head_dim,
+                false,
+                swa_window,
+                global_ctx,
+                attn_scale,
+                &stream,
+            )
+            .unwrap();
+            let out_gpu = read_f16(&out_dev, &stream, m * q_dim);
+            assert_close(
+                &out_gpu,
+                &ref_out[..m * q_dim],
+                1e-2,
+                1e-2,
+                &format!("Global FP16 pos0={g_pos0} M={m}"),
+            );
+        }
+    }
+
+    // --- Global Q4_1 cache ---
+    {
+        let k_vals: Vec<f32> = (0..global_ctx * kv_dim).map(|i| pseudo(i + 51)).collect();
+        let v_vals: Vec<f32> = (0..global_ctx * kv_dim).map(|i| pseudo(i + 61)).collect();
+        let k_bytes = quantize_q4_1_raw(&k_vals);
+        let v_bytes = quantize_q4_1_raw(&v_vals);
+        let k_ref = dequant_q4_1(&k_bytes, global_ctx * kv_dim);
+        let v_ref = dequant_q4_1(&v_bytes, global_ctx * kv_dim);
+        let k_dev = DeviceBuf::from_slice(&k_bytes).unwrap();
+        let v_dev = DeviceBuf::from_slice(&v_bytes).unwrap();
+        let ref_out = cpu_decode_attention_ref(
+            &q_ref,
+            &g_positions,
+            n_head,
+            n_head_kv,
+            head_dim,
+            attn_scale,
+            &k_ref,
+            &v_ref,
+            global_ctx,
+            false,
+            swa_window,
+        );
+        for &m in &[1usize, 8, 16] {
+            attention_f16(
+                &q_dev,
+                None,
+                None,
+                Some(&k_dev),
+                Some(&v_dev),
+                true,
+                &mut out_dev,
+                &g_pos_dev,
+                m,
+                n_head,
+                n_head_kv,
+                head_dim,
+                false,
+                swa_window,
+                global_ctx,
+                attn_scale,
+                &stream,
+            )
+            .unwrap();
+            let out_gpu = read_f16(&out_dev, &stream, m * q_dim);
+            assert_close(
+                &out_gpu,
+                &ref_out[..m * q_dim],
+                1.5e-2,
+                1.5e-2,
+                &format!("Global Q4_1 pos0={g_pos0} M={m}"),
+            );
+        }
+    }
+
+    // --- Microbenchmarks: 4K (pos0=3880) and 32K (pos0=32000) ---
+    let ctx32k = 32768usize;
+    let q4_row_bytes = n_head_kv * (head_dim / 32) * 20;
+    let q4_cache_bytes = ctx32k * q4_row_bytes;
+    let q4_bench_k = DeviceBuf::from_slice(&vec![0u8; q4_cache_bytes]).unwrap();
+    let q4_bench_v = DeviceBuf::from_slice(&vec![0u8; q4_cache_bytes]).unwrap();
+    for &(pos0, max_ctx, label) in &[
+        (3880usize, 4096usize, "4K"),
+        (32000usize, ctx32k, "32K"),
+    ] {
+        let pos_i32: Vec<i32> = (pos0..pos0 + max_m).map(|p| p as i32).collect();
+        let pos_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&pos_i32)).unwrap();
+        for &m in &[1usize, 8, 16] {
+            let ms_swa = bench_attention_ms(
+                &stream,
+                &q_dev,
+                &mut out_dev,
+                &pos_dev,
+                Some(&swa_k_dev),
+                Some(&swa_v_dev),
+                None,
+                None,
+                false,
+                m,
+                n_head,
+                n_head_kv,
+                head_dim,
+                true,
+                swa_window,
+                swa_slots,
+                attn_scale,
+                25,
+            );
+            let us_swa = ms_swa * 1000.0;
+            println!(
+                "[baku2 benchmark] Decode Attention SWA FP16 GQA-16 ({label}, M={m}, pos0={pos0}, window={swa_window}): {us_swa:.2} us/layer"
+            );
+            assert!(us_swa.is_finite() && us_swa > 0.0);
+
+            let ms_q4 = bench_attention_ms(
+                &stream,
+                &q_dev,
+                &mut out_dev,
+                &pos_dev,
+                None,
+                None,
+                Some(&q4_bench_k),
+                Some(&q4_bench_v),
+                true,
+                m,
+                n_head,
+                n_head_kv,
+                head_dim,
+                false,
+                swa_window,
+                max_ctx,
+                attn_scale,
+                25,
+            );
+            let us_q4 = ms_q4 * 1000.0;
+            println!(
+                "[baku2 benchmark] Decode Attention Global Q4_1 GQA-16 ({label}, M={m}, pos0={pos0}, max_ctx={max_ctx}): {us_q4:.2} us/layer"
+            );
+            assert!(us_q4.is_finite() && us_q4 > 0.0);
+        }
+    }
+}
+
+#[test]
+fn test_dflash2_gqa4_tc_attention() {
+    let _g = gpu_guard();
+    let stream = CudaStream::new().unwrap();
+    let n_head = 32usize;
+    let n_head_kv = 8usize;
+    let head_dim = 128usize;
+    assert_eq!(n_head / n_head_kv, 4);
+    let q_dim = n_head * head_dim;
+    let kv_dim = n_head_kv * head_dim;
+    let swa_window = 2048usize;
+    let ctx_capacity = 2304usize;
+    let pos0 = 2500usize;
+    let attn_scale = 1.0 / (head_dim as f32).sqrt();
+    let max_n_block = 16usize;
+
+    let pseudo = |i: usize| -> f32 {
+        let h = ((i.wrapping_mul(1_103_515_245) >> 7) & 0xFFFF) as u32;
+        h as f32 / 32767.5 - 1.0
+    };
+
+    let q_host: Vec<f32> = (0..max_n_block * q_dim).map(|i| pseudo(i)).collect();
+    let q_bytes = bytes_f16(&q_host);
+    let q_ref_all = bytes_to_f16(&q_bytes);
+    let q_dev = DeviceBuf::from_slice(&q_bytes).unwrap();
+
+    let k_ctx_vals: Vec<f32> = (0..ctx_capacity * kv_dim)
+        .map(|i| pseudo(i + 71))
+        .collect();
+    let v_ctx_vals: Vec<f32> = (0..ctx_capacity * kv_dim)
+        .map(|i| pseudo(i + 83))
+        .collect();
+    let k_ctx_bytes = bytes_f16(&k_ctx_vals);
+    let v_ctx_bytes = bytes_f16(&v_ctx_vals);
+    let k_ctx_ref = bytes_to_f16(&k_ctx_bytes);
+    let v_ctx_ref = bytes_to_f16(&v_ctx_bytes);
+    let k_ctx_dev = DeviceBuf::from_slice(&k_ctx_bytes).unwrap();
+    let v_ctx_dev = DeviceBuf::from_slice(&v_ctx_bytes).unwrap();
+
+    let k_block_vals: Vec<f32> = (0..max_n_block * kv_dim)
+        .map(|i| pseudo(i + 97))
+        .collect();
+    let v_block_vals: Vec<f32> = (0..max_n_block * kv_dim)
+        .map(|i| pseudo(i + 109))
+        .collect();
+    let k_block_bytes = bytes_f16(&k_block_vals);
+    let v_block_bytes = bytes_f16(&v_block_vals);
+    let k_block_ref_all = bytes_to_f16(&k_block_bytes);
+    let v_block_ref_all = bytes_to_f16(&v_block_bytes);
+    let k_block_dev = DeviceBuf::from_slice(&k_block_bytes).unwrap();
+    let v_block_dev = DeviceBuf::from_slice(&v_block_bytes).unwrap();
+
+    let pos_i32 = [pos0 as i32];
+    let pos_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&pos_i32)).unwrap();
+    let mut out_dev = DeviceBuf::alloc(max_n_block * q_dim * 2).unwrap();
+
+    let launch = |n_block: usize, out: &mut DeviceBuf| -> i32 {
+        unsafe {
+            baku2_dflash_noncausal_swa_attn_f16_v2(
+                q_dev.as_ptr() as *const u16,
+                k_block_dev.as_ptr() as *const u16,
+                v_block_dev.as_ptr() as *const u16,
+                k_ctx_dev.as_ptr() as *const u16,
+                v_ctx_dev.as_ptr() as *const u16,
+                out.as_mut_ptr() as *mut u16,
+                pos_dev.as_ptr() as *const i32,
+                n_block as i32,
+                swa_window as i32,
+                ctx_capacity as i32,
+                n_head as i32,
+                n_head_kv as i32,
+                head_dim as i32,
+                attn_scale,
+                stream.raw(),
+            )
+        }
+    };
+
+    for &n_block in &[8usize, 16] {
+        let ref_out = cpu_dflash_noncausal_attention_ref(
+            &q_ref_all[..n_block * q_dim],
+            pos0,
+            n_block,
+            n_head,
+            n_head_kv,
+            head_dim,
+            attn_scale,
+            &k_ctx_ref,
+            &v_ctx_ref,
+            ctx_capacity,
+            &k_block_ref_all[..n_block * kv_dim],
+            &v_block_ref_all[..n_block * kv_dim],
+            swa_window,
+        );
+        let rc = launch(n_block, &mut out_dev);
+        assert_eq!(
+            rc, 0,
+            "baku2_dflash_noncausal_swa_attn_f16_v2 failed for n_block={n_block}: rc={rc}"
+        );
+        let out_gpu = read_f16(&out_dev, &stream, n_block * q_dim);
+        assert_close(
+            &out_gpu,
+            &ref_out,
+            1e-2,
+            1e-2,
+            &format!("DFlash-2 GQA-4 SWA attention n_block={n_block}"),
+        );
+
+        let iters = 40usize;
+        for _ in 0..3 {
+            assert_eq!(launch(n_block, &mut out_dev), 0);
+        }
+        stream.sync().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            assert_eq!(launch(n_block, &mut out_dev), 0);
+        }
+        stream.sync().unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!(
+            "[baku2 benchmark] DFlash-2 SWA GQA-4 attention (n_block={n_block}, pos0={pos0}, window={swa_window}, ctx_capacity={ctx_capacity}): {us:.2} us/call"
+        );
+        assert!(us.is_finite() && us > 0.0);
     }
 }
 

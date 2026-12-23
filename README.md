@@ -54,27 +54,30 @@ All host orchestration is Rust. Performance-critical GPU compute lives in handwr
 
 | Kernel | Performance |
 | --- | --- |
-| `Q4_K_REPACK` linear (`6656×6656`, `M=1` / `M=8` / `M=16` / `M=1024`) | **695.4** / **699.3** / **689.3 GB/s** / **137.3 TFLOPS** |
-| `Q4_K_REPACK` linear (`19968×6656`, `M=512` / `M=1024`) | **157.5** / **157.6 TFLOPS** (`864.1 µs` / `1.728 ms`) |
-| `Q4_K_REPACK` fused QKVG (`8704×6656`, `M=1` / `M=8` / `M=1024`) | **743.4** / **735.4 GB/s** / **139.9 TFLOPS** (`848.3 µs`) |
-| `Q4_K_REPACK` Fused FFN (`19968×6656`, `M=1` / `M=8` / `M=1024`) | **840.4** / **836.9 GB/s** (~98% physical `cudaMemcpy` ceiling) / **152.4 TFLOPS** |
-| `Q6_K_REPACK` `ffn_down` (`6656×19968`, `M=1` / `M=8` / `M=512`) | **805.0** / **798.2 GB/s** / **122.5 TFLOPS** (`1.111 ms`) |
-| `Q8_0` GEMV FP32-out `lm_head` (`8192×6656`, `M=8` / `M=16`) | **749.4** / **745.3 GB/s** (`77.3` / `77.7 µs`) |
-| 4K–32K Prefill FlashAttention-2 (`BQ=16`, XOR-swizzled, register-resident P) | 4K SWA **0.245 ms** / 4K Global FP16 **0.446 ms** / 4K Global Q4_1 **0.463 ms** (`nt=512`); 32K Global Q4_1 **6.55 ms** (`nt=1024`) |
+| `Q4_K_REPACK` linear (`6656×6656`, `M=1` / `M=8` / `M=16` / `M=1024`) | **734.5** / **725.5** / **720.7 GB/s** / **135.5 TFLOPS** |
+| `Q4_K_REPACK` linear (`19968×6656`, `M=512` / `M=1024`) | **157.6** / **157.6 TFLOPS** (`863.4 µs` / `1.728 ms`) |
+| `Q4_K_REPACK` fused QKVG (`8704×6656`, `M=1` / `M=8` / `M=1024`) | **741.2** / **728.2 GB/s** / **139.8 TFLOPS** (`848.9 µs`) |
+| `Q4_K_REPACK` Fused FFN (`19968×6656`, `M=1` / `M=8` / `M=1024`) | **848.6** / **843.6 GB/s** (~99% physical `cudaMemcpy` ceiling) / **151.5 TFLOPS** |
+| `Q6_K_REPACK` `ffn_down` (`6656×19968`, `M=1` / `M=8` / `M=1024`) | **796.7** / **791.5 GB/s** / **122.2 TFLOPS** (`2.228 ms`) |
+| `Q8_0` GEMV FP32-out `lm_head` (`8192×6656`, `M=8`) | **775.0 GB/s** (`74.8 µs`) |
+| Decode Attention GQA-16 TC Split-K (`4K` / `32K`, `M=8`) | 4K SWA **30.3 µs** / 4K Global Q4_1 **36.1 µs** (`1.65 ms` all 52 layers); 32K Global Q4_1 **182 µs** (`3.55 ms` all 52 layers) |
+| DFlash-2 Drafter SWA GQA-4 TC (`n_block=8` / `16`, `pos=2500`) | **39.0 µs** / **45.7 µs/layer** (`0.20–0.23 ms` all 5 layers) |
+| 4K–32K Prefill FlashAttention-2 (`BQ=16`, XOR-swizzled, register-resident P) | 4K SWA **0.245 ms** / 4K Global FP16 **0.441 ms** / 4K Global Q4_1 **0.460 ms** (`nt=512`); 32K Global Q4_1 **7.09 ms** (`nt=1024`) |
 | Vectorized `ops.cu` (`M=512`, `n_embd=6656`) | `qk_norm+rope+kv` **7.9 µs** / `swiglu` **820 GB/s** / `rms_norm` **775 GB/s** |
-| GPU `argmax_f32` (`M=1` / `M=8`, `n_vocab=202048`) | **4.80 µs** / **10.08 µs** |
+| GPU `argmax_f32` / `topk_batch_f32` (`M=8`, `k=64`, `n_vocab=202048`) | **4.59 µs** (`M=1`) / **9.76 µs** (`M=8` argmax) / **94.4 µs** (`M=8` top-64) |
 
-#### End-to-end 30B + DFlash-2 (`Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf` 17.92 GB, `--global-kv q4_1`, `--draft-p-min 0.10`, greedy)
+#### End-to-end 30B + DFlash-2 Production Server vs `llama.cpp` (`max_ctx=786432`, `Q4_K_L` 17.92 GB, `--global-kv q4_1`, `--cache-ram-mb 16384`)
 
-| Workload | `baku2` Prefill | `baku2` Decode | `llama.cpp` Baseline |
-| --- | ---: | ---: | --- |
-| EN-256 (Pure 30B, CUDA Graph ON) | 405.5 tok/s (26 tok) | **38.58 tok/s** | ~38–42 tok/s |
-| EN-256 (+ DFlash-2, `draft-n=7`) | 415.6 tok/s (26 tok) | **91.72 tok/s** (32.0 steps/s, lossless!) | 89.2 tok/s |
-| JA-256 (+ DFlash-2, `draft-n=7`) | 757.4 tok/s (48 tok) | **82.91 tok/s** (31.6 steps/s) | 108.2 tok/s |
-| 4K Context (Pure 30B / + DFlash-2, `ubatch=1024`) | **2,097.1** / **2,060.3 tok/s** (1.95 s) | **203.82 tok/s** (mean 8.0) | 1,493.7 prefill / 146.2 decode (**+40.4% prefill**) |
-| 8K Context (+ DFlash-2, `ubatch=2048`) | **2,011.9 tok/s** (4.07 s) | **194.57 tok/s** | — |
-| 16K Context (+ DFlash-2, `ubatch=2048`) | **1,978.3 tok/s** (8.28 s) | **178.82 tok/s** | — |
-| 32K Context (+ DFlash-2, `ubatch=1024`) | **1,875.0 tok/s** (17.48 s) | **144.87 tok/s** | — |
+| Workload (identical prompts & params) | `baku2_server` (`draft_n=7` / `15`) | `llama.cpp` | Speedup |
+| --- | ---: | ---: | ---: |
+| **4K Prefill** (`ubatch=256`, 768K ctx) | **1,945 tok/s** (2,097 @ `ubatch=1024`) | 1,476.6 tok/s | **+31.7% (+42%)** |
+| **Rust-512 Greedy (`temp=0.0`)** | **157.4** / **177.0 tok/s** | 121.6 tok/s | **+29.4% / +45.5%** |
+| **Rust-512 Sampled (`temp=1.0`, lossless)** | **163.2 tok/s** | 140.4 tok/s | **+16.2%** |
+| **EN-256 Greedy (`temp=0.0`)** | **79.3 tok/s** | 72.6 tok/s | **+9.2%** |
+| **EN-256 Sampled (`temp=1.0`, lossless)** | **70.7** / **78.6 tok/s** | 61.9 tok/s | **+14.2% / +27.0%** |
+| **JA-256 Greedy (`temp=0.0`)** | **71.4 tok/s** | 64.9 tok/s | **+10.0%** |
+| **4K-JA Greedy (`temp=0.0`, 3,880 ctx)** | **81.2** / **83.3 tok/s** (`31.4 steps/s`) | 79.4 tok/s (`29.3 steps/s`) | **+4.9% (+7.2% steps/s)** |
+| **4K-JA Sampled (`temp=1.0`, total latency)** | **3.79–4.12 s** (`31.2 steps/s`, `88.3 tok/s`) | 4.41 s (`29.3 steps/s`) | **faster E2E & +6.5% steps/s** |
 
 Run the microbenchmarks yourself with:
 

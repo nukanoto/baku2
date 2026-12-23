@@ -30,8 +30,8 @@ constexpr int kQ4BlkBytes = 1232;
 constexpr int kQ6BlkBytes = 1680;
 constexpr int kRqActStride = 4608;  // 4096 packed int8 A + 512 scales (16 rows)
 constexpr int kRqMaxK = 65536;
-constexpr int kDecodeNtQ4 = 2;
-constexpr int kDecodeNtQkvg = 2;
+constexpr int kDecodeNtQ4 = 1;
+constexpr int kDecodeNtQkvg = 1;
 constexpr int kDecodeSplitQ4 = 8;
 constexpr int kDecodeNtQ6 = 2;
 constexpr int kDecodeSplitQ6 = 8;
@@ -96,6 +96,12 @@ __device__ __forceinline__ uint32_t ldcg_u32(const void* p) {
 __device__ __forceinline__ uint32_t ldcg_u16(const void* p) {
     uint32_t v;
     asm volatile("ld.global.cg.u16 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ int4 ldcs_i4(const void* p) {
+    int4 v;
+    asm volatile("ld.global.cs.v4.s32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
 
@@ -657,7 +663,7 @@ __global__ void __launch_bounds__(SPLIT * 32, MINB) repack_q4_decode_v2_kernel(
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 const uint8_t* wb = wbase[nt] + static_cast<size_t>(kb) * kQ4BlkBytes;
-                wq[nt] = *reinterpret_cast<const int4*>(wb + jg * 512 + lane * 16);
+                wq[nt] = ldcs_i4(wb + jg * 512 + lane * 16);
                 sq[nt] = *reinterpret_cast<const uint2*>(wb + 1024 + t * 16 + jg * 8);
             }
 #pragma unroll
@@ -1175,10 +1181,10 @@ int linear_impl(const void* weight, int w_dtype, const uint16_t* x, OutT* y,
             const dim3 grid(static_cast<unsigned>((n_out + 8 * kDecodeNtQ4 - 1) /
                                                   (8 * kDecodeNtQ4)));
             if (m <= 8)
-                repack_q4_decode_v2_kernel<OutT, kDecodeNtQ4, kDecodeSplitQ4, 2, true>
+                repack_q4_decode_v2_kernel<OutT, kDecodeNtQ4, kDecodeSplitQ4, 4, true>
                     <<<grid, kDecodeSplitQ4 * 32, 0, s>>>(w, act, oa, m, k);
             else
-                repack_q4_decode_v2_kernel<OutT, kDecodeNtQ4, kDecodeSplitQ4, 2, false>
+                repack_q4_decode_v2_kernel<OutT, kDecodeNtQ4, kDecodeSplitQ4, 4, false>
                     <<<grid, kDecodeSplitQ4 * 32, 0, s>>>(w, act, oa, m, k);
         } else {
             const dim3 grid(static_cast<unsigned>((n_out + 8 * kDecodeNtQ6 - 1) /
@@ -1387,10 +1393,10 @@ int baku2_linear_qkvg_quant_f16(
         const dim3 grid(static_cast<unsigned>((total_n + 8 * kDecodeNtQkvg - 1) /
                                               (8 * kDecodeNtQkvg)));
         if (m <= 8)
-            repack_q4_decode_v2_kernel<uint16_t, kDecodeNtQkvg, kDecodeSplitQ4, 2, true>
+            repack_q4_decode_v2_kernel<uint16_t, kDecodeNtQkvg, kDecodeSplitQ4, 4, true>
                 <<<grid, kDecodeSplitQ4 * 32, 0, s>>>(w, act, oa, m, k_in);
         else
-            repack_q4_decode_v2_kernel<uint16_t, kDecodeNtQkvg, kDecodeSplitQ4, 2, false>
+            repack_q4_decode_v2_kernel<uint16_t, kDecodeNtQkvg, kDecodeSplitQ4, 4, false>
                 <<<grid, kDecodeSplitQ4 * 32, 0, s>>>(w, act, oa, m, k_in);
     } else {
         const int max_chunk = max_prefill_chunk(m, k_in, scratch_bytes);
