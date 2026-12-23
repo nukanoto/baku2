@@ -11,12 +11,12 @@ All host orchestration is Rust. Performance-critical GPU compute lives in handwr
 | `src/gguf.rs` | Zero-copy `mmap` GGUF v2/v3 parser (metadata, tensor registry, tokenizer data). |
 | `src/tokenizer.rs` | GPT-2 byte-level BPE tokenizer loaded straight from GGUF metadata. |
 | `src/cuda_ffi.rs` | Safe RAII wrappers (`DeviceBuf`, `CudaStream`, `CublasHandle`, `CudaGraph`) and typed kernel launch helpers. Compiles with host-only stubs when CUDA is absent. |
-| `src/kv_cache.rs` | Hybrid KV cache manager: FP16 ring buffers with headroom for SWA layers, FP16 or Q4_1 for Global layers. |
-| `src/model.rs` | Muse Glimmer 1.5 forward pass, chunked prefill, decode with CUDA Graph capture, GPU greedy decode (`decode_token_greedy`), and DFlash-2 speculative step orchestration (`load_dflash2`, `decode_speculative_step`). |
-| `src/dflash2.rs` | Native **DFlash-2** speculative drafter: drafter GGUF loading, encoder/injection, non-causal SWA block decode, selector lattice greedy walk, and greedy verification (`verify_greedy`). |
-| `src/sampler.rs` | Fast CPU sampler (`argmax`, temperature, top-k, top-p). |
+| `src/kv_cache.rs` | Hybrid KV cache manager: per-slot FP16 SWA ring buffers with headroom plus a unified paged Global KV pool (`256` tok/page, FP16 or Q4_1) dynamically shared across all concurrent slots, with per-slot host-RAM snapshot/restore. |
+| `src/model.rs` | Muse Glimmer 1.5 forward pass, chunked prefill, multi-slot continuous batching (`decode_batch_slots`, `prefill_slot_chunk`, `begin_slot_prefill`), CUDA Graph capture/replay, GPU argmax/top-k, 16 GiB host-RAM LRU prefix cache, and greedy/sampled DFlash-2 speculative orchestration. |
+| `src/dflash2.rs` | Native **DFlash-2** speculative drafter: drafter GGUF loading, encoder/injection, non-causal SWA block decode, selector lattice greedy & probabilistic drafting, and lossless Leviathan rejection verification. |
+| `src/sampler.rs` | Fast CPU sampler (`argmax`, temperature, `select_nth_unstable_by` top-k, top-p). |
 | `src/bin/baku2_cli.rs` | GGUF load, tokenize, prefill, greedy/speculative/sampled decode, tok/s and draft acceptance reporting, `--gguf-header-test`. |
-| `src/bin/baku2_server.rs` | Async OpenAI-compatible HTTP server (`axum` + `tokio`: `/health`, `/v1/models`, `/v1/chat/completions`, JSON + SSE streaming, greedy/speculative/sampled decode). |
+| `src/bin/baku2_server.rs` | Async OpenAI-compatible HTTP server (`axum` + `tokio`: `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/responses`, JSON + non-blocking SSE streaming) backed by a dedicated continuous-batching GPU scheduler (`--parallel N`, chunked prefill interleaving, single-slot DFlash-2 fast path, reasoning + ATEM/JSON tool calling). |
 | `kernels/` | SM86 CUDA kernels: `__dp4a` Q4_K/Q6_K/Q8_0 GEMV, tiled dequant + FP16 Tensor Core cuBLAS GEMM (`CUBLAS_COMPUTE_16F`), fused RMSNorm/residual-post-norm, QK-norm + NORM-RoPE + KV-write, SwiGLU, gate-sigmoid-mul, logit scale/softcap, causal GQA SWA/Global attention (FP16 and Q4_1), GPU argmax, and DFlash-2 BF16 linear / dynamic conv / non-causal SWA attention / selector lattice kernels. |
 | `tests/cuda_tests.rs` | Kernel-level CPU-reference checks, quant/dequant correctness, SWA ring wrap-around/headroom, Global FP16/Q4_1 attention, GPU argmax, CUDA Graph greedy decode, synthetic 4-layer E2E model, and microbenchmarks. |
 
@@ -160,7 +160,7 @@ Sampled generation (no speculative steps):
 
 ### OpenAI-compatible server (`baku2_server`)
 
-With native DFlash-2 speculative decoding:
+With continuous batching (`--parallel 4`), unified paged Global KV (`704K` tokens dynamically shared across all 4 slots), 16 GiB host-RAM LRU prefix cache, and native DFlash-2 speculative decoding:
 
 ```bash
 ./target/release/baku2_server \
@@ -168,13 +168,19 @@ With native DFlash-2 speculative decoding:
   --draft /models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --host 0.0.0.0 --port 8080 \
   --alias muse-glimmer-1.5-30b \
-  --max-ctx 4096 \
-  --global-kv q4_1
+  --parallel 4 \
+  --max-ctx 720896 \
+  --ubatch 256 \
+  --global-kv q4_1 \
+  --cache-ram-mb 16384
 ```
 
-Additional flags: `--draft-n <N>` (default `7`), `--no-cuda-graph`.
+Additional flags: `--parallel <1..=16>` (default `4`), `--draft-n <N>` (default `7`), `--draft-p-min <F>` (default `0.10`), `--cache-ram-mb <MB>` (default `16384`), `--no-cuda-graph`.
 
-Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (supports `stream: true` SSE and non-streaming JSON).
+Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, and `POST /v1/responses` (all supporting streaming SSE and non-streaming JSON, `reasoning_content`, and ATEM/JSON `tool_calls`).
+
+- **Single active user**: runs full DFlash-2 speculative decoding + CUDA Graph replay (`125–177 tok/s`).
+- **Multiple concurrent users**: runs batched multi-slot decode (`decode_batch_slots` + paged GQA-16 Tensor Core Split-K attention, **~101–148 aggregate tok/s** across 4 simultaneous streams) with chunked prefill interleaving (`max inter-token gap ~163 ms` during a concurrent 4K prefill).
 
 ```bash
 curl http://127.0.0.1:8080/v1/models

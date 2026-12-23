@@ -341,6 +341,64 @@ int baku2_attention_f16(
     float attn_scale,
     void* stream);
 
+// Paged multi-slot QK-norm + NORM RoPE + KV cache write (SWA FP16 per-slot ring
+// or unified paged Global FP16/Q4_1 pool). CUDA-Graph safe (device-side
+// positions, slot ids and page tables).
+int baku2_qk_norm_rope_kv_write_f16_paged(
+    uint16_t* q,
+    uint16_t* k,
+    const uint16_t* v,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    const int32_t* positions_dev,
+    const int32_t* slot_ids_dev,
+    const int32_t* page_tables_dev,
+    int max_pages_per_slot,
+    int page_size,
+    uint16_t* k_cache_f16,
+    uint16_t* v_cache_f16,
+    void* k_cache_q4_1,
+    void* v_cache_q4_1,
+    int kv_is_q4_1,
+    int n_tokens,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int is_swa,
+    int swa_window,
+    int swa_ring_cap,
+    int max_ctx,
+    float rope_theta,
+    float rms_eps,
+    void* stream);
+
+// Paged multi-slot GQA causal attention supporting SWA per-slot FP16 rings and
+// unified paged Global FP16/Q4_1 KV pools. CUDA-Graph safe.
+int baku2_attention_f16_paged(
+    const uint16_t* q,
+    const uint16_t* k_cache_f16,
+    const uint16_t* v_cache_f16,
+    const void* k_cache_q4_1,
+    const void* v_cache_q4_1,
+    int kv_is_q4_1,
+    uint16_t* out,
+    const int32_t* positions_dev,
+    const int32_t* slot_ids_dev,
+    const int32_t* page_tables_dev,
+    int max_pages_per_slot,
+    int page_size,
+    int n_tokens,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int is_swa,
+    int swa_window,
+    int swa_ring_cap,
+    int max_ctx,
+    int same_slot,
+    float attn_scale,
+    void* stream);
+
 #ifdef __cplusplus
 }
 #endif

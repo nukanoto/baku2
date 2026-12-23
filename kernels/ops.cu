@@ -718,6 +718,323 @@ __global__ void qk_norm_rope_kv_write_f16_hd128_kernel(
     }
 }
 
+__device__ __forceinline__ bool baku2_paged_phys_tok(
+    int pos, int slot, int is_swa, int swa_ring_cap,
+    const int32_t* page_tables, int max_pages_per_slot, int page_size,
+    size_t& phys) {
+    if (pos < 0 || slot < 0) return false;
+    if (is_swa != 0) {
+        if (swa_ring_cap <= 0) return false;
+        phys = static_cast<size_t>(slot) * static_cast<size_t>(swa_ring_cap) +
+               static_cast<size_t>(pos % swa_ring_cap);
+        return true;
+    }
+    if (page_tables == nullptr || max_pages_per_slot <= 0 || page_size <= 0)
+        return false;
+    int lp;
+    int poff;
+    if (page_size == 256) {
+        lp = pos >> 8;
+        poff = pos & 255;
+    } else {
+        lp = pos / page_size;
+        poff = pos - lp * page_size;
+    }
+    if (lp < 0 || lp >= max_pages_per_slot) return false;
+    const int pp =
+        page_tables[static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot) +
+                    static_cast<size_t>(lp)];
+    if (pp < 0) return false;
+    phys = static_cast<size_t>(pp) * static_cast<size_t>(page_size) +
+           static_cast<size_t>(poff);
+    return true;
+}
+
+__global__ void qk_norm_rope_kv_write_f16_paged_kernel(
+    uint16_t* __restrict__ q,
+    uint16_t* __restrict__ k,
+    const uint16_t* __restrict__ v,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    const int32_t* __restrict__ positions_dev,
+    const int32_t* __restrict__ slot_ids_dev,
+    const int32_t* __restrict__ page_tables_dev,
+    int max_pages_per_slot,
+    int page_size,
+    int swa_ring_cap,
+    uint16_t* __restrict__ k_cache_f16,
+    uint16_t* __restrict__ v_cache_f16,
+    void* __restrict__ k_cache_q4_1,
+    void* __restrict__ v_cache_q4_1,
+    int kv_is_q4_1,
+    int n_tokens,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int is_swa,
+    int swa_window,
+    int max_ctx,
+    float rope_theta,
+    float rms_eps) {
+    const int t = blockIdx.x;
+    const int head_slot = blockIdx.y;
+    if (t >= n_tokens) return;
+    const int total_heads = n_head + n_head_kv;
+    if (head_slot >= total_heads) return;
+
+    const int th = threadIdx.x;  // 0..127
+    const int lane = th & 31;
+    const int warp = th >> 5;
+    const bool is_q_head = head_slot < n_head;
+    const int h = is_q_head ? head_slot : head_slot - n_head;
+    const int pos = positions_dev[t];
+
+    const float* norm_w = is_q_head ? q_norm_w : k_norm_w;
+    uint16_t* vec = is_q_head
+                        ? (q + (static_cast<size_t>(t) * n_head + h) * head_dim)
+                        : (k + (static_cast<size_t>(t) * n_head_kv + h) * head_dim);
+
+    float x = 0.0f;
+    const bool active = th < head_dim;
+    if (active) x = baku2_half_bits_to_float(vec[th]);
+
+    __shared__ float sh[32];
+    const float total = block_reduce_sum<kQkBlock>(x * x, sh);
+    const float scale = rsqrtf(total / static_cast<float>(head_dim) + rms_eps);
+
+    float val = 0.0f;
+    if (active) {
+        const float w = (norm_w != nullptr) ? norm_w[th] : 1.0f;
+        val = x * scale * w;
+    }
+
+    // NORM RoPE: adjacent pairs (2i, 2i+1), SWA layers only (Global is NoPE).
+    if (is_swa != 0) {
+        const float partner = __shfl_xor_sync(0xffffffffu, val, 1);
+        const int pair_base = th & ~1;  // 2*i, even
+        const float exponent = -static_cast<float>(pair_base) / static_cast<float>(head_dim);
+        const float angle = static_cast<float>(pos) * __powf(rope_theta, exponent);
+        const float c = cosf(angle);
+        const float s = sinf(angle);
+        if (active) {
+            if ((th & 1) == 0) {
+                val = val * c - partner * s;
+            } else {
+                val = partner * s + val * c;
+            }
+        }
+    }
+
+    if (active) {
+        vec[th] = baku2_float_to_half_bits(val);
+    }
+
+    // K blocks also write K (normed/roped) and V into the paged layer cache.
+    if (!is_q_head && active) {
+        const int kh = h;
+        const int slot = slot_ids_dev[t];
+        bool write_ok = (slot >= 0) && (pos >= 0) &&
+                        (is_swa != 0 || (max_ctx > 0 && pos < max_ctx));
+        size_t phys = 0;
+        if (write_ok) {
+            write_ok = baku2_paged_phys_tok(
+                pos, slot, is_swa, swa_ring_cap, page_tables_dev,
+                max_pages_per_slot, page_size, phys);
+        }
+        if (write_ok) {
+            float vv = 0.0f;
+            if (v != nullptr) {
+                vv = baku2_half_bits_to_float(
+                    v[(static_cast<size_t>(t) * n_head_kv + kh) * head_dim + th]);
+            }
+            if (is_swa != 0 || kv_is_q4_1 == 0) {
+                const size_t off =
+                    ((phys * static_cast<size_t>(n_head_kv) + static_cast<size_t>(kh)) *
+                     static_cast<size_t>(head_dim)) +
+                    static_cast<size_t>(th);
+                k_cache_f16[off] = baku2_float_to_half_bits(val);
+                v_cache_f16[off] = baku2_float_to_half_bits(vv);
+            } else {
+                const int blocks_per_head = head_dim >> 5;
+                if (warp < blocks_per_head) {
+                    const size_t block_idx =
+                        (phys * static_cast<size_t>(n_head_kv) + static_cast<size_t>(kh)) *
+                            static_cast<size_t>(blocks_per_head) +
+                        static_cast<size_t>(warp);
+                    block_q4_1* kb = reinterpret_cast<block_q4_1*>(k_cache_q4_1) + block_idx;
+                    block_q4_1* vb = reinterpret_cast<block_q4_1*>(v_cache_q4_1) + block_idx;
+                    baku2_warp_quantize_q4_1(val, lane, kb);
+                    baku2_warp_quantize_q4_1(vv, lane, vb);
+                }
+            }
+        }
+    }
+    (void)swa_window;
+}
+
+
+__global__ void qk_norm_rope_kv_write_f16_hd128_paged_kernel(
+    uint16_t* __restrict__ q,
+    uint16_t* __restrict__ k,
+    const uint16_t* __restrict__ v,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    const int32_t* __restrict__ positions_dev,
+    const int32_t* __restrict__ slot_ids_dev,
+    const int32_t* __restrict__ page_tables_dev,
+    int max_pages_per_slot,
+    int page_size,
+    int swa_ring_cap,
+    uint16_t* __restrict__ k_cache_f16,
+    uint16_t* __restrict__ v_cache_f16,
+    void* __restrict__ k_cache_q4_1,
+    void* __restrict__ v_cache_q4_1,
+    int kv_is_q4_1,
+    int n_tokens,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int is_swa,
+    int swa_window,
+    int max_ctx,
+    float rope_theta,
+    float rms_eps) {
+    (void)head_dim;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int sub = lane >> 4;
+    const int l16 = lane & 15;
+    const int tasks_per_block = (blockDim.x >> 5) * 2;
+    const int total_heads = n_head + n_head_kv;
+    const int64_t task = static_cast<int64_t>(blockIdx.x) * tasks_per_block +
+                         static_cast<int64_t>(warp) * 2 + sub;
+    const int64_t total_tasks =
+        static_cast<int64_t>(n_tokens) * static_cast<int64_t>(total_heads);
+    const bool valid = task < total_tasks;
+    int t = 0;
+    int head_slot = 0;
+    if (valid) {
+        t = static_cast<int>(task / total_heads);
+        head_slot = static_cast<int>(task - static_cast<int64_t>(t) * total_heads);
+    }
+    const bool is_q_head = head_slot < n_head;
+    const int h = is_q_head ? head_slot : head_slot - n_head;
+    const unsigned submask = 0xFFFFu << (sub * 16);
+    uint16_t* vec = nullptr;
+    if (valid) {
+        const size_t base = is_q_head
+                                ? static_cast<size_t>(t) * n_head + h
+                                : static_cast<size_t>(t) * n_head_kv + h;
+        vec = (is_q_head ? q : k) + base * 128;
+    }
+    const int dim8 = l16 * 8;
+    uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+    if (valid) raw = *reinterpret_cast<const uint4*>(vec + dim8);
+    float val[8];
+    qk_unpack8(raw, val);
+    float sumsq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sumsq = fmaf(val[i], val[i], sumsq);
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        sumsq += __shfl_xor_sync(submask, sumsq, off);
+    }
+    const float inv_rms = rsqrtf(sumsq * (1.0f / 128.0f) + rms_eps);
+    const float* norm_w = is_q_head ? q_norm_w : k_norm_w;
+    if (norm_w != nullptr) {
+        const float4* w4 = reinterpret_cast<const float4*>(norm_w);
+        const float4 w0 = w4[l16 * 2];
+        const float4 w1 = w4[l16 * 2 + 1];
+        val[0] = (val[0] * inv_rms) * w0.x;
+        val[1] = (val[1] * inv_rms) * w0.y;
+        val[2] = (val[2] * inv_rms) * w0.z;
+        val[3] = (val[3] * inv_rms) * w0.w;
+        val[4] = (val[4] * inv_rms) * w1.x;
+        val[5] = (val[5] * inv_rms) * w1.y;
+        val[6] = (val[6] * inv_rms) * w1.z;
+        val[7] = (val[7] * inv_rms) * w1.w;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) val[i] *= inv_rms;
+    }
+    const int pos = valid ? positions_dev[t] : 0;
+    if (is_swa != 0) {
+        const float log_theta = __log2f(rope_theta);
+        constexpr float kInvDim = 1.0f / 128.0f;
+        const float step = exp2f(log_theta * (-2.0f * kInvDim));
+        float freq = exp2f(log_theta *
+                           (-2.0f * static_cast<float>(l16 * 4) * kInvDim));
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float angle = static_cast<float>(pos) * freq;
+            float sn, cs;
+            sincosf(angle, &sn, &cs);
+            const float a = val[2 * p];
+            const float b = val[2 * p + 1];
+            val[2 * p] = a * cs - b * sn;
+            val[2 * p + 1] = b * cs + a * sn;
+            freq *= step;
+        }
+    }
+    const uint4 outv = qk_pack8(val);
+    if (valid) *reinterpret_cast<uint4*>(vec + dim8) = outv;
+
+    if (valid && !is_q_head) {
+        const int kh = h;
+        const int slot = slot_ids_dev[t];
+        bool write_ok = (slot >= 0) && (pos >= 0) &&
+                        (is_swa != 0 || (max_ctx > 0 && pos < max_ctx));
+        size_t phys = 0;
+        if (write_ok) {
+            write_ok = baku2_paged_phys_tok(
+                pos, slot, is_swa, swa_ring_cap, page_tables_dev,
+                max_pages_per_slot, page_size, phys);
+        }
+        if (write_ok) {
+            if (is_swa != 0 || kv_is_q4_1 == 0) {
+                const size_t off =
+                    ((phys * static_cast<size_t>(n_head_kv) +
+                      static_cast<size_t>(kh)) *
+                     128) +
+                    dim8;
+                *reinterpret_cast<uint4*>(k_cache_f16 + off) = outv;
+                uint4 vout = make_uint4(0u, 0u, 0u, 0u);
+                if (v != nullptr) {
+                    const size_t voff =
+                        (static_cast<size_t>(t) * n_head_kv + kh) * 128 + dim8;
+                    vout = *reinterpret_cast<const uint4*>(v + voff);
+                }
+                *reinterpret_cast<uint4*>(v_cache_f16 + off) = vout;
+            } else {
+                uint4 vraw = make_uint4(0u, 0u, 0u, 0u);
+                if (v != nullptr) {
+                    const size_t voff =
+                        (static_cast<size_t>(t) * n_head_kv + kh) * 128 + dim8;
+                    vraw = *reinterpret_cast<const uint4*>(v + voff);
+                }
+                float vv[8];
+                qk_unpack8(vraw, vv);
+                const int blk = l16 >> 2;
+                const int sublane = l16 & 3;
+                const size_t block_idx =
+                    (phys * static_cast<size_t>(n_head_kv) +
+                     static_cast<size_t>(kh)) *
+                        4 +
+                    blk;
+                block_q4_1* kb =
+                    reinterpret_cast<block_q4_1*>(k_cache_q4_1) + block_idx;
+                block_q4_1* vb =
+                    reinterpret_cast<block_q4_1*>(v_cache_q4_1) + block_idx;
+                q4_1_quantize_group4(val, sublane, submask, kb);
+                q4_1_quantize_group4(vv, sublane, submask, vb);
+            }
+        }
+    }
+    (void)swa_window;
+}
+
+
 // ===========================================================================
 // Activation kernels
 // ===========================================================================
@@ -1087,6 +1404,134 @@ int baku2_qk_norm_rope_kv_write_f16(
             q_norm_w,
             k_norm_w,
             positions_dev,
+            k_cache_f16,
+            v_cache_f16,
+            k_cache_q4_1,
+            v_cache_q4_1,
+            kv_is_q4_1,
+            n_tokens,
+            n_head,
+            n_head_kv,
+            head_dim,
+            is_swa,
+            swa_window,
+            max_ctx,
+            rope_theta,
+            rms_eps);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+int baku2_qk_norm_rope_kv_write_f16_paged(
+    uint16_t* q,
+    uint16_t* k,
+    const uint16_t* v,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    const int32_t* positions_dev,
+    const int32_t* slot_ids_dev,
+    const int32_t* page_tables_dev,
+    int max_pages_per_slot,
+    int page_size,
+    uint16_t* k_cache_f16,
+    uint16_t* v_cache_f16,
+    void* k_cache_q4_1,
+    void* v_cache_q4_1,
+    int kv_is_q4_1,
+    int n_tokens,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int is_swa,
+    int swa_window,
+    int swa_ring_cap,
+    int max_ctx,
+    float rope_theta,
+    float rms_eps,
+    void* stream) {
+    if (n_tokens <= 0) return 0;
+    if (q == nullptr || k == nullptr || positions_dev == nullptr ||
+        slot_ids_dev == nullptr || n_head <= 0 || n_head_kv <= 0 ||
+        head_dim <= 0 || head_dim > kQkBlock) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (is_swa != 0) {
+        if (k_cache_f16 == nullptr || v_cache_f16 == nullptr || swa_ring_cap <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+    } else {
+        if (page_tables_dev == nullptr || max_pages_per_slot <= 0 || page_size <= 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (kv_is_q4_1 != 0) {
+            if ((head_dim & 31) != 0 || k_cache_q4_1 == nullptr || v_cache_q4_1 == nullptr) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+        } else if (k_cache_f16 == nullptr || v_cache_f16 == nullptr) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+    }
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    bool qk_vec_ok =
+        head_dim == 128 && aligned16_ptr(q) && aligned16_ptr(k) &&
+        aligned16_ptr(v) && aligned16_ptr(q_norm_w) && aligned16_ptr(k_norm_w);
+    if (qk_vec_ok) {
+        if (is_swa != 0) {
+            qk_vec_ok = aligned16_ptr(k_cache_f16) && aligned16_ptr(v_cache_f16);
+        } else if (kv_is_q4_1 != 0) {
+            qk_vec_ok = aligned4_ptr(k_cache_q4_1) && aligned4_ptr(v_cache_q4_1);
+        } else {
+            qk_vec_ok = aligned16_ptr(k_cache_f16) && aligned16_ptr(v_cache_f16);
+        }
+    }
+    if (qk_vec_ok) {
+        constexpr int kQkVecBlock = 256;
+        constexpr int kTasksPerBlock = (kQkVecBlock / 32) * 2;
+        const int64_t total_tasks =
+            static_cast<int64_t>(n_tokens) * (n_head + n_head_kv);
+        const unsigned blocks = static_cast<unsigned>(
+            (total_tasks + kTasksPerBlock - 1) / kTasksPerBlock);
+        qk_norm_rope_kv_write_f16_hd128_paged_kernel<<<blocks, kQkVecBlock, 0, s>>>(
+            q,
+            k,
+            v,
+            q_norm_w,
+            k_norm_w,
+            positions_dev,
+            slot_ids_dev,
+            page_tables_dev,
+            max_pages_per_slot,
+            page_size,
+            swa_ring_cap,
+            k_cache_f16,
+            v_cache_f16,
+            k_cache_q4_1,
+            v_cache_q4_1,
+            kv_is_q4_1,
+            n_tokens,
+            n_head,
+            n_head_kv,
+            head_dim,
+            is_swa,
+            swa_window,
+            max_ctx,
+            rope_theta,
+            rms_eps);
+    } else {
+        const dim3 grid(static_cast<unsigned>(n_tokens),
+                        static_cast<unsigned>(n_head + n_head_kv));
+        qk_norm_rope_kv_write_f16_paged_kernel<<<grid, kQkBlock, 0, s>>>(
+            q,
+            k,
+            v,
+            q_norm_w,
+            k_norm_w,
+            positions_dev,
+            slot_ids_dev,
+            page_tables_dev,
+            max_pages_per_slot,
+            page_size,
+            swa_ring_cap,
             k_cache_f16,
             v_cache_f16,
             k_cache_q4_1,

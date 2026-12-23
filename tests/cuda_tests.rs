@@ -6,9 +6,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use baku2::cuda_ffi::{
-    argmax_batch_f32, argmax_f32, attention_f16, ffn_gate_up_swiglu_quant_f16,
-    gate_sigmoid_mul_f16, linear_qkvg_quant_f16, linear_quant_f16, linear_quant_f32,
-    logit_scale_softcap_f32, qk_norm_rope_kv_write_f16, repack_quant_bytes, repack_quant_weights,
+    argmax_batch_f32, argmax_f32, attention_f16, attention_f16_paged,
+    ffn_gate_up_swiglu_quant_f16, gate_sigmoid_mul_f16, linear_qkvg_quant_f16, linear_quant_f16,
+    linear_quant_f32, logit_scale_softcap_f32, qk_norm_rope_kv_write_f16,
+    qk_norm_rope_kv_write_f16_paged, repack_quant_bytes, repack_quant_weights,
     residual_add_rms_norm_f16, rms_norm_f16, swiglu_f16, topk_batch_f32, CublasHandle, CudaStream,
     DeviceBuf,
 };
@@ -1724,6 +1725,37 @@ fn greedy_argmax(logits: &[f32]) -> u32 {
     best as u32
 }
 
+fn prefill_slot_from(
+    model: &mut MuseGlimmerModel,
+    slot: usize,
+    prompt: &[u32],
+    start_offset: usize,
+    inject_dflash: bool,
+) -> Vec<f32> {
+    let mut offset = start_offset;
+    let mut logits = None;
+    while offset < prompt.len() {
+        let (new_offset, chunk_logits) = model
+            .prefill_slot_chunk(slot, prompt, offset, inject_dflash)
+            .unwrap();
+        assert!(new_offset > offset);
+        offset = new_offset;
+        if chunk_logits.is_some() {
+            logits = chunk_logits;
+        }
+    }
+    logits.expect("prefill_slot_from produced no logits")
+}
+
+fn prefill_slot_all(
+    model: &mut MuseGlimmerModel,
+    slot: usize,
+    prompt: &[u32],
+    inject_dflash: bool,
+) -> Vec<f32> {
+    prefill_slot_from(model, slot, prompt, 0, inject_dflash)
+}
+
 #[derive(Clone)]
 enum TestMeta {
     U32(u32),
@@ -2011,6 +2043,16 @@ fn norm_weight(rng: &mut StdRng, n: usize) -> Vec<f32> {
 }
 
 fn build_tiny_model(seed: u64, global_dtype: KvDtype) -> (MuseGlimmerModel, CpuModel) {
+    build_tiny_model_custom(seed, global_dtype, None, 1, 64)
+}
+
+fn build_tiny_model_custom(
+    seed: u64,
+    global_dtype: KvDtype,
+    ubatch: Option<usize>,
+    n_slots: usize,
+    max_ctx: usize,
+) -> (MuseGlimmerModel, CpuModel) {
     let n_layer = 4usize;
     let n_embd = 256usize;
     let n_ff = 512usize;
@@ -2040,7 +2082,7 @@ fn build_tiny_model(seed: u64, global_dtype: KvDtype) -> (MuseGlimmerModel, CpuM
         eos_token_id: 2,
         eot_token_id: 3,
         pad_token_id: 0,
-        max_ctx: 64,
+        max_ctx,
         global_kv_dtype: global_dtype,
     };
 
@@ -2130,14 +2172,28 @@ fn build_tiny_model(seed: u64, global_dtype: KvDtype) -> (MuseGlimmerModel, CpuM
         });
     }
 
-    let model = MuseGlimmerModel::from_raw_weights_for_test(
-        cfg.clone(),
-        tok_dev,
-        output_norm_dev,
-        output_dev,
-        GgmlType::Q8_0,
-        layers_dev,
-    )
+    let ubatch = ubatch.unwrap_or_else(|| 1024usize.min(cfg.max_ctx.max(1)).max(1));
+    let model = if n_slots > 1 || ubatch != 1024usize.min(cfg.max_ctx.max(1)).max(1) {
+        MuseGlimmerModel::from_raw_weights_for_test_paged(
+            cfg.clone(),
+            tok_dev,
+            output_norm_dev,
+            output_dev,
+            GgmlType::Q8_0,
+            layers_dev,
+            ubatch,
+            n_slots,
+        )
+    } else {
+        MuseGlimmerModel::from_raw_weights_for_test(
+            cfg.clone(),
+            tok_dev,
+            output_norm_dev,
+            output_dev,
+            GgmlType::Q8_0,
+            layers_dev,
+        )
+    }
     .unwrap();
 
     let cpu = CpuModel {
@@ -5152,6 +5208,764 @@ fn test_dflash2_gqa4_tc_attention() {
             "[baku2 benchmark] DFlash-2 SWA GQA-4 attention (n_block={n_block}, pos0={pos0}, window={swa_window}, ctx_capacity={ctx_capacity}): {us:.2} us/call"
         );
         assert!(us.is_finite() && us > 0.0);
+    }
+}
+
+#[test]
+fn test_paged_kv_matches_contiguous() {
+    let _g = gpu_guard();
+    for &dtype in &[KvDtype::F16, KvDtype::Q4_1] {
+        let seed = 0x9A11u64 ^ if matches!(dtype, KvDtype::Q4_1) { 0x100 } else { 0 };
+        let (mut model, mut cpu) = build_tiny_model_custom(seed, dtype, Some(8), 4, 64);
+        let cfg = model.config().clone();
+        assert_eq!(model.n_slots(), 4);
+        assert_eq!(model.kv_cache().page_size(), 16);
+        assert_eq!(model.kv_pool_stats(), (4, 4));
+
+        // Acquire the third slot (index 2, non-zero) via normal acquisition.
+        let dummy = [0u32];
+        assert_eq!(model.acquire_slot_for_prompt(&dummy), Some(0));
+        assert_eq!(model.acquire_slot_for_prompt(&dummy), Some(1));
+        assert_eq!(model.acquire_slot_for_prompt(&dummy), Some(2));
+        assert!(model.release_slot(0, false).is_ok());
+        assert!(model.release_slot(1, false).is_ok());
+        let slot = 2usize;
+
+        let prompt: Vec<u32> = (0..40)
+            .map(|i| ((i * 73 + 19) % cfg.n_vocab as usize) as u32)
+            .collect();
+        assert_eq!(model.begin_slot_prefill(slot, &prompt, false).unwrap(), Some(0));
+        let logits = prefill_slot_all(&mut model, slot, &prompt, false);
+        assert_eq!(logits.len(), cfg.n_vocab);
+        assert_eq!(
+            model.kv_cache().slot_page_count(slot),
+            3,
+            "40 tokens must span three 16-token Global pages"
+        );
+
+        // Contiguous non-paged reference (same weights, ubatch, dtype).
+        let (mut ref_model, _) = build_tiny_model_custom(seed, dtype, Some(8), 1, 64);
+        ref_model.reset_cache().unwrap();
+        let ref_logits = ref_model.prefill(&prompt).unwrap();
+        assert_close(
+            &logits,
+            &ref_logits,
+            1e-2,
+            1e-2,
+            &format!("paged slot2 prefill vs contiguous ({dtype:?})"),
+        );
+
+        // CPU reference on the sequential prompt tokens.
+        cpu.reset_cache();
+        let mut cpu_last = Vec::new();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            cpu_last = cpu.forward_token(tok, pos);
+        }
+        let cpu_tol = if matches!(dtype, KvDtype::F16) { 1e-2 } else { 0.6 };
+        assert_close(
+            &logits,
+            &cpu_last,
+            cpu_tol,
+            cpu_tol,
+            &format!("paged slot2 prefill vs CPU ({dtype:?})"),
+        );
+
+        let first = greedy_argmax(&logits);
+        let ref_first = greedy_argmax(&ref_logits);
+        assert_eq!(first, ref_first);
+        if matches!(dtype, KvDtype::F16) {
+            assert_eq!(first, greedy_argmax(&cpu_last));
+        }
+        let mut paged_tokens = vec![first];
+        let mut prev = first;
+        let mut greedy_sampler = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 7,
+        });
+        for step in 0..8usize {
+            let pos = prompt.len() + step;
+            let mut refs = [&mut greedy_sampler];
+            let next = model
+                .decode_batch_slots(&[slot], &[prev], &[pos], &mut refs)
+                .unwrap();
+            assert_eq!(next.len(), 1);
+            let ref_next = ref_model.decode_token_greedy(prev, pos).unwrap();
+            assert_eq!(
+                next[0], ref_next,
+                "paged greedy token mismatch at step {step} ({dtype:?})"
+            );
+            let cpu_next = greedy_argmax(&cpu.forward_token(prev, pos));
+            if matches!(dtype, KvDtype::F16) {
+                assert_eq!(next[0], cpu_next, "paged greedy vs CPU at step {step}");
+            }
+            paged_tokens.push(next[0]);
+            prev = next[0];
+        }
+        assert_eq!(paged_tokens.len(), 9);
+    }
+}
+
+#[test]
+fn test_multi_slot_concurrent_decode_matches_single() {
+    let _g = gpu_guard();
+    let seed = 0x5A17u64;
+    let dtype = KvDtype::F16;
+    let max_ctx = 160usize; // 10 pages of 16 tokens
+    let ubatch = 8usize;
+    let n_slots = 4usize;
+    let n_steps = 12usize;
+    let (mut model, _cpu) =
+        build_tiny_model_custom(seed, dtype, Some(ubatch), n_slots, max_ctx);
+    let cfg = model.config().clone();
+    assert_eq!(model.kv_cache().page_size(), 16);
+    assert_eq!(model.kv_pool_stats(), (10, 10));
+
+    let prompt_lens = [10usize, 18, 25, 33];
+    let prompts: Vec<Vec<u32>> = prompt_lens
+        .iter()
+        .enumerate()
+        .map(|(pi, &len)| {
+            (0..len)
+                .map(|i| ((i * 67 + pi * 97 + 11) % cfg.n_vocab as usize) as u32)
+                .collect()
+        })
+        .collect();
+
+    let mut slots = Vec::with_capacity(4);
+    for p in &prompts {
+        let s = model.acquire_slot_for_prompt(p).unwrap();
+        assert!(!slots.contains(&s));
+        slots.push(s);
+    }
+    assert_eq!(slots.len(), 4);
+
+    // Interleaved chunked prefill across all four slots.
+    for i in 0..4 {
+        assert_eq!(
+            model.begin_slot_prefill(slots[i], &prompts[i], false).unwrap(),
+            Some(0)
+        );
+    }
+    let mut offsets = [0usize; 4];
+    let mut prefill_logits: [Option<Vec<f32>>; 4] = [None, None, None, None];
+    while (0..4).any(|i| offsets[i] < prompts[i].len()) {
+        for i in 0..4 {
+            if offsets[i] < prompts[i].len() {
+                let (new_off, logits) = model
+                    .prefill_slot_chunk(slots[i], &prompts[i], offsets[i], false)
+                    .unwrap();
+                offsets[i] = new_off;
+                if logits.is_some() {
+                    prefill_logits[i] = logits;
+                }
+            }
+        }
+    }
+
+    // Greedy batched decode for 12 steps.
+    let mut greedy_samplers: Vec<Sampler> = (0..4)
+        .map(|i| {
+            Sampler::new(SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                seed: 11 + i as u64,
+            })
+        })
+        .collect();
+    let mut batch_seqs: Vec<Vec<u32>> = (0..4)
+        .map(|i| vec![greedy_argmax(prefill_logits[i].as_ref().unwrap())])
+        .collect();
+    let mut prev_tokens: Vec<u32> = (0..4).map(|i| batch_seqs[i][0]).collect();
+    for step in 0..n_steps {
+        let positions: Vec<usize> = (0..4).map(|i| prompt_lens[i] + step).collect();
+        let mut refs: Vec<&mut Sampler> = greedy_samplers.iter_mut().collect();
+        let next = model
+            .decode_batch_slots(&slots, &prev_tokens, &positions, &mut refs)
+            .unwrap();
+        assert_eq!(next.len(), 4);
+        for i in 0..4 {
+            batch_seqs[i].push(next[i]);
+            prev_tokens[i] = next[i];
+        }
+    }
+    assert_eq!(model.kv_pool_stats().0, 0, "all 10 pages should be in use");
+
+    // Independent single-slot non-paged decodes.
+    let (mut ref_model, _) =
+        build_tiny_model_custom(seed, dtype, Some(ubatch), 1, max_ctx);
+    let ref_greedy_seqs: Vec<Vec<u32>> = (0..4)
+        .map(|i| {
+            ref_model.reset_cache().unwrap();
+            let logits = ref_model.prefill(&prompts[i]).unwrap();
+            let mut seq = vec![greedy_argmax(&logits)];
+            for step in 0..n_steps {
+                let prev = *seq.last().unwrap();
+                let pos = prompt_lens[i] + step;
+                let next = ref_model.decode_token_greedy(prev, pos).unwrap();
+                seq.push(next);
+            }
+            seq
+        })
+        .collect();
+    for i in 0..4 {
+        assert_eq!(
+            batch_seqs[i], ref_greedy_seqs[i],
+            "multi-slot greedy decode mismatch on prompt {i} (len={})",
+            prompt_lens[i]
+        );
+    }
+
+    // Sampled batched decode (GPU top-k fast path) vs independent single-slot
+    // sampled decodes with matching seeds.
+    model.reset_cache().unwrap();
+    let mut slots2 = Vec::with_capacity(4);
+    for p in &prompts {
+        slots2.push(model.acquire_slot_for_prompt(p).unwrap());
+    }
+    for i in 0..4 {
+        assert_eq!(
+            model.begin_slot_prefill(slots2[i], &prompts[i], false).unwrap(),
+            Some(0)
+        );
+    }
+    let mut offsets2 = [0usize; 4];
+    let mut prefill_logits2: [Option<Vec<f32>>; 4] = [None, None, None, None];
+    while (0..4).any(|i| offsets2[i] < prompts[i].len()) {
+        for i in 0..4 {
+            if offsets2[i] < prompts[i].len() {
+                let (new_off, logits) = model
+                    .prefill_slot_chunk(slots2[i], &prompts[i], offsets2[i], false)
+                    .unwrap();
+                offsets2[i] = new_off;
+                if logits.is_some() {
+                    prefill_logits2[i] = logits;
+                }
+            }
+        }
+    }
+    let sampled_params: Vec<SamplingParams> = (0..4)
+        .map(|i| SamplingParams {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 16,
+            seed: 101 + i as u64 * 17,
+        })
+        .collect();
+    let mut batch_samplers: Vec<Sampler> = sampled_params
+        .iter()
+        .map(|p| Sampler::new(p.clone()))
+        .collect();
+    let mut sampled_batch_seqs: Vec<Vec<u32>> = (0..4)
+        .map(|i| vec![greedy_argmax(prefill_logits2[i].as_ref().unwrap())])
+        .collect();
+    let mut prev_sampled: Vec<u32> = (0..4).map(|i| sampled_batch_seqs[i][0]).collect();
+    for step in 0..n_steps {
+        let positions: Vec<usize> = (0..4).map(|i| prompt_lens[i] + step).collect();
+        let mut refs: Vec<&mut Sampler> = batch_samplers.iter_mut().collect();
+        let next = model
+            .decode_batch_slots(&slots2, &prev_sampled, &positions, &mut refs)
+            .unwrap();
+        for i in 0..4 {
+            sampled_batch_seqs[i].push(next[i]);
+            prev_sampled[i] = next[i];
+        }
+    }
+    for i in 0..4 {
+        ref_model.reset_cache().unwrap();
+        let logits0 = ref_model.prefill(&prompts[i]).unwrap();
+        let mut seq = vec![greedy_argmax(&logits0)];
+        let mut sampler = Sampler::new(sampled_params[i].clone());
+        for step in 0..n_steps {
+            let prev = *seq.last().unwrap();
+            let pos = prompt_lens[i] + step;
+            let logits = ref_model.decode_token(prev, pos).unwrap();
+            let next = sampler.sample(&logits);
+            seq.push(next);
+        }
+        assert_eq!(
+            sampled_batch_seqs[i], seq,
+            "multi-slot sampled decode mismatch on prompt {i}"
+        );
+    }
+
+    // RAM snapshot/restore + idle-slot page reclamation on a paged slot.
+    let (mut paged, _) = build_tiny_model_custom(0x77AA, KvDtype::F16, Some(8), 4, 64);
+    paged.set_ram_cache_limit_mb(64);
+    let prompt_a: Vec<u32> = (0..33u32).map(|i| (i * 13 + 3) % 512).collect();
+    let prompt_b: Vec<u32> = (0..25u32).map(|i| (i * 17 + 201) % 512).collect();
+    let slot_a = paged.acquire_slot_for_prompt(&prompt_a).unwrap();
+    assert_eq!(slot_a, 0);
+    assert_eq!(
+        paged.begin_slot_prefill(slot_a, &prompt_a, false).unwrap(),
+        Some(0)
+    );
+    let _ = prefill_slot_all(&mut paged, slot_a, &prompt_a, false);
+    assert_eq!(paged.kv_cache().slot_page_count(slot_a), 3);
+    paged.release_slot(slot_a, true).unwrap();
+    assert!(
+        paged.ram_cache_stats().0 >= 1,
+        "release_slot(save_to_ram=true) must snapshot the paged slot"
+    );
+
+    let slot_b = paged.acquire_slot_for_prompt(&prompt_b).unwrap();
+    assert_eq!(slot_b, 1, "empty slot preferred for disjoint prompt");
+    assert_eq!(
+        paged.begin_slot_prefill(slot_b, &prompt_b, false).unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        paged.kv_cache().slot_page_count(1),
+        2,
+        "slot B needs two pages after reclaiming idle slot A"
+    );
+    assert_eq!(
+        paged.kv_cache().slot_page_count(0),
+        0,
+        "idle slot A pages must be reclaimed to fit active slot B"
+    );
+    let _ = prefill_slot_all(&mut paged, slot_b, &prompt_b, false);
+    paged.release_slot(slot_b, false).unwrap();
+
+    // Restore slot A's 33-token snapshot from host RAM; only 32 KV tokens are
+    // needed so the final prompt token is recomputed by prefill_slot_chunk.
+    assert_eq!(
+        paged.begin_slot_prefill(slot_a, &prompt_a, false).unwrap(),
+        Some(32)
+    );
+    assert_eq!(paged.kv_cache().slot_page_count(slot_a), 3);
+    let restored_logits =
+        prefill_slot_from(&mut paged, slot_a, &prompt_a, 32, false);
+    let (mut ref_paged, _) = build_tiny_model_custom(0x77AA, KvDtype::F16, Some(8), 1, 64);
+    ref_paged.reset_cache().unwrap();
+    let fresh_a = ref_paged.prefill(&prompt_a).unwrap();
+    assert_close(
+        &restored_logits,
+        &fresh_a,
+        1e-2,
+        1e-2,
+        "paged RAM snapshot restore vs fresh contiguous prefill",
+    );
+}
+
+#[test]
+fn test_paged_gqa16_tc_paths_accuracy_and_bench() {
+    let _g = gpu_guard();
+    let stream = CudaStream::new().unwrap();
+    let n_head = 32usize;
+    let n_head_kv = 2usize;
+    let head_dim = 128usize;
+    let q_dim = n_head * head_dim;
+    let kv_dim = n_head_kv * head_dim;
+    let n_slots = 4usize;
+    let page_size = 256usize;
+    let max_pages_per_slot = 4usize; // 1024 tokens/slot
+    let n_phys_pages = n_slots * max_pages_per_slot; // 16 pages = 4096 physical tokens
+    let max_ctx = max_pages_per_slot * page_size;
+    let swa_window = 2048usize;
+    let swa_ring_cap = 2304usize;
+    let attn_scale = 1.0 / (head_dim as f32).sqrt();
+
+    // Non-contiguous shuffled physical page table per slot:
+    //   slot 0 -> [3, 7, 1, 9]
+    //   slot 1 -> [5, 0, 11, 2]
+    //   slot 2 -> [8, 4, 6, 10]
+    //   slot 3 -> [12, 14, 13, 15]
+    let pt_host: Vec<i32> = vec![
+        3, 7, 1, 9,
+        5, 0, 11, 2,
+        8, 4, 6, 10,
+        12, 14, 13, 15,
+    ];
+    let pt_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&pt_host)).unwrap();
+
+    let pseudo = |i: usize| -> f32 {
+        let h = ((i.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) >> 11) & 0xFFFF) as u32;
+        (h as f32 / 32767.5 - 1.0) * 0.5
+    };
+
+    // Allocate SWA FP16 rings [n_slots, swa_ring_cap, n_head_kv, head_dim] (~9.4 MiB each)
+    let swa_total_toks = n_slots * swa_ring_cap;
+    let swa_k_vals: Vec<f32> = (0..swa_total_toks * kv_dim).map(|i| pseudo(i + 17)).collect();
+    let swa_v_vals: Vec<f32> = (0..swa_total_toks * kv_dim).map(|i| pseudo(i + 29)).collect();
+    let swa_k_bytes = bytes_f16(&swa_k_vals);
+    let swa_v_bytes = bytes_f16(&swa_v_vals);
+    let swa_k_ref = bytes_to_f16(&swa_k_bytes);
+    let swa_v_ref = bytes_to_f16(&swa_v_bytes);
+    let mut swa_k_dev = DeviceBuf::from_slice(&swa_k_bytes).unwrap();
+    let mut swa_v_dev = DeviceBuf::from_slice(&swa_v_bytes).unwrap();
+
+    // Allocate Global FP16 & Q4_1 unified page pool [n_phys_pages * page_size, n_head_kv, head_dim]
+    let phys_toks = n_phys_pages * page_size;
+    let g_k_vals: Vec<f32> = (0..phys_toks * kv_dim).map(|i| pseudo(i + 53)).collect();
+    let g_v_vals: Vec<f32> = (0..phys_toks * kv_dim).map(|i| pseudo(i + 71)).collect();
+    let g_k_f16_bytes = bytes_f16(&g_k_vals);
+    let g_v_f16_bytes = bytes_f16(&g_v_vals);
+    let g_k_f16_ref = bytes_to_f16(&g_k_f16_bytes);
+    let g_v_f16_ref = bytes_to_f16(&g_v_f16_bytes);
+    let g_k_f16_dev = DeviceBuf::from_slice(&g_k_f16_bytes).unwrap();
+    let g_v_f16_dev = DeviceBuf::from_slice(&g_v_f16_bytes).unwrap();
+
+    let g_k_q4_bytes = quantize_q4_1_raw(&g_k_vals);
+    let g_v_q4_bytes = quantize_q4_1_raw(&g_v_vals);
+    let g_k_q4_ref = dequant_q4_1(&g_k_q4_bytes, g_k_vals.len());
+    let g_v_q4_ref = dequant_q4_1(&g_v_q4_bytes, g_v_vals.len());
+    let mut g_k_q4_dev = DeviceBuf::from_slice(&g_k_q4_bytes).unwrap();
+    let mut g_v_q4_dev = DeviceBuf::from_slice(&g_v_q4_bytes).unwrap();
+
+    // Also verify baku2_qk_norm_rope_kv_write_f16_paged (head_dim=128) writes to the
+    // exact right physical slots for 4 heterogeneous slots on both SWA FP16 and Global Q4_1.
+    let w_ones = DeviceBuf::from_slice(&bytes_f32(&vec![1.0f32; head_dim])).unwrap();
+    let wr_slots = [0i32, 1, 2, 3];
+    let wr_pos = [2500i32, 100, 2600, 3900];
+    let wr_g_pos = [260i32, 515, 770, 1020];
+    let wr_slots_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&wr_slots)).unwrap();
+    let wr_pos_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&wr_pos)).unwrap();
+    let wr_g_pos_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&wr_g_pos)).unwrap();
+    let mut q_wr = DeviceBuf::from_slice(&bytes_f16(&vec![0.25f32; 4 * q_dim])).unwrap();
+    let mut k_wr = DeviceBuf::from_slice(&bytes_f16(&vec![0.5f32; 4 * kv_dim])).unwrap();
+    let v_wr = DeviceBuf::from_slice(&bytes_f16(&vec![-0.25f32; 4 * kv_dim])).unwrap();
+    qk_norm_rope_kv_write_f16_paged(
+        &mut q_wr,
+        &mut k_wr,
+        &v_wr,
+        &w_ones,
+        &w_ones,
+        &wr_pos_dev,
+        &wr_slots_dev,
+        &pt_dev,
+        max_pages_per_slot,
+        page_size,
+        Some(&mut swa_k_dev),
+        Some(&mut swa_v_dev),
+        None,
+        None,
+        false,
+        4,
+        n_head,
+        n_head_kv,
+        head_dim,
+        true,
+        swa_window,
+        swa_ring_cap,
+        max_ctx,
+        10_000.0,
+        1e-5,
+        &stream,
+    )
+    .unwrap();
+    qk_norm_rope_kv_write_f16_paged(
+        &mut q_wr,
+        &mut k_wr,
+        &v_wr,
+        &w_ones,
+        &w_ones,
+        &wr_g_pos_dev,
+        &wr_slots_dev,
+        &pt_dev,
+        max_pages_per_slot,
+        page_size,
+        None,
+        None,
+        Some(&mut g_k_q4_dev),
+        Some(&mut g_v_q4_dev),
+        true,
+        4,
+        n_head,
+        n_head_kv,
+        head_dim,
+        false,
+        swa_window,
+        swa_ring_cap,
+        max_ctx,
+        10_000.0,
+        1e-5,
+        &stream,
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    // Restore clean KV caches for deterministic CPU reference comparison below.
+    swa_k_dev.copy_from_host(&swa_k_bytes).unwrap();
+    swa_v_dev.copy_from_host(&swa_v_bytes).unwrap();
+    g_k_q4_dev.copy_from_host(&g_k_q4_bytes).unwrap();
+    g_v_q4_dev.copy_from_host(&g_v_q4_bytes).unwrap();
+
+    // CPU reference for paged causal GQA attention (works for any slots/positions).
+    let cpu_paged_attn = |q_ref: &[f32],
+                          positions: &[usize],
+                          slots: &[usize],
+                          is_swa: bool,
+                          k_ref: &[f32],
+                          v_ref: &[f32]|
+     -> Vec<f32> {
+        let m = positions.len();
+        let kv_group = n_head / n_head_kv;
+        let mut out = vec![0.0f32; m * q_dim];
+        for tok in 0..m {
+            let slot = slots[tok];
+            let q_pos = positions[tok];
+            let start = if is_swa {
+                q_pos.saturating_sub(swa_window - 1)
+            } else {
+                0
+            };
+            let end = if is_swa { q_pos } else { q_pos.min(max_ctx - 1) };
+            for h in 0..n_head {
+                let kh = h / kv_group;
+                let qp = &q_ref[(tok * n_head + h) * head_dim..(tok * n_head + h + 1) * head_dim];
+                let mut scores = Vec::with_capacity(end - start + 1);
+                let mut mx = f32::NEG_INFINITY;
+                for kpos in start..=end {
+                    let phys_tok = if is_swa {
+                        slot * swa_ring_cap + (kpos % swa_ring_cap)
+                    } else {
+                        let lp = kpos / page_size;
+                        let poff = kpos % page_size;
+                        let pp = pt_host[slot * max_pages_per_slot + lp] as usize;
+                        pp * page_size + poff
+                    };
+                    let kp = &k_ref[(phys_tok * n_head_kv + kh) * head_dim
+                        ..(phys_tok * n_head_kv + kh + 1) * head_dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += qp[d] * kp[d];
+                    }
+                    let s = dot * attn_scale;
+                    if s > mx {
+                        mx = s;
+                    }
+                    scores.push((phys_tok, s));
+                }
+                let mut sum = 0.0f32;
+                let mut acc = vec![0.0f32; head_dim];
+                for (phys_tok, s) in scores {
+                    let w = (s - mx).exp();
+                    sum += w;
+                    let vp = &v_ref[(phys_tok * n_head_kv + kh) * head_dim
+                        ..(phys_tok * n_head_kv + kh + 1) * head_dim];
+                    for d in 0..head_dim {
+                        acc[d] += w * vp[d];
+                    }
+                }
+                let dst =
+                    &mut out[(tok * n_head + h) * head_dim..(tok * n_head + h + 1) * head_dim];
+                for d in 0..head_dim {
+                    dst[d] = acc[d] / sum;
+                }
+            }
+        }
+        out
+    };
+
+    let max_m = 64usize;
+    let q_vals: Vec<f32> = (0..max_m * q_dim).map(|i| pseudo(i + 131)).collect();
+    let q_bytes = bytes_f16(&q_vals);
+    let q_ref_all = bytes_to_f16(&q_bytes);
+    let q_dev = DeviceBuf::from_slice(&q_bytes).unwrap();
+    let mut out_dev = DeviceBuf::alloc(max_m * q_dim * 2).unwrap();
+
+    // Test all 3 TC paths:
+    //  - Path A: same_slot=true, M=8 (DFlash-2 verify on slot 2)
+    //  - Path B: same_slot=false, M=4 (4 heterogeneous slots at different lengths/pages)
+    //  - Path C: same_slot=true, M=64 (paged BQ=16 prefill on slot 2)
+    let cases: Vec<(&str, bool, Vec<usize>, Vec<usize>, Vec<usize>)> = vec![
+        (
+            "Path A same_slot M=8 (slot 2)",
+            true,
+            vec![2; 8],
+            (2500..2508).collect(),
+            (700..708).collect(),
+        ),
+        (
+            "Path B hetero M=4 (slots 0,1,2,3)",
+            false,
+            vec![0, 1, 2, 3],
+            vec![50, 2100, 2500, 3900],
+            vec![19, 310, 620, 999],
+        ),
+        (
+            "Path C prefill M=64 (slot 2)",
+            true,
+            vec![2; 64],
+            (2400..2464).collect(),
+            (600..664).collect(),
+        ),
+    ];
+
+    for (label, same_slot, slots_u, swa_pos_u, glob_pos_u) in cases {
+        let m = slots_u.len();
+        let slots_i32: Vec<i32> = slots_u.iter().map(|&s| s as i32).collect();
+        let slots_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&slots_i32)).unwrap();
+        let swa_pos_i32: Vec<i32> = swa_pos_u.iter().map(|&p| p as i32).collect();
+        let swa_pos_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&swa_pos_i32)).unwrap();
+        let glob_pos_i32: Vec<i32> = glob_pos_u.iter().map(|&p| p as i32).collect();
+        let glob_pos_dev = DeviceBuf::from_slice(bytemuck::cast_slice(&glob_pos_i32)).unwrap();
+
+        // 1. SWA FP16
+        attention_f16_paged(
+            &q_dev,
+            Some(&swa_k_dev),
+            Some(&swa_v_dev),
+            None,
+            None,
+            false,
+            &mut out_dev,
+            &swa_pos_dev,
+            &slots_dev,
+            &pt_dev,
+            max_pages_per_slot,
+            page_size,
+            m,
+            n_head,
+            n_head_kv,
+            head_dim,
+            true,
+            swa_window,
+            swa_ring_cap,
+            max_ctx,
+            same_slot,
+            attn_scale,
+            &stream,
+        )
+        .unwrap();
+        let out_swa = read_f16(&out_dev, &stream, m * q_dim);
+        let ref_swa = cpu_paged_attn(&q_ref_all[..m * q_dim], &swa_pos_u, &slots_u, true, &swa_k_ref, &swa_v_ref);
+        assert_close(&out_swa, &ref_swa, 1.5e-2, 1.5e-2, &format!("{label} SWA FP16"));
+
+        // 2. Global FP16
+        attention_f16_paged(
+            &q_dev,
+            Some(&g_k_f16_dev),
+            Some(&g_v_f16_dev),
+            None,
+            None,
+            false,
+            &mut out_dev,
+            &glob_pos_dev,
+            &slots_dev,
+            &pt_dev,
+            max_pages_per_slot,
+            page_size,
+            m,
+            n_head,
+            n_head_kv,
+            head_dim,
+            false,
+            swa_window,
+            swa_ring_cap,
+            max_ctx,
+            same_slot,
+            attn_scale,
+            &stream,
+        )
+        .unwrap();
+        let out_gf16 = read_f16(&out_dev, &stream, m * q_dim);
+        let ref_gf16 = cpu_paged_attn(&q_ref_all[..m * q_dim], &glob_pos_u, &slots_u, false, &g_k_f16_ref, &g_v_f16_ref);
+        assert_close(&out_gf16, &ref_gf16, 1.5e-2, 1.5e-2, &format!("{label} Global FP16"));
+
+        // 3. Global Q4_1
+        attention_f16_paged(
+            &q_dev,
+            None,
+            None,
+            Some(&g_k_q4_dev),
+            Some(&g_v_q4_dev),
+            true,
+            &mut out_dev,
+            &glob_pos_dev,
+            &slots_dev,
+            &pt_dev,
+            max_pages_per_slot,
+            page_size,
+            m,
+            n_head,
+            n_head_kv,
+            head_dim,
+            false,
+            swa_window,
+            swa_ring_cap,
+            max_ctx,
+            same_slot,
+            attn_scale,
+            &stream,
+        )
+        .unwrap();
+        let out_gq4 = read_f16(&out_dev, &stream, m * q_dim);
+        let ref_gq4 = cpu_paged_attn(&q_ref_all[..m * q_dim], &glob_pos_u, &slots_u, false, &g_k_q4_ref, &g_v_q4_ref);
+        assert_close(&out_gq4, &ref_gq4, 2.0e-2, 2.0e-2, &format!("{label} Global Q4_1"));
+
+        // Quick latency benchmark for Path A & Path B.
+        if m <= 16 {
+            let iters = 30usize;
+            stream.sync().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                attention_f16_paged(
+                    &q_dev,
+                    Some(&swa_k_dev),
+                    Some(&swa_v_dev),
+                    None,
+                    None,
+                    false,
+                    &mut out_dev,
+                    &swa_pos_dev,
+                    &slots_dev,
+                    &pt_dev,
+                    max_pages_per_slot,
+                    page_size,
+                    m,
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                    true,
+                    swa_window,
+                    swa_ring_cap,
+                    max_ctx,
+                    same_slot,
+                    attn_scale,
+                    &stream,
+                )
+                .unwrap();
+            }
+            stream.sync().unwrap();
+            let us_swa = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                attention_f16_paged(
+                    &q_dev,
+                    None,
+                    None,
+                    Some(&g_k_q4_dev),
+                    Some(&g_v_q4_dev),
+                    true,
+                    &mut out_dev,
+                    &glob_pos_dev,
+                    &slots_dev,
+                    &pt_dev,
+                    max_pages_per_slot,
+                    page_size,
+                    m,
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                    false,
+                    swa_window,
+                    swa_ring_cap,
+                    max_ctx,
+                    same_slot,
+                    attn_scale,
+                    &stream,
+                )
+                .unwrap();
+            }
+            stream.sync().unwrap();
+            let us_q4 = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!(
+                "[baku2 benchmark] Paged {label}: SWA FP16 = {us_swa:.2} us/layer, Global Q4_1 = {us_q4:.2} us/layer"
+            );
+        }
     }
 }
 

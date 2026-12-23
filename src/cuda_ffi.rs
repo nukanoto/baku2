@@ -264,6 +264,61 @@ mod raw {
             attn_scale: f32,
             stream: *mut c_void,
         ) -> i32;
+
+        pub fn baku2_qk_norm_rope_kv_write_f16_paged(
+            q: *mut u16,
+            k: *mut u16,
+            v: *const u16,
+            q_norm_w: *const f32,
+            k_norm_w: *const f32,
+            positions_dev: *const i32,
+            slot_ids_dev: *const i32,
+            page_tables_dev: *const i32,
+            max_pages_per_slot: i32,
+            page_size: i32,
+            k_cache_f16: *mut u16,
+            v_cache_f16: *mut u16,
+            k_cache_q4_1: *mut c_void,
+            v_cache_q4_1: *mut c_void,
+            kv_is_q4_1: i32,
+            n_tokens: i32,
+            n_head: i32,
+            n_head_kv: i32,
+            head_dim: i32,
+            is_swa: i32,
+            swa_window: i32,
+            swa_ring_cap: i32,
+            max_ctx: i32,
+            rope_theta: f32,
+            rms_eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_attention_f16_paged(
+            q: *const u16,
+            k_cache_f16: *const u16,
+            v_cache_f16: *const u16,
+            k_cache_q4_1: *const c_void,
+            v_cache_q4_1: *const c_void,
+            kv_is_q4_1: i32,
+            out: *mut u16,
+            positions_dev: *const i32,
+            slot_ids_dev: *const i32,
+            page_tables_dev: *const i32,
+            max_pages_per_slot: i32,
+            page_size: i32,
+            n_tokens: i32,
+            n_head: i32,
+            n_head_kv: i32,
+            head_dim: i32,
+            is_swa: i32,
+            swa_window: i32,
+            swa_ring_cap: i32,
+            max_ctx: i32,
+            same_slot: i32,
+            attn_scale: f32,
+            stream: *mut c_void,
+        ) -> i32;
     }
 
     #[cfg(not(has_cuda))]
@@ -610,6 +665,65 @@ mod raw {
         ) -> i32 {
             NO_CUDA
         }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_qk_norm_rope_kv_write_f16_paged(
+            q: *mut u16,
+            k: *mut u16,
+            v: *const u16,
+            q_norm_w: *const f32,
+            k_norm_w: *const f32,
+            positions_dev: *const i32,
+            slot_ids_dev: *const i32,
+            page_tables_dev: *const i32,
+            max_pages_per_slot: i32,
+            page_size: i32,
+            k_cache_f16: *mut u16,
+            v_cache_f16: *mut u16,
+            k_cache_q4_1: *mut c_void,
+            v_cache_q4_1: *mut c_void,
+            kv_is_q4_1: i32,
+            n_tokens: i32,
+            n_head: i32,
+            n_head_kv: i32,
+            head_dim: i32,
+            is_swa: i32,
+            swa_window: i32,
+            swa_ring_cap: i32,
+            max_ctx: i32,
+            rope_theta: f32,
+            rms_eps: f32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_attention_f16_paged(
+            q: *const u16,
+            k_cache_f16: *const u16,
+            v_cache_f16: *const u16,
+            k_cache_q4_1: *const c_void,
+            v_cache_q4_1: *const c_void,
+            kv_is_q4_1: i32,
+            out: *mut u16,
+            positions_dev: *const i32,
+            slot_ids_dev: *const i32,
+            page_tables_dev: *const i32,
+            max_pages_per_slot: i32,
+            page_size: i32,
+            n_tokens: i32,
+            n_head: i32,
+            n_head_kv: i32,
+            head_dim: i32,
+            is_swa: i32,
+            swa_window: i32,
+            swa_ring_cap: i32,
+            max_ctx: i32,
+            same_slot: i32,
+            attn_scale: f32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
     }
 
     #[cfg(not(has_cuda))]
@@ -763,6 +877,35 @@ impl DeviceBuf {
         let stream = stream.into().unwrap_or_else(null_mut);
         check(unsafe {
             raw::baku2_cuda_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len(), stream)
+        })
+    }
+
+    /// Copy device bytes at `byte_offset` into host memory using an explicit
+    /// stream (symmetric to [`Self::copy_from_host_at_on`]).
+    pub fn copy_to_host_at_on<T: Into<Option<*mut c_void>>>(
+        &self,
+        byte_offset: usize,
+        dst: &mut [u8],
+        stream: T,
+    ) -> Result<()> {
+        if byte_offset
+            .checked_add(dst.len())
+            .map(|end| end > self.bytes)
+            .unwrap_or(true)
+        {
+            bail!(
+                "device copy at offset {byte_offset} of {} bytes exceeds device buffer size {}",
+                dst.len(),
+                self.bytes
+            );
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let stream = stream.into().unwrap_or_else(null_mut);
+        let src = unsafe { (self.ptr as *const u8).add(byte_offset) as *const c_void };
+        check(unsafe {
+            raw::baku2_cuda_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, src, dst.len(), stream)
         })
     }
 
@@ -1320,6 +1463,172 @@ pub fn attention_f16(
             if is_swa { 1 } else { 0 },
             swa_window_i,
             max_ctx_i,
+            attn_scale,
+            stream.raw(),
+        )
+    })
+}
+
+/// Paged-KV variant of [`qk_norm_rope_kv_write_f16`] for multi-slot unified
+/// global page pools and per-slot SWA rings.
+#[allow(clippy::too_many_arguments)]
+pub fn qk_norm_rope_kv_write_f16_paged(
+    q: &mut DeviceBuf,
+    k: &mut DeviceBuf,
+    v: &DeviceBuf,
+    q_norm_w: &DeviceBuf,
+    k_norm_w: &DeviceBuf,
+    positions_dev: &DeviceBuf,
+    slot_ids_dev: &DeviceBuf,
+    page_tables_dev: &DeviceBuf,
+    max_pages_per_slot: usize,
+    page_size: usize,
+    k_cache_f16: Option<&mut DeviceBuf>,
+    v_cache_f16: Option<&mut DeviceBuf>,
+    k_cache_q4_1: Option<&mut DeviceBuf>,
+    v_cache_q4_1: Option<&mut DeviceBuf>,
+    kv_is_q4_1: bool,
+    n_tokens: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    is_swa: bool,
+    swa_window: usize,
+    swa_ring_cap: usize,
+    max_ctx: usize,
+    rope_theta: f32,
+    rms_eps: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let max_pages_i = as_i32(max_pages_per_slot, "max_pages_per_slot")?;
+    let page_size_i = as_i32(page_size, "page_size")?;
+    let n_tokens_i = as_i32(n_tokens, "n_tokens")?;
+    let n_head_i = as_i32(n_head, "n_head")?;
+    let n_head_kv_i = as_i32(n_head_kv, "n_head_kv")?;
+    let head_dim_i = as_i32(head_dim, "head_dim")?;
+    let swa_window_i = as_i32(swa_window, "swa_window")?;
+    let swa_ring_cap_i = as_i32(swa_ring_cap, "swa_ring_cap")?;
+    let max_ctx_i = as_i32(max_ctx, "max_ctx")?;
+
+    let k_f16_ptr = k_cache_f16
+        .map(|b| b.as_ptr() as *mut u16)
+        .unwrap_or(null_mut());
+    let v_f16_ptr = v_cache_f16
+        .map(|b| b.as_ptr() as *mut u16)
+        .unwrap_or(null_mut());
+    let k_q41_ptr = k_cache_q4_1
+        .map(|b| b.as_ptr())
+        .unwrap_or(null_mut());
+    let v_q41_ptr = v_cache_q4_1
+        .map(|b| b.as_ptr())
+        .unwrap_or(null_mut());
+
+    check(unsafe {
+        raw::baku2_qk_norm_rope_kv_write_f16_paged(
+            q.as_mut_ptr() as *mut u16,
+            k.as_mut_ptr() as *mut u16,
+            v.as_ptr() as *const u16,
+            q_norm_w.as_ptr() as *const f32,
+            k_norm_w.as_ptr() as *const f32,
+            positions_dev.as_ptr() as *const i32,
+            slot_ids_dev.as_ptr() as *const i32,
+            page_tables_dev.as_ptr() as *const i32,
+            max_pages_i,
+            page_size_i,
+            k_f16_ptr,
+            v_f16_ptr,
+            k_q41_ptr,
+            v_q41_ptr,
+            if kv_is_q4_1 { 1 } else { 0 },
+            n_tokens_i,
+            n_head_i,
+            n_head_kv_i,
+            head_dim_i,
+            if is_swa { 1 } else { 0 },
+            swa_window_i,
+            swa_ring_cap_i,
+            max_ctx_i,
+            rope_theta,
+            rms_eps,
+            stream.raw(),
+        )
+    })
+}
+
+/// Paged-KV variant of [`attention_f16`] for multi-slot unified global page
+/// pools and per-slot SWA rings.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_f16_paged(
+    q: &DeviceBuf,
+    k_cache_f16: Option<&DeviceBuf>,
+    v_cache_f16: Option<&DeviceBuf>,
+    k_cache_q4_1: Option<&DeviceBuf>,
+    v_cache_q4_1: Option<&DeviceBuf>,
+    kv_is_q4_1: bool,
+    out: &mut DeviceBuf,
+    positions_dev: &DeviceBuf,
+    slot_ids_dev: &DeviceBuf,
+    page_tables_dev: &DeviceBuf,
+    max_pages_per_slot: usize,
+    page_size: usize,
+    n_tokens: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    is_swa: bool,
+    swa_window: usize,
+    swa_ring_cap: usize,
+    max_ctx: usize,
+    same_slot: bool,
+    attn_scale: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let max_pages_i = as_i32(max_pages_per_slot, "max_pages_per_slot")?;
+    let page_size_i = as_i32(page_size, "page_size")?;
+    let n_tokens_i = as_i32(n_tokens, "n_tokens")?;
+    let n_head_i = as_i32(n_head, "n_head")?;
+    let n_head_kv_i = as_i32(n_head_kv, "n_head_kv")?;
+    let head_dim_i = as_i32(head_dim, "head_dim")?;
+    let swa_window_i = as_i32(swa_window, "swa_window")?;
+    let swa_ring_cap_i = as_i32(swa_ring_cap, "swa_ring_cap")?;
+    let max_ctx_i = as_i32(max_ctx, "max_ctx")?;
+
+    let k_f16_ptr = k_cache_f16
+        .map(|b| b.as_ptr() as *const u16)
+        .unwrap_or(null());
+    let v_f16_ptr = v_cache_f16
+        .map(|b| b.as_ptr() as *const u16)
+        .unwrap_or(null());
+    let k_q41_ptr = k_cache_q4_1
+        .map(|b| b.as_ptr() as *const c_void)
+        .unwrap_or(null());
+    let v_q41_ptr = v_cache_q4_1
+        .map(|b| b.as_ptr() as *const c_void)
+        .unwrap_or(null());
+
+    check(unsafe {
+        raw::baku2_attention_f16_paged(
+            q.as_ptr() as *const u16,
+            k_f16_ptr,
+            v_f16_ptr,
+            k_q41_ptr,
+            v_q41_ptr,
+            if kv_is_q4_1 { 1 } else { 0 },
+            out.as_mut_ptr() as *mut u16,
+            positions_dev.as_ptr() as *const i32,
+            slot_ids_dev.as_ptr() as *const i32,
+            page_tables_dev.as_ptr() as *const i32,
+            max_pages_i,
+            page_size_i,
+            n_tokens_i,
+            n_head_i,
+            n_head_kv_i,
+            head_dim_i,
+            if is_swa { 1 } else { 0 },
+            swa_window_i,
+            swa_ring_cap_i,
+            max_ctx_i,
+            if same_slot { 1 } else { 0 },
             attn_scale,
             stream.raw(),
         )

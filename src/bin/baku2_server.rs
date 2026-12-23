@@ -4,17 +4,19 @@
 //! - `GET  /health`
 //! - `GET  /v1/models`
 //! - `POST /v1/chat/completions` (streaming SSE and non-streaming JSON)
+//! - `POST /v1/responses` (streaming SSE and non-streaming JSON)
 //!
-//! All GPU work (prefill, decode, speculative verify) runs on Tokio's blocking
-//! pool through `tokio::task::spawn_blocking`, so `/health` and `/v1/models`
-//! remain responsive even during multi-second prefills.
+//! One dedicated scheduler thread owns the model and interleaves up to
+//! `--parallel` active slots (chunked prefill, continuous batching decode and
+//! single-slot DFlash-2 speculation), keeping HTTP and SSE handling async.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -26,15 +28,15 @@ use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use baku2::chat_template::{
     render_muse_glimmer_prompt, ChatMessageInput, MuseGlimmerParser, ParsedDelta, ParsedToolCall,
     PromptOptions, ToolCallInput, ToolDefinition,
 };
 use baku2::gguf::GgufFile;
-use baku2::model::MuseGlimmerModel;
+use baku2::model::{MuseGlimmerModel, SpecStepResult};
 use baku2::sampler::Sampler;
 use baku2::tokenizer::BpeTokenizer;
 use baku2::types::{KvDtype, SamplingParams};
@@ -42,6 +44,20 @@ use baku2::types::{KvDtype, SamplingParams};
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_BOS_TOKEN: &str = "<|begin_of_text|>";
+const MAX_PARALLEL_SLOTS: usize = 16;
+
+fn parse_parallel(raw: &str) -> std::result::Result<usize, String> {
+    let n: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid --parallel '{raw}' (expected 1..={MAX_PARALLEL_SLOTS})"))?;
+    if (1..=MAX_PARALLEL_SLOTS).contains(&n) {
+        Ok(n)
+    } else {
+        Err(format!(
+            "--parallel must be in 1..={MAX_PARALLEL_SLOTS}, got {n}"
+        ))
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -94,6 +110,10 @@ struct Args {
     #[arg(long, default_value_t = 1024)]
     ubatch: usize,
 
+    /// Maximum number of concurrently active slots (continuous batching, 1..=16).
+    #[arg(long, default_value_t = 4, value_parser = parse_parallel)]
+    parallel: usize,
+
     /// Default max_tokens when a request omits max_tokens/max_completion_tokens.
     #[arg(long, default_value_t = 8192)]
     default_max_tokens: usize,
@@ -112,13 +132,12 @@ struct Args {
 }
 
 struct AppState {
-    /// All GPU access is serialized behind a std mutex, and locked only inside
-    /// `tokio::task::spawn_blocking` closures.
-    model: Arc<StdMutex<MuseGlimmerModel>>,
-    tokenizer: BpeTokenizer,
+    /// Submission queue to the dedicated GPU scheduler thread.
+    job_tx: mpsc::UnboundedSender<IncomingJob>,
+    tokenizer: Arc<BpeTokenizer>,
     max_ctx: usize,
     alias: String,
-    draft_n: usize,
+    parallel: usize,
     default_max_tokens: usize,
     default_temperature: f32,
     default_reasoning_effort: String,
@@ -1004,7 +1023,7 @@ enum StreamMode {
 
 #[derive(Clone)]
 struct StreamCtx {
-    tx: mpsc::Sender<String>,
+    tx: mpsc::UnboundedSender<String>,
     id: String,
     model_name: String,
     created: u64,
@@ -1014,7 +1033,11 @@ struct StreamCtx {
 
 impl StreamCtx {
     fn send_raw(&self, chunk: String) -> bool {
-        self.tx.blocking_send(chunk).is_ok()
+        self.tx.send(chunk).is_ok()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
     }
 
     fn send_chat_delta(&self, delta: Value, finish_reason: Option<&str>) -> bool {
@@ -1590,6 +1613,15 @@ impl Processor {
         true
     }
 
+    fn stream_closed(&self) -> bool {
+        self.disconnected
+            || self
+                .stream
+                .as_ref()
+                .map(|sc| sc.is_closed())
+                .unwrap_or(false)
+    }
+
     fn final_content(&self) -> String {
         let mut content = self.content_buf.clone();
         if self.stop_seq {
@@ -1606,290 +1638,127 @@ struct GenOutcome {
     disconnected: bool,
 }
 
-/// Run one full chat completion: prefix-cached prefill, optional DFlash-2
-/// greedy/sampled speculative decode, parser accumulation, and streaming emits.
-fn generate_inner(
-    state: &AppState,
-    prompt_tokens: &[u32],
+struct IncomingJob {
+    prompt_tokens: Vec<u32>,
     opts: GenOptions,
     stream: Option<StreamCtx>,
-) -> Result<GenOutcome> {
-    let model_arc = state.model.clone();
-    let mut model = model_arc
-        .lock()
-        .map_err(|_| anyhow::anyhow!("model lock poisoned"))?;
+    done_tx: Option<oneshot::Sender<Result<GenOutcome>>>,
+    stream_started: bool,
+}
 
-    let prompt_len = prompt_tokens.len();
-    let t_prefill = Instant::now();
-    let (mut logits, cached_tokens) = model
-        .prefill_with_prefix_cache(prompt_tokens)
-        .context("prefill failed")?;
-    let prefill_secs = t_prefill.elapsed().as_secs_f64();
-    let t_decode = Instant::now();
+struct ActiveJob {
+    slot: usize,
+    prompt_tokens: Vec<u32>,
+    cached_tokens: usize,
+    opts: GenOptions,
+    parser: MuseGlimmerParser,
+    processor: Processor,
+    sampler: Sampler,
+    phase: JobPhase,
+    generated_count: usize,
+    draft_drafted: usize,
+    draft_accepted: usize,
+    finish_mode: FinishMode,
+    t_prefill: Instant,
+    prefill_secs: f64,
+    t_decode: Option<Instant>,
+    done_tx: Option<oneshot::Sender<Result<GenOutcome>>>,
+    completed: bool,
+    errored: bool,
+    error: Option<anyhow::Error>,
+}
 
-    let GenOptions {
-        max_tokens,
-        params,
-        stops,
-        tool_defs,
-        extract_reasoning,
-        prefilled_to_user,
-    } = opts;
+enum JobPhase {
+    Prefilling {
+        offset: usize,
+        inject_dflash: bool,
+    },
+    Decoding {
+        pending_token: u32,
+        pos: usize,
+        pending_emitted: bool,
+    },
+}
 
-    let mut parser = MuseGlimmerParser::new(&tool_defs, extract_reasoning, prefilled_to_user);
-    let mut processor = Processor::new(stream, stops.clone());
-    let mut pos = prompt_len;
-    let mut generated_count = 0usize;
-    let mut finish_mode = FinishMode::Stop;
-    let mut draft_drafted = 0usize;
-    let mut draft_accepted = 0usize;
-
-    let eos = state.tokenizer.eos_id();
-    let eot = state.tokenizer.eot_id();
-    let use_spec = model.has_dflash2() && state.draft_n > 0;
-    let greedy = !(params.temperature > 0.0);
-
-    if greedy {
-        let greedy_params = SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            seed: params.seed,
-        };
-        let mut greedy_sampler = Sampler::new(greedy_params);
-        let first = greedy_sampler.sample(&logits);
-
-        if use_spec {
-            let mut anchor = first;
-            let mut anchor_emitted = false;
-            'spec: while generated_count < max_tokens {
-                if processor.disconnected {
-                    break 'spec;
-                }
-                if anchor == eos || anchor == eot {
-                    finish_mode = FinishMode::Stop;
-                    break 'spec;
-                }
-                if !anchor_emitted {
-                    generated_count += 1;
-                    let delta = parser.push_token(anchor, &state.tokenizer);
-                    if !processor.process_delta(delta) {
-                        if processor.stop_seq {
-                            finish_mode = FinishMode::StopSequence;
-                        }
-                        break 'spec;
-                    }
-                    if generated_count >= max_tokens {
-                        finish_mode = FinishMode::Length;
-                        break 'spec;
-                    }
-                    if pos >= state.max_ctx {
-                        finish_mode = FinishMode::Length;
-                        break 'spec;
-                    }
-                }
-
-                let res = model
-                    .decode_speculative_step(anchor, pos, state.draft_n)
-                    .with_context(|| format!("speculative decode failed at position {pos}"))?;
-                draft_drafted += res.n_drafted;
-                draft_accepted += res.n_accepted;
-                pos += 1 + res.n_accepted;
-
-                let mut next_anchor = None;
-                for &tok in &res.tokens {
-                    if processor.disconnected {
-                        break 'spec;
-                    }
-                    if tok == eos || tok == eot {
-                        finish_mode = FinishMode::Stop;
-                        break 'spec;
-                    }
-                    generated_count += 1;
-                    let delta = parser.push_token(tok, &state.tokenizer);
-                    if !processor.process_delta(delta) {
-                        if processor.stop_seq {
-                            finish_mode = FinishMode::StopSequence;
-                        }
-                        break 'spec;
-                    }
-                    next_anchor = Some(tok);
-                    if generated_count >= max_tokens {
-                        finish_mode = FinishMode::Length;
-                        break 'spec;
-                    }
-                }
-                match next_anchor {
-                    Some(tok) => {
-                        anchor = tok;
-                        anchor_emitted = true;
-                    }
-                    None => {
-                        finish_mode = FinishMode::Length;
-                        break 'spec;
-                    }
-                }
-                if pos >= state.max_ctx {
-                    finish_mode = FinishMode::Length;
-                    break 'spec;
-                }
-            }
-        } else {
-            let mut next = first;
-            while generated_count < max_tokens {
-                if processor.disconnected {
-                    break;
-                }
-                if next == eos || next == eot {
-                    finish_mode = FinishMode::Stop;
-                    break;
-                }
-                generated_count += 1;
-                let delta = parser.push_token(next, &state.tokenizer);
-                if !processor.process_delta(delta) {
-                    if processor.stop_seq {
-                        finish_mode = FinishMode::StopSequence;
-                    }
-                    break;
-                }
-                if generated_count >= max_tokens {
-                    finish_mode = FinishMode::Length;
-                    break;
-                }
-                if pos >= state.max_ctx {
-                    finish_mode = FinishMode::Length;
-                    break;
-                }
-                next = model
-                    .decode_token_greedy(next, pos)
-                    .with_context(|| format!("decode failed at position {pos}"))?;
-                pos += 1;
-            }
-        }
+fn fail_incoming_with(job: IncomingJob, err: anyhow::Error) {
+    let message = format!("{err:#}");
+    if let Some(stream) = job.stream {
+        tracing::error!("request failed: {message}");
+        stream.send_error(&message);
+    } else if let Some(done_tx) = job.done_tx {
+        let _ = done_tx.send(Err(err));
     } else {
-        let mut sampler = Sampler::new(params);
-        if use_spec {
-            let first = sampler.sample(&logits);
-            let mut anchor = first;
-            let mut anchor_emitted = false;
-            'spec: while generated_count < max_tokens {
-                if processor.disconnected {
-                    break 'spec;
-                }
-                if anchor == eos || anchor == eot {
-                    finish_mode = FinishMode::Stop;
-                    break 'spec;
-                }
-                if !anchor_emitted {
-                    generated_count += 1;
-                    let delta = parser.push_token(anchor, &state.tokenizer);
-                    if !processor.process_delta(delta) {
-                        if processor.stop_seq {
-                            finish_mode = FinishMode::StopSequence;
-                        }
-                        break 'spec;
-                    }
-                    if generated_count >= max_tokens {
-                        finish_mode = FinishMode::Length;
-                        break 'spec;
-                    }
-                    if pos >= state.max_ctx {
-                        finish_mode = FinishMode::Length;
-                        break 'spec;
-                    }
-                }
+        tracing::error!("request failed: {message}");
+    }
+}
 
-                let res = model
-                    .decode_speculative_step_sampled(anchor, pos, state.draft_n, &mut sampler)
-                    .with_context(|| format!("sampled speculative decode failed at position {pos}"))?;
-                draft_drafted += res.n_drafted;
-                draft_accepted += res.n_accepted;
-                pos += 1 + res.n_accepted;
+fn finalize_job(mut job: ActiveJob, model: &mut MuseGlimmerModel) {
+    let slot = job.slot;
+    let prompt_len = job.prompt_tokens.len();
+    let cached_tokens = job.cached_tokens;
+    let completion_tokens = job.generated_count;
+    let prefill_secs = job.prefill_secs;
+    let decode_secs = job
+        .t_decode
+        .map(|t| t.elapsed().as_secs_f64())
+        .unwrap_or(0.0);
+    let prefill_tok_s = if prefill_secs > 0.0 {
+        prompt_len as f64 / prefill_secs
+    } else {
+        0.0
+    };
+    let decode_tok_s = completion_tokens as f64 / decode_secs.max(1e-9);
+    let draft_acc = if job.draft_drafted > 0 {
+        job.draft_accepted as f64 / job.draft_drafted as f64
+    } else {
+        0.0
+    };
+    let errored = job.errored;
 
-                let mut next_anchor = None;
-                for &tok in &res.tokens {
-                    if processor.disconnected {
-                        break 'spec;
-                    }
-                    if tok == eos || tok == eot {
-                        finish_mode = FinishMode::Stop;
-                        break 'spec;
-                    }
-                    generated_count += 1;
-                    let delta = parser.push_token(tok, &state.tokenizer);
-                    if !processor.process_delta(delta) {
-                        if processor.stop_seq {
-                            finish_mode = FinishMode::StopSequence;
-                        }
-                        break 'spec;
-                    }
-                    next_anchor = Some(tok);
-                    if generated_count >= max_tokens {
-                        finish_mode = FinishMode::Length;
-                        break 'spec;
-                    }
-                }
-                match next_anchor {
-                    Some(tok) => {
-                        anchor = tok;
-                        anchor_emitted = true;
-                    }
-                    None => {
-                        finish_mode = FinishMode::Length;
-                        break 'spec;
-                    }
-                }
-                if pos >= state.max_ctx {
-                    finish_mode = FinishMode::Length;
-                    break 'spec;
-                }
-            }
-        } else {
-            while generated_count < max_tokens {
-                if processor.disconnected {
-                    break;
-                }
-                let next = sampler.sample(&logits);
-                if next == eos || next == eot {
-                    finish_mode = FinishMode::Stop;
-                    break;
-                }
-                generated_count += 1;
-                let delta = parser.push_token(next, &state.tokenizer);
-                if !processor.process_delta(delta) {
-                    if processor.stop_seq {
-                        finish_mode = FinishMode::StopSequence;
-                    }
-                    break;
-                }
-                if generated_count >= max_tokens {
-                    finish_mode = FinishMode::Length;
-                    break;
-                }
-                if pos >= state.max_ctx {
-                    finish_mode = FinishMode::Length;
-                    break;
-                }
-                logits = model
-                    .decode_token(next, pos)
-                    .with_context(|| format!("decode failed at position {pos}"))?;
-                pos += 1;
-            }
+    if errored {
+        let err = job
+            .error
+            .take()
+            .unwrap_or_else(|| anyhow!("generation failed"));
+        let message = format!("{err:#}");
+        tracing::error!(slot, error = %message, "chat completion failed");
+        if let Some(stream) = job.processor.stream.as_ref() {
+            stream.send_error(&message);
+        } else if let Some(done_tx) = job.done_tx.take() {
+            let _ = done_tx.send(Err(err));
+        }
+        tracing::info!(
+            slot,
+            prompt_tokens = prompt_len,
+            cached_tokens,
+            completion_tokens,
+            prefill_tok_s,
+            decode_tok_s,
+            draft_acc,
+            finish_reason = "error",
+            "chat completion finished"
+        );
+        if let Err(e) = model.release_slot(slot, false) {
+            tracing::error!(slot, "release_slot failed: {e:#}");
+        }
+        return;
+    }
+
+    if job.processor.stream_closed() {
+        job.processor.disconnected = true;
+    }
+    if !job.processor.stop_seq && !job.processor.disconnected {
+        let tail = job.parser.finish();
+        if !job.processor.process_delta(tail) && job.processor.stop_seq {
+            job.finish_mode = FinishMode::StopSequence;
         }
     }
-
-    if !processor.stop_seq && !processor.disconnected {
-        let tail = parser.finish();
-        if !processor.process_delta(tail) && processor.stop_seq {
-            finish_mode = FinishMode::StopSequence;
-        }
-    }
-    if !processor.stop_seq && !processor.disconnected {
-        processor.flush_stream_tail();
+    if !job.processor.stop_seq && !job.processor.disconnected {
+        let _ = job.processor.flush_stream_tail();
     }
 
-    let has_tool_calls = parser.has_tool_calls() || !processor.tool_calls.is_empty();
-    let finish_reason = match finish_mode {
+    let has_tool_calls = job.parser.has_tool_calls() || !job.processor.tool_calls.is_empty();
+    let finish_reason: &'static str = match job.finish_mode {
         FinishMode::Length => "length",
         FinishMode::StopSequence => "stop",
         FinishMode::Stop => {
@@ -1900,31 +1769,11 @@ fn generate_inner(
             }
         }
     };
-
-    let decode_secs = t_decode.elapsed().as_secs_f64();
-    let prefill_tok_s = prompt_len as f64 / prefill_secs.max(1e-9);
-    let decode_tok_s = generated_count as f64 / decode_secs.max(1e-9);
-    let draft_acc = if draft_drafted > 0 {
-        draft_accepted as f64 / draft_drafted as f64
-    } else {
-        0.0
-    };
-    let content = processor.final_content();
-    let reasoning = processor.reasoning;
-    let tool_calls = processor.tool_calls;
-
-    tracing::info!(
-        prompt_tokens = prompt_len,
-        cached_tokens = cached_tokens,
-        completion_tokens = generated_count,
-        prefill_tok_s = prefill_tok_s,
-        decode_tok_s = decode_tok_s,
-        draft_acc = draft_acc,
-        finish_reason = finish_reason,
-        "chat completion finished"
-    );
-
-    Ok(GenOutcome {
+    let disconnected = job.processor.disconnected;
+    let content = job.processor.final_content();
+    let reasoning = std::mem::take(&mut job.processor.reasoning);
+    let tool_calls = std::mem::take(&mut job.processor.tool_calls);
+    let outcome = GenOutcome {
         result: GenResult {
             reasoning,
             content,
@@ -1932,10 +1781,680 @@ fn generate_inner(
             finish_reason,
             prompt_tokens: prompt_len,
             cached_tokens,
-            completion_tokens: generated_count,
+            completion_tokens,
         },
-        disconnected: processor.disconnected,
-    })
+        disconnected,
+    };
+    if let Some(stream) = job.processor.stream.as_ref() {
+        if !outcome.disconnected {
+            let _ = stream.send_finish(&outcome.result);
+        }
+    } else if let Some(done_tx) = job.done_tx.take() {
+        let _ = done_tx.send(Ok(outcome));
+    }
+    tracing::info!(
+        slot,
+        prompt_tokens = prompt_len,
+        cached_tokens,
+        completion_tokens,
+        prefill_tok_s,
+        decode_tok_s,
+        draft_acc,
+        finish_reason,
+        "chat completion finished"
+    );
+    if let Err(e) = model.release_slot(slot, true) {
+        tracing::error!(slot, "release_slot failed: {e:#}");
+    }
+}
+
+fn finalize_finished_jobs(active: &mut Vec<ActiveJob>, model: &mut MuseGlimmerModel) {
+    let mut idx = 0usize;
+    while idx < active.len() {
+        let should_finalize = active[idx].completed
+            || active[idx].errored
+            || active[idx].processor.stream_closed();
+        if should_finalize {
+            let job = active.remove(idx);
+            finalize_job(job, model);
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+/// Emit the pending decoding token if it has not been emitted yet.
+/// Returns true when the job is finished/disconnected and must not run GPU work.
+fn ensure_pending_emitted(
+    job: &mut ActiveJob,
+    tokenizer: &BpeTokenizer,
+    eos: u32,
+    eot: u32,
+    max_ctx: usize,
+) -> bool {
+    let (token, pos, already_emitted) = match &job.phase {
+        JobPhase::Decoding {
+            pending_token,
+            pos,
+            pending_emitted,
+        } => (*pending_token, *pos, *pending_emitted),
+        _ => return false,
+    };
+    if already_emitted {
+        if job.completed || job.errored {
+            return true;
+        }
+        if job.processor.stream_closed() {
+            job.processor.disconnected = true;
+            job.completed = true;
+            return true;
+        }
+        return false;
+    }
+    if let JobPhase::Decoding { pending_emitted, .. } = &mut job.phase {
+        *pending_emitted = true;
+    }
+    if job.completed || job.errored {
+        return true;
+    }
+    if job.processor.stream_closed() {
+        job.processor.disconnected = true;
+        job.completed = true;
+        return true;
+    }
+    if job.generated_count >= job.opts.max_tokens {
+        job.finish_mode = FinishMode::Length;
+        job.completed = true;
+        return true;
+    }
+    if token == eos || token == eot {
+        job.finish_mode = FinishMode::Stop;
+        job.completed = true;
+        return true;
+    }
+    job.generated_count += 1;
+    let delta = job.parser.push_token(token, tokenizer);
+    if !job.processor.process_delta(delta) {
+        if job.processor.stop_seq {
+            job.finish_mode = FinishMode::StopSequence;
+        }
+        job.completed = true;
+        return true;
+    }
+    if job.generated_count >= job.opts.max_tokens {
+        job.finish_mode = FinishMode::Length;
+        job.completed = true;
+        return true;
+    }
+    if pos >= max_ctx {
+        job.finish_mode = FinishMode::Length;
+        job.completed = true;
+        return true;
+    }
+    false
+}
+
+fn apply_speculative_result(
+    job: &mut ActiveJob,
+    res: SpecStepResult,
+    tokenizer: &BpeTokenizer,
+    eos: u32,
+    eot: u32,
+    max_ctx: usize,
+) {
+    job.draft_drafted += res.n_drafted;
+    job.draft_accepted += res.n_accepted;
+    let new_pos = match &mut job.phase {
+        JobPhase::Decoding { pos, .. } => {
+            *pos += 1 + res.n_accepted;
+            *pos
+        }
+        _ => return,
+    };
+    let mut next_anchor: Option<u32> = None;
+    let mut finished = false;
+    for tok in res.tokens {
+        if job.processor.stream_closed() {
+            job.processor.disconnected = true;
+            finished = true;
+            break;
+        }
+        if tok == eos || tok == eot {
+            job.finish_mode = FinishMode::Stop;
+            finished = true;
+            break;
+        }
+        if job.generated_count >= job.opts.max_tokens {
+            job.finish_mode = FinishMode::Length;
+            finished = true;
+            break;
+        }
+        job.generated_count += 1;
+        let delta = job.parser.push_token(tok, tokenizer);
+        if !job.processor.process_delta(delta) {
+            if job.processor.stop_seq {
+                job.finish_mode = FinishMode::StopSequence;
+            }
+            finished = true;
+            break;
+        }
+        next_anchor = Some(tok);
+        if job.generated_count >= job.opts.max_tokens {
+            job.finish_mode = FinishMode::Length;
+            finished = true;
+            break;
+        }
+    }
+    if finished || job.processor.disconnected {
+        job.completed = true;
+        return;
+    }
+    match next_anchor {
+        Some(tok) => {
+            if let JobPhase::Decoding {
+                pending_token,
+                pending_emitted,
+                ..
+            } = &mut job.phase
+            {
+                *pending_token = tok;
+                *pending_emitted = true;
+            }
+            if new_pos >= max_ctx {
+                job.finish_mode = FinishMode::Length;
+                job.completed = true;
+            }
+        }
+        None => {
+            job.finish_mode = FinishMode::Length;
+            job.completed = true;
+        }
+    }
+}
+
+/// Run ONE batched decode step across all eligible Decoding jobs (optionally
+/// excluding a slot that just transitioned from prefill in this same step).
+fn run_batched_decode(
+    model: &mut MuseGlimmerModel,
+    active: &mut Vec<ActiveJob>,
+    tokenizer: &BpeTokenizer,
+    eos: u32,
+    eot: u32,
+    max_ctx: usize,
+    exclude_slot: Option<usize>,
+) {
+    for job in active.iter_mut() {
+        if exclude_slot == Some(job.slot) {
+            continue;
+        }
+        if !matches!(&job.phase, JobPhase::Decoding { .. }) {
+            continue;
+        }
+        if job.completed || job.errored {
+            continue;
+        }
+        if job.processor.stream_closed() {
+            job.processor.disconnected = true;
+            job.completed = true;
+            continue;
+        }
+        if ensure_pending_emitted(job, tokenizer, eos, eot, max_ctx) {
+            continue;
+        }
+        if job.generated_count >= job.opts.max_tokens {
+            job.finish_mode = FinishMode::Length;
+            job.completed = true;
+            continue;
+        }
+        if let JobPhase::Decoding { pos, .. } = &job.phase {
+            if *pos >= max_ctx {
+                job.finish_mode = FinishMode::Length;
+                job.completed = true;
+            }
+        }
+    }
+
+    let mut selected: Vec<&mut ActiveJob> = active
+        .iter_mut()
+        .filter_map(|job| {
+            let ok = exclude_slot != Some(job.slot)
+                && !job.completed
+                && !job.errored
+                && !job.processor.stream_closed()
+                && matches!(
+                    &job.phase,
+                    JobPhase::Decoding {
+                        pending_emitted: true,
+                        ..
+                    }
+                );
+            if ok {
+                Some(job)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if selected.is_empty() {
+        return;
+    }
+
+    let mut slot_ids = Vec::with_capacity(selected.len());
+    let mut tokens = Vec::with_capacity(selected.len());
+    let mut positions = Vec::with_capacity(selected.len());
+    for job in selected.iter() {
+        if let JobPhase::Decoding {
+            pending_token, pos, ..
+        } = &job.phase
+        {
+            slot_ids.push(job.slot);
+            tokens.push(*pending_token);
+            positions.push(*pos);
+        }
+    }
+    let result = {
+        let mut samplers: Vec<&mut Sampler> = Vec::with_capacity(selected.len());
+        for job in selected.iter_mut() {
+            let job: &mut ActiveJob = job;
+            samplers.push(&mut job.sampler);
+        }
+        model.decode_batch_slots(&slot_ids, &tokens, &positions, &mut samplers)
+    };
+    let n_selected = selected.len();
+
+    match result {
+        Err(e) => {
+            if let Some(job) = selected.last_mut() {
+                job.errored = true;
+                job.error = Some(e.context("decode_batch_slots failed"));
+            }
+        }
+        Ok(next_tokens) => {
+            if next_tokens.len() != n_selected {
+                if let Some(job) = selected.last_mut() {
+                    job.errored = true;
+                    job.error = Some(anyhow!(
+                        "decode_batch_slots returned {} tokens for {} slots",
+                        next_tokens.len(),
+                        n_selected
+                    ));
+                }
+                return;
+            }
+            for (job, next_tok) in selected.into_iter().zip(next_tokens.into_iter()) {
+                if let JobPhase::Decoding {
+                    pending_token,
+                    pos,
+                    pending_emitted,
+                } = &mut job.phase
+                {
+                    *pos += 1;
+                    *pending_token = next_tok;
+                    *pending_emitted = false;
+                }
+                let _ = ensure_pending_emitted(job, tokenizer, eos, eot, max_ctx);
+            }
+        }
+    }
+}
+
+fn run_scheduler(
+    mut model: MuseGlimmerModel,
+    tokenizer: Arc<BpeTokenizer>,
+    max_ctx: usize,
+    draft_n: usize,
+    parallel: usize,
+    mut job_rx: mpsc::UnboundedReceiver<IncomingJob>,
+) {
+    let eos = tokenizer.eos_id();
+    let eot = tokenizer.eot_id();
+    let mut pending: VecDeque<IncomingJob> = VecDeque::new();
+    let mut active: Vec<ActiveJob> = Vec::new();
+    let mut prefill_rr: usize = 0;
+    let mut rx_closed = false;
+
+    loop {
+        // 1. Receive incoming jobs. Block only when there is no active work.
+        if active.is_empty() && pending.is_empty() {
+            if rx_closed {
+                break;
+            }
+            match job_rx.blocking_recv() {
+                Some(job) => pending.push_back(job),
+                None => break,
+            }
+        } else {
+            loop {
+                match job_rx.try_recv() {
+                    Ok(job) => pending.push_back(job),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        rx_closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if rx_closed {
+            while let Some(job) = pending.pop_front() {
+                fail_incoming_with(job, anyhow!("server shutting down"));
+            }
+        }
+
+        // 2. Admit pending jobs while active slots are available.
+        if !rx_closed {
+            while active.len() < parallel {
+                let Some(job) = pending.pop_front() else {
+                    break;
+                };
+                let IncomingJob {
+                    prompt_tokens,
+                    opts,
+                    stream,
+                    done_tx,
+                    stream_started,
+                } = job;
+                let Some(slot) = model.acquire_slot_for_prompt(&prompt_tokens) else {
+                    let job = IncomingJob {
+                        prompt_tokens,
+                        opts,
+                        stream,
+                        done_tx,
+                        stream_started,
+                    };
+                    if active.is_empty() {
+                        fail_incoming_with(
+                            job,
+                            anyhow!("no free KV slot available for request"),
+                        );
+                        continue;
+                    }
+                    pending.push_front(job);
+                    break;
+                };
+                let mut stream_started = stream_started;
+                if let Some(sc) = stream.as_ref() {
+                    if !stream_started {
+                        if !sc.send_start() {
+                            let _ = model.release_slot(slot, false);
+                            continue;
+                        }
+                        stream_started = true;
+                    } else if sc.is_closed() {
+                        let _ = model.release_slot(slot, false);
+                        continue;
+                    }
+                }
+                let enable_dflash = model.has_dflash2()
+                    && draft_n > 0
+                    && active.is_empty()
+                    && pending.is_empty();
+                match model.begin_slot_prefill(slot, &prompt_tokens, enable_dflash) {
+                    Ok(Some(cached)) => {
+                        let parser = MuseGlimmerParser::new(
+                            &opts.tool_defs,
+                            opts.extract_reasoning,
+                            opts.prefilled_to_user,
+                        );
+                        let processor = Processor::new(stream, opts.stops.clone());
+                        let sampler = Sampler::new(opts.params.clone());
+                        let prompt_len = prompt_tokens.len();
+                        tracing::info!(
+                            slot,
+                            prompt_tokens = prompt_len,
+                            cached_tokens = cached,
+                            enable_dflash,
+                            "admitted request to slot"
+                        );
+                        active.push(ActiveJob {
+                            slot,
+                            prompt_tokens,
+                            cached_tokens: cached,
+                            opts,
+                            parser,
+                            processor,
+                            sampler,
+                            phase: JobPhase::Prefilling {
+                                offset: cached,
+                                inject_dflash: enable_dflash,
+                            },
+                            generated_count: 0,
+                            draft_drafted: 0,
+                            draft_accepted: 0,
+                            finish_mode: FinishMode::Stop,
+                            t_prefill: Instant::now(),
+                            prefill_secs: 0.0,
+                            t_decode: None,
+                            done_tx,
+                            completed: false,
+                            errored: false,
+                            error: None,
+                        });
+                    }
+                    Ok(None) => {
+                        let _ = model.release_slot(slot, false);
+                        let job = IncomingJob {
+                            prompt_tokens,
+                            opts,
+                            stream,
+                            done_tx,
+                            stream_started,
+                        };
+                        let err = anyhow!(
+                            "KV page pool is full: prompt is too large for available unified KV pages"
+                        );
+                        if active.is_empty() {
+                            fail_incoming_with(job, err);
+                        } else {
+                            pending.push_front(job);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = model.release_slot(slot, false);
+                        let job = IncomingJob {
+                            prompt_tokens,
+                            opts,
+                            stream,
+                            done_tx,
+                            stream_started,
+                        };
+                        fail_incoming_with(job, e.context("begin_slot_prefill failed"));
+                    }
+                }
+            }
+        }
+
+        if active.is_empty() {
+            if rx_closed {
+                break;
+            }
+            if let Some(job) = pending.pop_front() {
+                fail_incoming_with(
+                    job,
+                    anyhow!("unable to admit request: no KV slot or page available"),
+                );
+            }
+            continue;
+        }
+
+        // 3. Release disconnected streaming jobs before doing any GPU work.
+        finalize_finished_jobs(&mut active, &mut model);
+        if active.is_empty() {
+            continue;
+        }
+
+        // 4. Execute ONE GPU step.
+        let fast_spec = active.len() == 1
+            && matches!(&active[0].phase, JobPhase::Decoding { .. })
+            && pending.is_empty()
+            && model.has_dflash2()
+            && draft_n > 0;
+
+        if fast_spec {
+            let finished = ensure_pending_emitted(
+                &mut active[0],
+                &tokenizer,
+                eos,
+                eot,
+                max_ctx,
+            );
+            if !finished
+                && !active[0].completed
+                && !active[0].errored
+                && !active[0].processor.stream_closed()
+            {
+                let (anchor, pos) = match &active[0].phase {
+                    JobPhase::Decoding {
+                        pending_token, pos, ..
+                    } => (*pending_token, *pos),
+                    _ => (0u32, max_ctx),
+                };
+                if active[0].generated_count >= active[0].opts.max_tokens {
+                    active[0].finish_mode = FinishMode::Length;
+                    active[0].completed = true;
+                } else if pos >= max_ctx {
+                    active[0].finish_mode = FinishMode::Length;
+                    active[0].completed = true;
+                } else if model.slot_can_speculate(active[0].slot, pos) {
+                    let slot = active[0].slot;
+                    let greedy = !(active[0].opts.params.temperature > 0.0);
+                    let spec_res = if greedy {
+                        model.decode_speculative_step_slot(slot, anchor, pos, draft_n)
+                    } else {
+                        let job = &mut active[0];
+                        model.decode_speculative_step_sampled_slot(
+                            slot,
+                            anchor,
+                            pos,
+                            draft_n,
+                            &mut job.sampler,
+                        )
+                    };
+                    match spec_res {
+                        Ok(res) => apply_speculative_result(
+                            &mut active[0],
+                            res,
+                            &tokenizer,
+                            eos,
+                            eot,
+                            max_ctx,
+                        ),
+                        Err(e) => {
+                            active[0].errored = true;
+                            active[0].error = Some(e.context("speculative decode failed"));
+                        }
+                    }
+                } else {
+                    run_batched_decode(
+                        &mut model,
+                        &mut active,
+                        &tokenizer,
+                        eos,
+                        eot,
+                        max_ctx,
+                        None,
+                    );
+                }
+            }
+        } else {
+            // Case 2: one chunk from a round-robin prefilling slot.
+            let n_active = active.len();
+            let mut chosen_idx: Option<usize> = None;
+            for off in 0..n_active {
+                let idx = (prefill_rr % n_active + off) % n_active;
+                if !active[idx].completed
+                    && !active[idx].errored
+                    && matches!(&active[idx].phase, JobPhase::Prefilling { .. })
+                {
+                    chosen_idx = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = chosen_idx {
+                prefill_rr = (idx + 1) % n_active;
+                let slot = active[idx].slot;
+                let (offset, inject_dflash) = match &active[idx].phase {
+                    JobPhase::Prefilling {
+                        offset,
+                        inject_dflash,
+                    } => (*offset, *inject_dflash),
+                    _ => (0usize, false),
+                };
+                let chunk_result = model.prefill_slot_chunk(
+                    slot,
+                    &active[idx].prompt_tokens,
+                    offset,
+                    inject_dflash,
+                );
+                let mut just_finished_slot = None;
+                match chunk_result {
+                    Ok((_new_offset, Some(logits))) => {
+                        just_finished_slot = Some(slot);
+                        let job = &mut active[idx];
+                        job.prefill_secs = job.t_prefill.elapsed().as_secs_f64();
+                        job.t_decode = Some(Instant::now());
+                        let first = job.sampler.sample(&logits);
+                        let prompt_len = job.prompt_tokens.len();
+                        job.phase = JobPhase::Decoding {
+                            pending_token: first,
+                            pos: prompt_len,
+                            pending_emitted: false,
+                        };
+                        let _ = ensure_pending_emitted(
+                            job,
+                            &tokenizer,
+                            eos,
+                            eot,
+                            max_ctx,
+                        );
+                    }
+                    Ok((new_offset, None)) => {
+                        let job = &mut active[idx];
+                        if new_offset <= offset {
+                            job.errored = true;
+                            job.error = Some(anyhow!(
+                                "prefill_slot_chunk made no progress at offset {offset}"
+                            ));
+                        } else if let JobPhase::Prefilling { offset, .. } = &mut job.phase {
+                            *offset = new_offset;
+                        }
+                    }
+                    Err(e) => {
+                        just_finished_slot = Some(slot);
+                        let job = &mut active[idx];
+                        job.errored = true;
+                        job.error = Some(e.context("prefill_slot_chunk failed"));
+                    }
+                }
+                // Also advance already-decoding jobs one batched step so their
+                // streaming clients keep receiving tokens during this prefill.
+                run_batched_decode(
+                    &mut model,
+                    &mut active,
+                    &tokenizer,
+                    eos,
+                    eot,
+                    max_ctx,
+                    just_finished_slot,
+                );
+            } else {
+                // Case 3: all active jobs are decoding.
+                run_batched_decode(
+                    &mut model,
+                    &mut active,
+                    &tokenizer,
+                    eos,
+                    eot,
+                    max_ctx,
+                    None,
+                );
+            }
+        }
+
+        // 5. Finish and release completed/disconnected/errored jobs.
+        finalize_finished_jobs(&mut active, &mut model);
+    }
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1943,6 +2462,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "status": "ok",
         "model": state.alias,
         "max_ctx": state.max_ctx,
+        "parallel": state.parallel,
     }))
 }
 
@@ -2056,7 +2576,7 @@ async fn chat_completions(
     };
 
     if stream {
-        let (tx, rx) = mpsc::channel::<String>(64);
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
         let include_usage = stream_options
             .as_ref()
             .map(|o| o.include_usage)
@@ -2069,26 +2589,19 @@ async fn chat_completions(
             include_usage,
             mode: StreamMode::ChatCompletions,
         };
-        let state2 = state.clone();
-        let prompt_tokens2 = prompt_tokens.clone();
-        tokio::task::spawn_blocking(move || {
-            if !stream_ctx.send_start() {
-                return;
-            }
-            match generate_inner(&state2, &prompt_tokens2, gen_opts, Some(stream_ctx.clone())) {
-                Ok(outcome) => {
-                    if !outcome.disconnected {
-                        stream_ctx.send_finish(&outcome.result);
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("streaming generation failed: {e:#}");
-                    stream_ctx.send_error(&format!("{e:#}"));
-                }
-            }
-        });
+        let job = IncomingJob {
+            prompt_tokens,
+            opts: gen_opts,
+            stream: Some(stream_ctx),
+            done_tx: None,
+            stream_started: false,
+        };
+        state
+            .job_tx
+            .send(job)
+            .map_err(|_| ApiError::internal("scheduler thread is not running"))?;
 
-        let stream = ReceiverStream::new(rx)
+        let stream = UnboundedReceiverStream::new(rx)
             .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)));
         let body = Body::from_stream(stream);
         let mut response = Response::new(body);
@@ -2104,12 +2617,21 @@ async fn chat_completions(
             .insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
         Ok(response)
     } else {
-        let blocking = move || -> Result<GenOutcome> {
-            generate_inner(&state, &prompt_tokens, gen_opts, None)
+        let (done_tx, done_rx) = oneshot::channel();
+        let job = IncomingJob {
+            prompt_tokens,
+            opts: gen_opts,
+            stream: None,
+            done_tx: Some(done_tx),
+            stream_started: false,
         };
-        let outcome = tokio::task::spawn_blocking(blocking)
+        state
+            .job_tx
+            .send(job)
+            .map_err(|_| ApiError::internal("scheduler thread is not running"))?;
+        let outcome = done_rx
             .await
-            .map_err(|e| ApiError::internal(format!("blocking task failed: {e}")))?
+            .map_err(|_| ApiError::internal("scheduler dropped request"))?
             .map_err(|e| ApiError::internal(format!("{e:#}")))?;
         let result = outcome.result;
 
@@ -2254,7 +2776,7 @@ async fn responses_handler(
     };
 
     if stream {
-        let (tx, rx) = mpsc::channel::<String>(64);
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
         let stream_ctx = StreamCtx {
             tx,
             id: id.clone(),
@@ -2265,26 +2787,19 @@ async fn responses_handler(
                 ResponsesStreamState::default(),
             ))),
         };
-        let state2 = state.clone();
-        let prompt_tokens2 = prompt_tokens.clone();
-        tokio::task::spawn_blocking(move || {
-            if !stream_ctx.send_start() {
-                return;
-            }
-            match generate_inner(&state2, &prompt_tokens2, gen_opts, Some(stream_ctx.clone())) {
-                Ok(outcome) => {
-                    if !outcome.disconnected {
-                        stream_ctx.send_finish(&outcome.result);
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("responses streaming generation failed: {e:#}");
-                    stream_ctx.send_error(&format!("{e:#}"));
-                }
-            }
-        });
+        let job = IncomingJob {
+            prompt_tokens,
+            opts: gen_opts,
+            stream: Some(stream_ctx),
+            done_tx: None,
+            stream_started: false,
+        };
+        state
+            .job_tx
+            .send(job)
+            .map_err(|_| ApiError::internal("scheduler thread is not running"))?;
 
-        let stream = ReceiverStream::new(rx)
+        let stream = UnboundedReceiverStream::new(rx)
             .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)));
         let body = Body::from_stream(stream);
         let mut response = Response::new(body);
@@ -2300,12 +2815,21 @@ async fn responses_handler(
             .insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
         Ok(response)
     } else {
-        let blocking = move || -> Result<GenOutcome> {
-            generate_inner(&state, &prompt_tokens, gen_opts, None)
+        let (done_tx, done_rx) = oneshot::channel();
+        let job = IncomingJob {
+            prompt_tokens,
+            opts: gen_opts,
+            stream: None,
+            done_tx: Some(done_tx),
+            stream_started: false,
         };
-        let outcome = tokio::task::spawn_blocking(blocking)
+        state
+            .job_tx
+            .send(job)
+            .map_err(|_| ApiError::internal("scheduler thread is not running"))?;
+        let outcome = done_rx
             .await
-            .map_err(|e| ApiError::internal(format!("blocking task failed: {e}")))?
+            .map_err(|_| ApiError::internal("scheduler dropped request"))?
             .map_err(|e| ApiError::internal(format!("{e:#}")))?;
         let body = build_responses_object(&id, created, &model_name, &outcome.result);
         Ok(Json(body).into_response())
@@ -2377,16 +2901,23 @@ async fn main() -> Result<()> {
     let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
     let cfg = gguf.model_config(args.max_ctx, global_kv)?;
     tracing::info!(
-        "loading model: {} layers, embd={}, vocab={}, max_ctx={}, global_kv={:?}, ubatch={}",
+        "loading model: {} layers, embd={}, vocab={}, max_ctx={}, global_kv={:?}, ubatch={}, parallel={}",
         cfg.n_layer,
         cfg.n_embd,
         cfg.n_vocab,
         cfg.max_ctx,
         cfg.global_kv_dtype,
-        args.ubatch
+        args.ubatch,
+        args.parallel
     );
-    let mut model = MuseGlimmerModel::load_with_ubatch(&gguf, args.max_ctx, global_kv, args.ubatch)
-        .context("failed to load Muse Glimmer model")?;
+    let mut model = MuseGlimmerModel::load_with_options(
+        &gguf,
+        args.max_ctx,
+        global_kv,
+        args.ubatch,
+        args.parallel,
+    )
+    .context("failed to load Muse Glimmer model")?;
     model.reset_cache().context("failed to reset KV cache")?;
     if args.no_cuda_graph {
         model.set_use_cuda_graph(false);
@@ -2419,12 +2950,37 @@ async fn main() -> Result<()> {
     );
     drop(gguf);
 
+    let tokenizer = Arc::new(tokenizer);
+    let (job_tx, job_rx) = mpsc::unbounded_channel::<IncomingJob>();
+    let scheduler_tokenizer = Arc::clone(&tokenizer);
+    let scheduler_max_ctx = args.max_ctx;
+    let scheduler_draft_n = args.draft_n;
+    let scheduler_parallel = args.parallel;
+    tracing::info!(
+        parallel = scheduler_parallel,
+        draft_n = scheduler_draft_n,
+        "starting dedicated GPU scheduler thread"
+    );
+    let scheduler_handle = std::thread::Builder::new()
+        .name("baku2-scheduler".into())
+        .spawn(move || {
+            run_scheduler(
+                model,
+                scheduler_tokenizer,
+                scheduler_max_ctx,
+                scheduler_draft_n,
+                scheduler_parallel,
+                job_rx,
+            );
+        })
+        .context("failed to spawn baku2-scheduler thread")?;
+
     let state = Arc::new(AppState {
-        model: Arc::new(StdMutex::new(model)),
+        job_tx,
         tokenizer,
         max_ctx: args.max_ctx,
         alias: args.alias.clone(),
-        draft_n: args.draft_n,
+        parallel: args.parallel,
         default_max_tokens: args.default_max_tokens,
         default_temperature: args.default_temperature,
         default_reasoning_effort,
@@ -2435,11 +2991,18 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(&addr)
         .await
         .with_context(|| format!("failed to bind {addr}"))?;
-    tracing::info!("baku2_server listening on http://{addr} (alias={})", args.alias);
-    axum::serve(listener, app)
+    tracing::info!(
+        "baku2_server listening on http://{addr} (alias={}, parallel={})",
+        args.alias,
+        args.parallel
+    );
+    let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server error")?;
+        .await;
+    // Dropping the router/AppState closed `job_tx`; joining lets the
+    // scheduler thread observe channel closure and exit cleanly.
+    let _ = scheduler_handle.join();
+    serve_result.context("HTTP server error")?;
     Ok(())
 }
 
@@ -2676,9 +3239,40 @@ mod tests {
         assert!(args.no_cuda_graph);
         assert_eq!(args.global_kv, "q4_1");
         assert_eq!(args.ubatch, 1024);
+        assert_eq!(args.parallel, 4);
         assert_eq!(args.default_max_tokens, 8192);
         assert!((args.default_temperature - 1.0).abs() < 1e-6);
         assert_eq!(args.default_reasoning_effort, "high");
+    }
+
+    #[test]
+    fn server_args_parse_parallel_default_custom_and_validation() {
+        let default_args = Args::try_parse_from(["baku2_server", "--model", "/m.gguf"]).unwrap();
+        assert_eq!(default_args.parallel, 4);
+
+        let custom = Args::try_parse_from([
+            "baku2_server",
+            "--model",
+            "/m.gguf",
+            "--parallel",
+            "8",
+        ])
+        .unwrap();
+        assert_eq!(custom.parallel, 8);
+
+        for bad in ["0", "17", "999"] {
+            assert!(
+                Args::try_parse_from([
+                    "baku2_server",
+                    "--model",
+                    "/m.gguf",
+                    "--parallel",
+                    bad,
+                ])
+                .is_err(),
+                "--parallel {bad} must be rejected"
+            );
+        }
     }
 
     #[test]

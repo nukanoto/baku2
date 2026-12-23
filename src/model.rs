@@ -5,16 +5,17 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use crate::cuda_ffi::{
-    argmax_batch_f32, argmax_f32, attention_f16, copy_d2d, embed_lookup_q8_0,
+    argmax_batch_f32, argmax_f32, attention_f16, attention_f16_paged, copy_d2d, embed_lookup_q8_0,
     ffn_gate_up_swiglu_quant_f16, gate_sigmoid_mul_f16, linear_qkvg_quant_f16,
     linear_quant_f16, linear_quant_f32, logit_scale_softcap_f32, qk_norm_rope_kv_write_f16,
-    repack_quant_bytes, repack_quant_weights, residual_add_rms_norm_f16, rms_norm_f16,
-    topk_batch_f32, CublasHandle, CudaGraph, CudaStream, DeviceBuf,
+    qk_norm_rope_kv_write_f16_paged, repack_quant_bytes, repack_quant_weights,
+    residual_add_rms_norm_f16, rms_norm_f16, topk_batch_f32, CublasHandle, CudaGraph, CudaStream,
+    DeviceBuf,
 };
 use crate::dflash2::{DFlash2Drafter, DFlashKvSnapshot};
 use crate::gguf::GgufFile;
-use crate::kv_cache::{HybridKvCache, HybridKvSnapshot};
-use crate::types::{GgmlType, KvDtype, ModelConfig};
+use crate::kv_cache::{default_kv_page_size, HybridKvCache, HybridKvSnapshot};
+use crate::types::{GgmlType, KvDtype, ModelConfig, SamplingParams};
 
 /// Default prefill micro-batch (chunk) size.
 pub const DEFAULT_UBATCH: usize = 1024;
@@ -56,6 +57,38 @@ struct RamKvEntry {
     last_used: u64,
 }
 
+/// Shared batched logits / argmax / top-k buffers used by DFlash-2 verify and
+/// multi-slot `decode_batch_slots` (never duplicated across features).
+struct BatchLogitsState {
+    rows: usize,
+    batch_logits: DeviceBuf,
+    batch_logits_host: Vec<f32>,
+    batch_argmax_ids: DeviceBuf,
+    batch_topk_ids: DeviceBuf,
+    batch_topk_vals: DeviceBuf,
+    batch_topk_ids_host: Vec<i32>,
+    batch_topk_vals_host: Vec<f32>,
+}
+
+impl BatchLogitsState {
+    fn vram_bytes(&self) -> usize {
+        self.batch_logits.bytes()
+            + self.batch_argmax_ids.bytes()
+            + self.batch_topk_ids.bytes()
+            + self.batch_topk_vals.bytes()
+    }
+}
+
+/// Per-slot sequence/KV state for multi-slot serving.
+struct SlotState {
+    in_use: bool,
+    pos: usize,
+    cached_tokens: Vec<u32>,
+    last_used: u64,
+    batch_rng: StdRng,
+    batch_rng_seed: Option<u64>,
+}
+
 /// Target-side DFlash-2 integration state. Allocated only when a drafter is
 /// attached so non-speculative runs pay zero extra VRAM.
 struct DFlashState {
@@ -66,20 +99,6 @@ struct DFlashState {
     feature_rows: usize,
     /// Reusable target-layer feature buffers (FP16 `[feature_rows, n_embd]`).
     features: [DeviceBuf; 5],
-    /// Reusable batched verify logits (F32 `[verify_rows, n_vocab]`).
-    verify_logits: DeviceBuf,
-    verify_rows: usize,
-    /// Host copy of verified logits for sampled speculative verification
-    /// (lazily sized on first sampled call).
-    verify_logits_host: Vec<f32>,
-    /// Reusable batched argmax token ids (I32 `[verify_rows]`).
-    verify_argmax_ids: DeviceBuf,
-    /// Reusable GPU top-k ids/vals (I32/F32 `[verify_rows, 64]`).
-    verify_topk_ids: DeviceBuf,
-    verify_topk_vals: DeviceBuf,
-    /// Persistent host staging for GPU top-k verification.
-    verify_topk_ids_host: Vec<i32>,
-    verify_topk_vals_host: Vec<f32>,
     /// Speculative rejection-sampling RNG (reseeded when sampler seed changes).
     spec_rng: StdRng,
     spec_rng_seed: Option<u64>,
@@ -90,15 +109,28 @@ struct DFlashState {
 
 impl DFlashState {
     fn vram_bytes(&self) -> usize {
-        let mut total = self.verify_logits.bytes()
-            + self.verify_argmax_ids.bytes()
-            + self.verify_topk_ids.bytes()
-            + self.verify_topk_vals.bytes();
+        let mut total = 0usize;
         for f in &self.features {
             total += f.bytes();
         }
         total
     }
+}
+
+fn alloc_batch_logits(cfg: &ModelConfig, rows: usize) -> Result<BatchLogitsState> {
+    let rows = rows.max(1);
+    let elems = checked_elems(rows, cfg.n_vocab, "batch logits")?;
+    let topk_elems = checked_elems(rows, VERIFY_TOPK_MAX, "batch top-k staging")?;
+    Ok(BatchLogitsState {
+        rows,
+        batch_logits: alloc_bytes(elems, 4, "batch logits")?,
+        batch_logits_host: Vec::new(),
+        batch_argmax_ids: alloc_bytes(rows, 4, "batch argmax ids")?,
+        batch_topk_ids: alloc_bytes(topk_elems, 4, "batch top-k ids")?,
+        batch_topk_vals: alloc_bytes(topk_elems, 4, "batch top-k vals")?,
+        batch_topk_ids_host: vec![0i32; topk_elems],
+        batch_topk_vals_host: vec![0.0f32; topk_elems],
+    })
 }
 
 /// Build the normalized target distribution `(token_id, probability)` from
@@ -543,6 +575,15 @@ pub struct MuseGlimmerModel {
     ram_cache_bytes: usize,
     /// Monotonic clock used for LRU eviction.
     ram_cache_clock: u64,
+    /// Shared batched logits/top-k buffers (DFlash-2 verify + multi-slot).
+    batch: Option<BatchLogitsState>,
+    /// Per-slot sequence/KV tracking.
+    slots: Vec<SlotState>,
+    slot_clock: u64,
+    slot_ids_dev: DeviceBuf,
+    host_slot_ids: Vec<i32>,
+    /// Slot currently holding synchronized DFlash-2 drafter context.
+    dflash_owner: Option<(usize, usize)>,
     dflash2: Option<DFlashState>,
 }
 
@@ -555,7 +596,7 @@ impl MuseGlimmerModel {
         global_kv_dtype: KvDtype,
     ) -> Result<Self> {
         let ubatch = DEFAULT_UBATCH.min(max_ctx.max(1));
-        Self::load_with_ubatch(gguf, max_ctx, global_kv_dtype, ubatch)
+        Self::load_with_options(gguf, max_ctx, global_kv_dtype, ubatch, 1)
     }
 
     /// Load all tensors with an explicit prefill micro-batch size (clamped to
@@ -566,6 +607,20 @@ impl MuseGlimmerModel {
         global_kv_dtype: KvDtype,
         ubatch: usize,
     ) -> Result<Self> {
+        Self::load_with_options(gguf, max_ctx, global_kv_dtype, ubatch, 1)
+    }
+
+    /// Load all tensors with an explicit prefill micro-batch size and number of
+    /// concurrent slots (`n_slots` clamped to `1..=16`). `n_slots > 1` enables
+    /// the unified paged Global KV pool and per-slot SWA rings.
+    pub fn load_with_options(
+        gguf: &GgufFile,
+        max_ctx: usize,
+        global_kv_dtype: KvDtype,
+        ubatch: usize,
+        n_slots: usize,
+    ) -> Result<Self> {
+        let n_slots = n_slots.clamp(1, 16);
         let cfg = gguf.model_config(max_ctx, global_kv_dtype)?;
         ensure!(cfg.n_layer > 0, "model has no layers");
         ensure!(max_ctx > 0, "max_ctx must be > 0");
@@ -816,7 +871,7 @@ impl MuseGlimmerModel {
             .context("syncing load-time weight-repack stream")?;
         drop(staging);
 
-        Self::from_raw_weights_with_ubatch(
+        Self::from_raw_weights_with_options(
             cfg,
             tok_embd,
             output_norm,
@@ -824,6 +879,7 @@ impl MuseGlimmerModel {
             output_dtype,
             layers,
             ubatch_max,
+            n_slots,
         )
     }
 
@@ -838,7 +894,7 @@ impl MuseGlimmerModel {
         layers: Vec<LayerWeights>,
     ) -> Result<Self> {
         let ubatch = DEFAULT_UBATCH.min(cfg.max_ctx.max(1)).max(1);
-        Self::from_raw_weights_with_ubatch(
+        Self::from_raw_weights_with_options(
             cfg,
             tok_embd,
             output_norm,
@@ -846,10 +902,13 @@ impl MuseGlimmerModel {
             output_dtype,
             layers,
             ubatch,
+            1,
         )
     }
 
-    fn from_raw_weights_with_ubatch(
+    /// Construct a multi-slot paged model from already-on-device weights for
+    /// integration tests.
+    pub fn from_raw_weights_for_test_paged(
         cfg: ModelConfig,
         tok_embd: DeviceBuf,
         output_norm: DeviceBuf,
@@ -857,6 +916,29 @@ impl MuseGlimmerModel {
         output_dtype: GgmlType,
         layers: Vec<LayerWeights>,
         ubatch: usize,
+        n_slots: usize,
+    ) -> Result<Self> {
+        Self::from_raw_weights_with_options(
+            cfg,
+            tok_embd,
+            output_norm,
+            output,
+            output_dtype,
+            layers,
+            ubatch,
+            n_slots.clamp(1, 16),
+        )
+    }
+
+    fn from_raw_weights_with_options(
+        cfg: ModelConfig,
+        tok_embd: DeviceBuf,
+        output_norm: DeviceBuf,
+        output: DeviceBuf,
+        output_dtype: GgmlType,
+        layers: Vec<LayerWeights>,
+        ubatch: usize,
+        n_slots: usize,
     ) -> Result<Self> {
         ensure!(
             layers.len() == cfg.n_layer,
@@ -880,14 +962,24 @@ impl MuseGlimmerModel {
         let attn_dim = checked_elems(n_head, head_dim, "attn_dim")?;
         let kv_dim = checked_elems(n_head_kv, head_dim, "kv_dim")?;
         let ubatch_max = ubatch.clamp(1, MAX_UBATCH).min(cfg.max_ctx.max(1));
+        let n_slots = n_slots.clamp(1, 16);
         // Workspaces must also fit a speculative verification batch.
-        let u = ubatch_max.max(MAX_VERIFY_TOKENS);
+        let u = ubatch_max.max(MAX_VERIFY_TOKENS).max(n_slots);
 
         let stream = CudaStream::new().context("creating CUDA stream")?;
         let cublas = CublasHandle::new().context("creating cuBLAS handle")?;
         cublas.set_stream(&stream)?;
 
-        let kv_cache = HybridKvCache::new_with_headroom(&cfg, ubatch_max)?;
+        let kv_cache = if n_slots > 1 {
+            HybridKvCache::new_paged(
+                &cfg,
+                ubatch_max,
+                n_slots,
+                default_kv_page_size(cfg.max_ctx),
+            )?
+        } else {
+            HybridKvCache::new_with_headroom(&cfg, ubatch_max)?
+        };
         let scratch = DeviceBuf::alloc(scratch_bytes_for(&cfg, ubatch_max))
             .context("allocating FP16 dequant scratch")?;
 
@@ -909,6 +1001,7 @@ impl MuseGlimmerModel {
 
         let token_ids = alloc_bytes(u, 4, "token_ids")?;
         let positions = alloc_bytes(u, 4, "positions")?;
+        let slot_ids_dev = alloc_bytes(u, 4, "slot_ids")?;
         let last_hidden = alloc_u16(n_embd, "last_hidden")?;
         let last_normed = alloc_u16(n_embd, "last_normed")?;
         let logits = alloc_bytes(n_vocab, 4, "logits")?;
@@ -916,6 +1009,24 @@ impl MuseGlimmerModel {
         // CUDA Graph capture is safe for even layer counts because the hidden
         // buffer swap parity returns to the same buffer pointers each pass.
         let default_use_cuda_graph = cfg.n_layer % 2 == 0;
+        let batch = if n_slots > 1 {
+            Some(alloc_batch_logits(
+                &cfg,
+                MAX_VERIFY_TOKENS.max(n_slots),
+            )?)
+        } else {
+            None
+        };
+        let slots = (0..n_slots)
+            .map(|_| SlotState {
+                in_use: false,
+                pos: 0,
+                cached_tokens: Vec::new(),
+                last_used: 0,
+                batch_rng: StdRng::seed_from_u64(0),
+                batch_rng_seed: None,
+            })
+            .collect();
 
         Ok(Self {
             cfg,
@@ -947,6 +1058,10 @@ impl MuseGlimmerModel {
             positions,
             host_token_ids: vec![0i32; u],
             host_positions: vec![0i32; u],
+            slot_ids_dev,
+            host_slot_ids: vec![0i32; u],
+            slots,
+            slot_clock: 0,
             last_hidden,
             last_normed,
             logits,
@@ -962,8 +1077,26 @@ impl MuseGlimmerModel {
             ram_cache: Vec::new(),
             ram_cache_bytes: 0,
             ram_cache_clock: 0,
+            batch,
+            dflash_owner: None,
             dflash2: None,
         })
+    }
+
+    /// Ensure the shared batched logits / argmax / top-k buffers have at
+    /// least `min_rows` rows. Reallocates only when necessary and resets
+    /// captured verify graphs that referenced the old buffers.
+    fn ensure_batch_logits(&mut self, min_rows: usize) -> Result<()> {
+        let rows = min_rows.max(MAX_VERIFY_TOKENS).max(1);
+        if let Some(batch) = self.batch.as_ref() {
+            if batch.rows >= rows {
+                return Ok(());
+            }
+        }
+        let batch = alloc_batch_logits(&self.cfg, rows)?;
+        self.verify_graphs = (0..MAX_VERIFY_TOKENS).map(|_| CudaGraph::new()).collect();
+        self.batch = Some(batch);
+        Ok(())
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -1031,14 +1164,12 @@ impl MuseGlimmerModel {
         Ok((kv, dflash_kv))
     }
 
-    /// Snapshot the currently active KV sequence into the host-RAM LRU cache.
-    /// Returns `true` if an entry was stored.
-    pub fn save_current_to_ram_cache(&mut self) -> Result<bool> {
-        if self.ram_cache_max_bytes == 0 || self.cached_tokens.len() < 32 {
-            return Ok(false);
-        }
-        let tokens = self.cached_tokens.clone();
-        let (kv, dflash_kv) = self.snapshot_active_session()?;
+    fn insert_ram_entry(
+        &mut self,
+        tokens: Vec<u32>,
+        kv: HybridKvSnapshot,
+        dflash_kv: Option<DFlashKvSnapshot>,
+    ) -> Result<bool> {
         let byte_size =
             kv.byte_size() + dflash_kv.as_ref().map(|s| s.byte_size()).unwrap_or(0);
         if byte_size > self.ram_cache_max_bytes {
@@ -1073,6 +1204,538 @@ impl MuseGlimmerModel {
             last_used,
         });
         Ok(true)
+    }
+
+    /// Snapshot the currently active KV sequence into the host-RAM LRU cache.
+    /// Returns `true` if an entry was stored.
+    pub fn save_current_to_ram_cache(&mut self) -> Result<bool> {
+        if self.ram_cache_max_bytes == 0 || self.cached_tokens.len() < 32 {
+            return Ok(false);
+        }
+        let tokens = self.cached_tokens.clone();
+        let (kv, dflash_kv) = self.snapshot_active_session()?;
+        self.insert_ram_entry(tokens, kv, dflash_kv)
+    }
+
+    /// Snapshot one slot's active sequence into the host-RAM LRU cache.
+    fn save_slot_to_ram_cache(&mut self, slot: usize) -> Result<bool> {
+        if self.ram_cache_max_bytes == 0 {
+            return Ok(false);
+        }
+        ensure!(slot < self.slots.len(), "slot {slot} out of range");
+        let tokens = self.slots[slot].cached_tokens.clone();
+        if tokens.len() < 32 {
+            return Ok(false);
+        }
+        let active = tokens.len();
+        self.sync_drafter_stream()?;
+        let kv = self.kv_cache.snapshot_slot(slot, active, &self.stream)?;
+        let dflash_kv = if self.dflash_owner == Some((slot, self.slots[slot].pos)) {
+            if let Some(state) = self.dflash2.as_ref() {
+                Some(state.drafter.snapshot_kv(active)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.insert_ram_entry(tokens, kv, dflash_kv)
+    }
+
+    /// Number of slots managed by this model (1 for legacy load).
+    pub fn n_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Return `(free_pages, total_pages)` for the unified Global KV pool.
+    pub fn kv_pool_stats(&self) -> (usize, usize) {
+        (
+            self.kv_cache.free_page_count(),
+            self.kv_cache.n_phys_pages(),
+        )
+    }
+
+    fn touch_slot(&mut self, slot: usize) {
+        self.slot_clock = self.slot_clock.wrapping_add(1);
+        let now = self.slot_clock;
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.last_used = now;
+        }
+    }
+
+    fn mirror_slot0_to_legacy(&mut self) {
+        if let Some(s) = self.slots.first() {
+            self.current_pos = s.pos;
+            self.cached_tokens = s.cached_tokens.clone();
+        }
+    }
+
+    fn reset_drafter_context(&mut self) -> Result<()> {
+        self.sync_drafter_stream()?;
+        if let Some(state) = self.dflash2.as_mut() {
+            state.drafter.reset()?;
+            state.pending_feature_inject = false;
+        }
+        self.dflash_owner = None;
+        Ok(())
+    }
+
+    /// Ensure pages for `slot`, reclaiming LRU idle slots (saving them to RAM
+    /// first) if the shared pool is temporarily short. Active slots are never
+    /// touched; returns `Ok(false)` if active slots hold too many pages.
+    fn ensure_slot_pages_reclaiming(
+        &mut self,
+        slot: usize,
+        required_tokens: usize,
+    ) -> Result<bool> {
+        ensure!(
+            slot < self.slots.len(),
+            "slot {slot} out of range for {} slots",
+            self.slots.len()
+        );
+        if self.kv_cache.ensure_slot_pages(slot, required_tokens)? {
+            return Ok(true);
+        }
+        if !self.kv_cache.is_paged() {
+            return Ok(false);
+        }
+        loop {
+            let mut victim: Option<(usize, u64)> = None;
+            for idx in 0..self.slots.len() {
+                if idx == slot || self.slots[idx].in_use {
+                    continue;
+                }
+                if self.kv_cache.slot_page_count(idx) == 0 {
+                    continue;
+                }
+                let last = self.slots[idx].last_used;
+                if victim
+                    .map(|(_, v_last)| last < v_last)
+                    .unwrap_or(true)
+                {
+                    victim = Some((idx, last));
+                }
+            }
+            let Some((victim, _)) = victim else {
+                return Ok(false);
+            };
+            if self.ram_cache_max_bytes > 0 && self.slots[victim].cached_tokens.len() >= 32 {
+                let _ = self.save_slot_to_ram_cache(victim)?;
+            }
+            self.kv_cache.reset_slot(victim, &self.stream)?;
+            self.slots[victim].pos = 0;
+            self.slots[victim].cached_tokens.clear();
+            if self.dflash_owner.map(|(s, _)| s) == Some(victim) {
+                self.dflash_owner = None;
+            }
+            if victim == 0 {
+                self.current_pos = 0;
+                self.cached_tokens.clear();
+            }
+            if self.kv_cache.ensure_slot_pages(slot, required_tokens)? {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Find an idle slot, preferring the longest reusable prompt prefix and
+    /// LRU order (with empty slots preferred when no prefix matches).
+    pub fn acquire_slot_for_prompt(&mut self, prompt_tokens: &[u32]) -> Option<usize> {
+        let mut best: Option<(usize, usize, u64, bool)> = None;
+        for idx in 0..self.slots.len() {
+            if self.slots[idx].in_use {
+                continue;
+            }
+            let s = &self.slots[idx];
+            let common = Self::common_prefix_len(&s.cached_tokens, prompt_tokens);
+            let empty = s.cached_tokens.is_empty();
+            let better = match best {
+                None => true,
+                Some((bidx, bcommon, blast, bempty)) => {
+                    if common != bcommon {
+                        common > bcommon
+                    } else if common == 0 && empty != bempty {
+                        empty
+                    } else if s.last_used != blast {
+                        s.last_used < blast
+                    } else {
+                        idx < bidx
+                    }
+                }
+            };
+            if better {
+                best = Some((idx, common, s.last_used, empty));
+            }
+        }
+        let (slot, _, _, _) = best?;
+        self.slots[slot].in_use = true;
+        self.touch_slot(slot);
+        Some(slot)
+    }
+
+    /// Release a slot back to the idle pool. When `save_to_ram` is set and a
+    /// RAM cache budget is configured, its sequence is snapshotted to host
+    /// RAM; VRAM KV stays intact for an immediate follow-up prefix hit unless
+    /// another slot later needs its pages.
+    pub fn release_slot(&mut self, slot: usize, save_to_ram: bool) -> Result<()> {
+        ensure!(
+            slot < self.slots.len(),
+            "slot {slot} out of range for {} slots",
+            self.slots.len()
+        );
+        self.slots[slot].in_use = false;
+        self.touch_slot(slot);
+        if save_to_ram
+            && self.ram_cache_max_bytes > 0
+            && self.slots[slot].cached_tokens.len() >= 32
+        {
+            let _ = self.save_slot_to_ram_cache(slot)?;
+        }
+        Ok(())
+    }
+
+    /// Prepare a slot for prompt prefill: choose the best VRAM or host-RAM
+    /// prefix, ensure Global pages, restore state, and configure DFlash-2
+    /// ownership. Returns the reusable cached token count.
+    pub fn begin_slot_prefill(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[u32],
+        enable_dflash: bool,
+    ) -> Result<Option<usize>> {
+        ensure!(
+            slot < self.slots.len(),
+            "slot {slot} out of range for {} slots",
+            self.slots.len()
+        );
+        ensure!(
+            !prompt_tokens.is_empty(),
+            "begin_slot_prefill requires at least one token"
+        );
+        ensure!(
+            prompt_tokens.len() <= self.cfg.max_ctx,
+            "prompt length {} exceeds max_ctx {}",
+            prompt_tokens.len(),
+            self.cfg.max_ctx
+        );
+
+        let want_dflash = enable_dflash && self.dflash2.is_some();
+        let common = Self::common_prefix_len(&self.slots[slot].cached_tokens, prompt_tokens)
+            .min(prompt_tokens.len().saturating_sub(1));
+        let prev_len = self.slots[slot].cached_tokens.len();
+        let target_swa_cap = (0..self.cfg.n_layer)
+            .filter(|&il| self.cfg.is_swa(il))
+            .map(|il| self.kv_cache.layer(il).capacity)
+            .min()
+            .unwrap_or(self.cfg.swa_window.max(1));
+        let target_headroom = target_swa_cap.saturating_sub(self.cfg.swa_window);
+        let drafter_headroom = if want_dflash {
+            self.dflash2
+                .as_ref()
+                .map(|st| {
+                    st.drafter
+                        .ctx_capacity()
+                        .saturating_sub(st.drafter.config().swa_window)
+                })
+                .unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        let min_headroom = target_headroom.min(drafter_headroom);
+        let vram_reusable = common > 0
+            && (prev_len <= self.cfg.swa_window
+                || prev_len.saturating_sub(common) <= min_headroom);
+
+        let mut best_ram: Option<(usize, usize)> = None;
+        if self.ram_cache_max_bytes > 0 {
+            for (idx, entry) in self.ram_cache.iter().enumerate() {
+                if want_dflash && entry.dflash_kv.is_none() {
+                    continue;
+                }
+                let entry_common = Self::common_prefix_len(&entry.tokens, prompt_tokens)
+                    .min(prompt_tokens.len().saturating_sub(1));
+                if entry_common == 0 {
+                    continue;
+                }
+                let entry_len = entry.tokens.len();
+                let reusable = entry_len <= self.cfg.swa_window
+                    || entry_len.saturating_sub(entry_common) <= min_headroom;
+                if reusable
+                    && best_ram
+                        .map(|(_, c)| entry_common > c)
+                        .unwrap_or(true)
+                {
+                    best_ram = Some((idx, entry_common));
+                }
+            }
+        }
+        let best_ram_entry = best_ram.map(|(idx, c)| (self.ram_cache[idx].clone(), c));
+        let ram_common = best_ram_entry.as_ref().map(|(_, c)| *c).unwrap_or(0);
+
+        let choose_vram = vram_reusable && common >= ram_common;
+        let choose_ram = !choose_vram && best_ram_entry.is_some() && ram_common > 0;
+
+        if !self.ensure_slot_pages_reclaiming(slot, prompt_tokens.len())? {
+            return Ok(None);
+        }
+
+        if prev_len.saturating_sub(common) >= 32
+            && self.ram_cache_max_bytes > 0
+            && self.slots[slot].cached_tokens.len() >= 32
+        {
+            let _ = self.save_slot_to_ram_cache(slot)?;
+        }
+
+        if choose_vram {
+            if want_dflash {
+                let keep = self.dflash_owner == Some((slot, prev_len))
+                    && prev_len.saturating_sub(common) <= drafter_headroom;
+                if !keep {
+                    self.reset_drafter_context()?;
+                }
+            } else if self.dflash_owner.map(|(s, _)| s) == Some(slot) {
+                self.dflash_owner = None;
+            }
+            self.slots[slot].cached_tokens.truncate(common);
+            self.slots[slot].pos = common;
+            self.kv_cache.truncate_slot_pages(slot, prompt_tokens.len());
+            self.touch_slot(slot);
+            if slot == 0 {
+                self.mirror_slot0_to_legacy();
+            }
+            self.kv_cache.sync_page_tables(&self.stream)?;
+            Ok(Some(common))
+        } else if choose_ram {
+            let (entry, _ram_c) = best_ram_entry.unwrap();
+            if let Some(pos) = self
+                .ram_cache
+                .iter()
+                .position(|e| e.tokens == entry.tokens)
+            {
+                let removed = self.ram_cache.remove(pos);
+                self.ram_cache_bytes = self.ram_cache_bytes.saturating_sub(removed.byte_size);
+            }
+            let restored = self.kv_cache.restore_slot_snapshot(slot, &entry.kv, &self.stream)?;
+            if !restored {
+                // Preserve the snapshot if restore could not get pages.
+                self.ram_cache_clock = self.ram_cache_clock.wrapping_add(1);
+                let mut entry = entry;
+                entry.last_used = self.ram_cache_clock;
+                self.evict_ram_cache_to_fit(entry.byte_size);
+                if self.ram_cache_bytes.saturating_add(entry.byte_size)
+                    <= self.ram_cache_max_bytes
+                {
+                    self.ram_cache_bytes = self.ram_cache_bytes.saturating_add(entry.byte_size);
+                    self.ram_cache.push(entry);
+                }
+                return Ok(None);
+            }
+            // Restore may have truncated pages to the snapshot length; make
+            // sure the full prompt length remains backed by pages.
+            if !self.ensure_slot_pages_reclaiming(slot, prompt_tokens.len())? {
+                return Ok(None);
+            }
+            if want_dflash {
+                self.sync_drafter_stream()?;
+                if let Some(ref snap) = entry.dflash_kv {
+                    if let Some(st) = self.dflash2.as_mut() {
+                        st.drafter.restore_kv(snap)?;
+                        st.pending_feature_inject = false;
+                        self.dflash_owner = Some((slot, ram_common));
+                    }
+                } else {
+                    self.reset_drafter_context()?;
+                }
+            } else if self.dflash_owner.map(|(s, _)| s) == Some(slot) {
+                self.dflash_owner = None;
+            }
+            self.slots[slot].cached_tokens = entry.tokens[..ram_common].to_vec();
+            self.slots[slot].pos = ram_common;
+            self.kv_cache.truncate_slot_pages(slot, prompt_tokens.len());
+            self.touch_slot(slot);
+            if slot == 0 {
+                self.mirror_slot0_to_legacy();
+            }
+            self.kv_cache.sync_page_tables(&self.stream)?;
+            self.ram_cache_clock = self.ram_cache_clock.wrapping_add(1);
+            let mut entry = entry;
+            entry.last_used = self.ram_cache_clock;
+            self.evict_ram_cache_to_fit(entry.byte_size);
+            if self.ram_cache_bytes.saturating_add(entry.byte_size) <= self.ram_cache_max_bytes {
+                self.ram_cache_bytes = self.ram_cache_bytes.saturating_add(entry.byte_size);
+                self.ram_cache.push(entry);
+            }
+            Ok(Some(ram_common))
+        } else {
+            if want_dflash {
+                self.reset_drafter_context()?;
+            } else if self.dflash_owner.map(|(s, _)| s) == Some(slot) {
+                self.dflash_owner = None;
+            }
+            self.slots[slot].cached_tokens.clear();
+            self.slots[slot].pos = 0;
+            self.kv_cache.truncate_slot_pages(slot, prompt_tokens.len());
+            self.touch_slot(slot);
+            if slot == 0 {
+                self.mirror_slot0_to_legacy();
+            }
+            self.kv_cache.sync_page_tables(&self.stream)?;
+            Ok(Some(0))
+        }
+    }
+
+    /// Prefill ONE chunk for `slot` starting at token `offset` of
+    /// `prompt_tokens`, respecting ubatch/SWA/DFlash tail constraints.
+    /// Returns `(new_offset, Some(logits))` on the final chunk.
+    pub fn prefill_slot_chunk(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[u32],
+        offset: usize,
+        inject_dflash: bool,
+    ) -> Result<(usize, Option<Vec<f32>>)> {
+        ensure!(
+            slot < self.slots.len(),
+            "slot {slot} out of range for {} slots",
+            self.slots.len()
+        );
+        ensure!(
+            offset < prompt_tokens.len(),
+            "prefill_slot_chunk offset {offset} beyond prompt length {}",
+            prompt_tokens.len()
+        );
+        ensure!(
+            prompt_tokens.len() <= self.cfg.max_ctx,
+            "prompt length {} exceeds max_ctx {}",
+            prompt_tokens.len(),
+            self.cfg.max_ctx
+        );
+        if !self.ensure_slot_pages_reclaiming(slot, prompt_tokens.len())? {
+            bail!(
+                "KV page pool exhausted while preparing slot {slot} for {} tokens",
+                prompt_tokens.len()
+            );
+        }
+
+        let has_swa = (0..self.cfg.n_layer).any(|il| self.cfg.is_swa(il));
+        let swa_window = self.cfg.swa_window.max(1);
+        let swa_safe_chunk = if has_swa {
+            let ring_cap = (0..self.cfg.n_layer)
+                .filter(|&il| self.cfg.is_swa(il))
+                .map(|il| self.kv_cache.layer(il).capacity)
+                .min()
+                .unwrap_or(swa_window);
+            (ring_cap.saturating_sub(swa_window) + 1).max(1)
+        } else {
+            self.ubatch_max
+        };
+        let inject_dflash = inject_dflash && self.dflash2.is_some();
+        let drafter_info = self.dflash2.as_ref().map(|s| {
+            let c = s.drafter.config();
+            (c.swa_window.max(1), c.max_draft_tokens() > 0)
+        });
+        let inject_dflash = inject_dflash && drafter_info.map(|(_, ok)| ok).unwrap_or(false);
+        let drafter_swa = drafter_info.map(|(w, _)| w).unwrap_or(1);
+        let pos = offset;
+        let remaining = prompt_tokens.len() - offset;
+        let mut chunk = remaining.min(self.ubatch_max);
+        if has_swa {
+            if pos < swa_window {
+                chunk = chunk.min((swa_window - pos).max(swa_safe_chunk));
+            } else {
+                chunk = chunk.min(swa_safe_chunk);
+            }
+        }
+        let end_pos_total = prompt_tokens.len();
+        let dflash_tail_start = if inject_dflash {
+            end_pos_total.saturating_sub(drafter_swa)
+        } else {
+            usize::MAX
+        };
+        if inject_dflash {
+            chunk = chunk.min(drafter_swa);
+            if pos < dflash_tail_start && pos + chunk > dflash_tail_start {
+                chunk = dflash_tail_start - pos;
+            }
+            if pos >= dflash_tail_start {
+                chunk = chunk.min(1024);
+            }
+        }
+        chunk = chunk.max(1);
+        let chunk_end = pos + chunk;
+        ensure!(
+            self.slots[slot].cached_tokens.len() == offset,
+            "slot {slot}: prefill offset {offset} does not match cached length {}",
+            self.slots[slot].cached_tokens.len()
+        );
+
+        let chunk_tokens = &prompt_tokens[offset..chunk_end];
+        let mut positions_arr = [0usize; MAX_UBATCH];
+        for (i, p) in positions_arr.iter_mut().enumerate().take(chunk) {
+            *p = pos + i;
+        }
+        self.upload_uniform_slot(chunk_tokens, &positions_arr[..chunk], slot)?;
+        self.kv_cache.sync_page_tables(&self.stream)?;
+        let is_last = chunk_end == prompt_tokens.len();
+        let should_capture = inject_dflash && chunk_end > dflash_tail_start;
+        let mode = if is_last {
+            LogitsMode::Last
+        } else {
+            LogitsMode::None
+        };
+        self.forward_core_paged(chunk, mode, should_capture, true)?;
+        if should_capture {
+            self.stream.sync()?;
+            let mut inject_positions = [0i32; MAX_UBATCH];
+            for (i, p) in inject_positions.iter_mut().enumerate().take(chunk) {
+                *p = (pos + i) as i32;
+            }
+            {
+                let state = self.dflash2.as_mut().unwrap();
+                let DFlashState {
+                    drafter,
+                    features,
+                    pending_feature_inject,
+                    ..
+                } = state;
+                let feature_refs = [
+                    &features[0],
+                    &features[1],
+                    &features[2],
+                    &features[3],
+                    &features[4],
+                ];
+                drafter
+                    .inject_target_features(&feature_refs, &inject_positions[..chunk])
+                    .with_context(|| {
+                        format!(
+                            "slot {slot}: prefill positions {pos}..{chunk_end}: DFlash-2 feature injection"
+                        )
+                    })?;
+                *pending_feature_inject = true;
+            }
+            if !is_last {
+                self.sync_drafter_stream()?;
+            }
+            self.dflash_owner = Some((slot, chunk_end));
+        }
+        let logits = if is_last {
+            Some(self.read_logits()?)
+        } else {
+            None
+        };
+        self.slots[slot].cached_tokens.extend_from_slice(chunk_tokens);
+        self.slots[slot].pos = chunk_end;
+        self.touch_slot(slot);
+        if slot == 0 {
+            self.mirror_slot0_to_legacy();
+        }
+        Ok((chunk_end, logits))
+    }
+
+    /// True iff `slot` owns the synchronized DFlash-2 drafter at `pos`.
+    pub fn slot_can_speculate(&self, slot: usize, pos: usize) -> bool {
+        self.dflash2.is_some() && self.dflash_owner == Some((slot, pos))
     }
 
     /// Enable single-token CUDA Graph capture/replay for [`Self::decode_token`]
@@ -1161,7 +1824,10 @@ impl MuseGlimmerModel {
         }
 
         let n_embd = self.cfg.n_embd;
-        let feature_rows = self.ubatch_max.max(MAX_VERIFY_TOKENS);
+        let feature_rows = self
+            .ubatch_max
+            .max(MAX_VERIFY_TOKENS)
+            .max(dcfg.block_size);
         ensure!(feature_rows > 0, "feature_rows must be > 0");
         let feature_elems = checked_elems(feature_rows, n_embd, "DFlash-2 feature buffer")?;
         let features = [
@@ -1171,38 +1837,22 @@ impl MuseGlimmerModel {
             alloc_u16(feature_elems, "DFlash-2 feature 3")?,
             alloc_u16(feature_elems, "DFlash-2 feature 4")?,
         ];
-        let verify_rows = MAX_VERIFY_TOKENS.max(dcfg.block_size);
-        let verify_elems = checked_elems(verify_rows, self.cfg.n_vocab, "DFlash-2 verify logits")?;
-        let verify_logits = alloc_bytes(verify_elems, 4, "DFlash-2 verify logits")?;
-        let verify_argmax_ids = alloc_bytes(verify_rows, 4, "DFlash-2 verify argmax ids")?;
-        let topk_elems = checked_elems(
-            verify_rows,
-            VERIFY_TOPK_MAX,
-            "DFlash-2 verify top-k staging",
-        )?;
-        let verify_topk_ids =
-            alloc_bytes(topk_elems, 4, "DFlash-2 verify top-k ids")?;
-        let verify_topk_vals =
-            alloc_bytes(topk_elems, 4, "DFlash-2 verify top-k vals")?;
+        let needed_batch_rows = MAX_VERIFY_TOKENS
+            .max(self.slots.len())
+            .max(dcfg.block_size);
+        self.ensure_batch_logits(needed_batch_rows)?;
 
         // Start from a clean drafter context cache on attach, and propagate
         // the target's CUDA Graph setting to the drafter.
         drafter.set_use_cuda_graph(self.use_cuda_graph);
         drafter.reset().context("resetting DFlash-2 drafter")?;
         self.verify_graphs = (0..MAX_VERIFY_TOKENS).map(|_| CudaGraph::new()).collect();
+        self.dflash_owner = None;
         self.dflash2 = Some(DFlashState {
             drafter,
             target_layers,
             feature_rows,
             features,
-            verify_logits,
-            verify_rows,
-            verify_logits_host: Vec::new(),
-            verify_argmax_ids,
-            verify_topk_ids,
-            verify_topk_vals,
-            verify_topk_ids_host: vec![0i32; topk_elems],
-            verify_topk_vals_host: vec![0.0f32; topk_elems],
             spec_rng: StdRng::seed_from_u64(0),
             spec_rng_seed: None,
             pending_feature_inject: false,
@@ -1239,25 +1889,56 @@ impl MuseGlimmerModel {
     pub fn reset_cache(&mut self) -> Result<()> {
         self.sync_drafter_stream()?;
         self.kv_cache.reset(&self.stream)?;
+        self.kv_cache.sync_page_tables(&self.stream)?;
         if let Some(state) = self.dflash2.as_mut() {
             state.drafter.reset()?;
             state.pending_feature_inject = false;
         }
         self.current_pos = 0;
         self.cached_tokens.clear();
+        self.dflash_owner = None;
+        self.slot_clock = 0;
+        for s in self.slots.iter_mut() {
+            s.in_use = false;
+            s.pos = 0;
+            s.cached_tokens.clear();
+            s.last_used = 0;
+        }
         Ok(())
     }
 
-    fn upload_token_and_positions(
+    fn upload_staged_arrays(&mut self, len: usize) -> Result<()> {
+        let stream_raw = self.stream.raw();
+        // The persistent staging vectors stay valid for the lifetime of the
+        // model, and pageable host copies are staged by cudaMemcpyAsync before
+        // returning, so no extra stream sync is needed before kernel launch.
+        self.token_ids.copy_from_host_on(
+            bytemuck::cast_slice(&self.host_token_ids[..len]),
+            stream_raw,
+        )?;
+        self.positions.copy_from_host_on(
+            bytemuck::cast_slice(&self.host_positions[..len]),
+            stream_raw,
+        )?;
+        self.slot_ids_dev.copy_from_host_on(
+            bytemuck::cast_slice(&self.host_slot_ids[..len]),
+            stream_raw,
+        )?;
+        Ok(())
+    }
+
+    fn upload_token_positions_slots(
         &mut self,
         tokens: &[u32],
         positions: &[usize],
+        slot_ids: &[usize],
     ) -> Result<()> {
         ensure!(
-            tokens.len() == positions.len(),
-            "token/position count mismatch: {} vs {}",
+            tokens.len() == positions.len() && tokens.len() == slot_ids.len(),
+            "token/position/slot count mismatch: {} vs {} vs {}",
             tokens.len(),
-            positions.len()
+            positions.len(),
+            slot_ids.len()
         );
         ensure!(
             tokens.len() <= self.host_token_ids.len(),
@@ -1271,19 +1952,58 @@ impl MuseGlimmerModel {
         for (i, &p) in positions.iter().enumerate() {
             self.host_positions[i] = p as i32;
         }
-        let stream_raw = self.stream.raw();
-        // The persistent staging vectors stay valid for the lifetime of the
-        // model, and pageable host copies are staged by cudaMemcpyAsync before
-        // returning, so no extra stream sync is needed before kernel launch.
-        self.token_ids.copy_from_host_on(
-            bytemuck::cast_slice(&self.host_token_ids[..tokens.len()]),
-            stream_raw,
-        )?;
-        self.positions.copy_from_host_on(
-            bytemuck::cast_slice(&self.host_positions[..positions.len()]),
-            stream_raw,
-        )?;
-        Ok(())
+        for (i, &s) in slot_ids.iter().enumerate() {
+            ensure!(
+                s < self.slots.len(),
+                "slot id {s} out of range for {} slots",
+                self.slots.len()
+            );
+            self.host_slot_ids[i] = s as i32;
+        }
+        self.upload_staged_arrays(tokens.len())
+    }
+
+    fn upload_uniform_slot(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        slot: usize,
+    ) -> Result<()> {
+        ensure!(
+            tokens.len() == positions.len(),
+            "token/position count mismatch: {} vs {}",
+            tokens.len(),
+            positions.len()
+        );
+        ensure!(
+            tokens.len() <= self.host_token_ids.len(),
+            "upload of {} tokens exceeds staging capacity {}",
+            tokens.len(),
+            self.host_token_ids.len()
+        );
+        ensure!(
+            slot < self.slots.len(),
+            "slot id {slot} out of range for {} slots",
+            self.slots.len()
+        );
+        for (i, &t) in tokens.iter().enumerate() {
+            self.host_token_ids[i] = t as i32;
+        }
+        for (i, &p) in positions.iter().enumerate() {
+            self.host_positions[i] = p as i32;
+        }
+        for v in self.host_slot_ids[..tokens.len()].iter_mut() {
+            *v = slot as i32;
+        }
+        self.upload_staged_arrays(tokens.len())
+    }
+
+    fn upload_token_and_positions(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+    ) -> Result<()> {
+        self.upload_uniform_slot(tokens, positions, 0)
     }
 
     /// Run the embedding, transformer layers, and optionally the final norm /
@@ -1318,6 +2038,26 @@ impl MuseGlimmerModel {
         logits_mode: LogitsMode,
         capture_features: bool,
     ) -> Result<()> {
+        self.forward_core_mode_impl(n_tokens, logits_mode, capture_features, true)
+    }
+
+    fn forward_core_paged(
+        &mut self,
+        n_tokens: usize,
+        logits_mode: LogitsMode,
+        capture_features: bool,
+        same_slot: bool,
+    ) -> Result<()> {
+        self.forward_core_mode_impl(n_tokens, logits_mode, capture_features, same_slot)
+    }
+
+    fn forward_core_mode_impl(
+        &mut self,
+        n_tokens: usize,
+        logits_mode: LogitsMode,
+        capture_features: bool,
+        same_slot: bool,
+    ) -> Result<()> {
         let n_embd = self.cfg.n_embd;
         let n_ff = self.cfg.n_ff;
         let n_head = self.cfg.n_head;
@@ -1335,12 +2075,18 @@ impl MuseGlimmerModel {
         let logit_scale = self.cfg.logit_scale;
         let softcap = self.cfg.final_logit_softcapping;
         let u = n_tokens;
+        let paged = self.kv_cache.is_paged();
+        let page_size = self.kv_cache.page_size();
+        let max_pages_per_slot = self.kv_cache.max_pages_per_slot();
 
         ensure!(
             u > 0 && u <= self.ubatch_max.max(MAX_VERIFY_TOKENS),
             "invalid chunk size {u} (ubatch_max={})",
             self.ubatch_max
         );
+        // Page-table uploads must be complete before kernel launch (and before
+        // any CUDA Graph capture/replay; callers also sync before capture).
+        self.kv_cache.sync_page_tables(&self.stream)?;
 
         // 1. Embedding lookup, then unweighted embedding RMS norm (eps=1e-5).
         // The normed residual lives in `self.x`; the initial per-layer
@@ -1479,60 +2225,127 @@ impl MuseGlimmerModel {
             // QK-norm (eps=1e-5), NORM-RoPE on SWA layers only, KV write.
             {
                 let layer_w = &self.layers[il];
-                let cache = self.kv_cache.layer_mut(il);
-                let kv_is_q4_1 = cache.is_q4_1();
-                let ring_or_max = if is_swa { cache.capacity } else { max_ctx };
-                qk_norm_rope_kv_write_f16(
-                    &mut self.q,
-                    &mut self.k,
-                    &self.v,
-                    &layer_w.attn_q_norm,
-                    &layer_w.attn_k_norm,
-                    &self.positions,
-                    cache.k_f16.as_mut(),
-                    cache.v_f16.as_mut(),
-                    cache.k_q4_1.as_mut(),
-                    cache.v_q4_1.as_mut(),
-                    kv_is_q4_1,
-                    u,
-                    n_head,
-                    n_head_kv,
-                    head_dim,
-                    is_swa,
-                    swa_window,
-                    ring_or_max,
-                    rope_theta,
-                    rms_eps,
-                    &self.stream,
-                )
-                .with_context(|| format!("layer {il}: qk_norm_rope_kv_write"))?;
+                if paged {
+                    let (cache, page_tables_dev) = self.kv_cache.layer_mut_and_page_tables(il);
+                    let kv_is_q4_1 = cache.is_q4_1();
+                    let ring_or_max = if is_swa { cache.capacity } else { max_ctx };
+                    qk_norm_rope_kv_write_f16_paged(
+                        &mut self.q,
+                        &mut self.k,
+                        &self.v,
+                        &layer_w.attn_q_norm,
+                        &layer_w.attn_k_norm,
+                        &self.positions,
+                        &self.slot_ids_dev,
+                        page_tables_dev,
+                        max_pages_per_slot,
+                        page_size,
+                        cache.k_f16.as_mut(),
+                        cache.v_f16.as_mut(),
+                        cache.k_q4_1.as_mut(),
+                        cache.v_q4_1.as_mut(),
+                        kv_is_q4_1,
+                        u,
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        is_swa,
+                        swa_window,
+                        ring_or_max,
+                        max_ctx,
+                        rope_theta,
+                        rms_eps,
+                        &self.stream,
+                    )
+                    .with_context(|| format!("layer {il}: qk_norm_rope_kv_write_paged"))?;
+                } else {
+                    let cache = self.kv_cache.layer_mut(il);
+                    let kv_is_q4_1 = cache.is_q4_1();
+                    let ring_or_max = if is_swa { cache.capacity } else { max_ctx };
+                    qk_norm_rope_kv_write_f16(
+                        &mut self.q,
+                        &mut self.k,
+                        &self.v,
+                        &layer_w.attn_q_norm,
+                        &layer_w.attn_k_norm,
+                        &self.positions,
+                        cache.k_f16.as_mut(),
+                        cache.v_f16.as_mut(),
+                        cache.k_q4_1.as_mut(),
+                        cache.v_q4_1.as_mut(),
+                        kv_is_q4_1,
+                        u,
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        is_swa,
+                        swa_window,
+                        ring_or_max,
+                        rope_theta,
+                        rms_eps,
+                        &self.stream,
+                    )
+                    .with_context(|| format!("layer {il}: qk_norm_rope_kv_write"))?;
+                }
             }
 
             // Causal GQA attention (SWA or Global cache).
             {
-                let cache = self.kv_cache.layer(il);
-                let kv_is_q4_1 = cache.is_q4_1();
-                let ring_or_max = if is_swa { cache.capacity } else { max_ctx };
-                attention_f16(
-                    &self.q,
-                    cache.k_f16.as_ref(),
-                    cache.v_f16.as_ref(),
-                    cache.k_q4_1.as_ref(),
-                    cache.v_q4_1.as_ref(),
-                    kv_is_q4_1,
-                    &mut self.attn_out,
-                    &self.positions,
-                    u,
-                    n_head,
-                    n_head_kv,
-                    head_dim,
-                    is_swa,
-                    swa_window,
-                    ring_or_max,
-                    attn_scale,
-                    &self.stream,
-                )
-                .with_context(|| format!("layer {il}: attention"))?;
+                if paged {
+                    let (cache, page_tables_dev) = self.kv_cache.layer_and_page_tables(il);
+                    let kv_is_q4_1 = cache.is_q4_1();
+                    let ring_or_max = if is_swa { cache.capacity } else { max_ctx };
+                    attention_f16_paged(
+                        &self.q,
+                        cache.k_f16.as_ref(),
+                        cache.v_f16.as_ref(),
+                        cache.k_q4_1.as_ref(),
+                        cache.v_q4_1.as_ref(),
+                        kv_is_q4_1,
+                        &mut self.attn_out,
+                        &self.positions,
+                        &self.slot_ids_dev,
+                        page_tables_dev,
+                        max_pages_per_slot,
+                        page_size,
+                        u,
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        is_swa,
+                        swa_window,
+                        ring_or_max,
+                        max_ctx,
+                        same_slot,
+                        attn_scale,
+                        &self.stream,
+                    )
+                    .with_context(|| format!("layer {il}: attention_paged"))?;
+                } else {
+                    let cache = self.kv_cache.layer(il);
+                    let kv_is_q4_1 = cache.is_q4_1();
+                    let ring_or_max = if is_swa { cache.capacity } else { max_ctx };
+                    attention_f16(
+                        &self.q,
+                        cache.k_f16.as_ref(),
+                        cache.v_f16.as_ref(),
+                        cache.k_q4_1.as_ref(),
+                        cache.v_q4_1.as_ref(),
+                        kv_is_q4_1,
+                        &mut self.attn_out,
+                        &self.positions,
+                        u,
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        is_swa,
+                        swa_window,
+                        ring_or_max,
+                        attn_scale,
+                        &self.stream,
+                    )
+                    .with_context(|| format!("layer {il}: attention"))?;
+                }
             }
 
             // attn_gate projection (already produced by fused QKVG), then
@@ -1739,18 +2552,17 @@ impl MuseGlimmerModel {
                 .context("logit_scale_softcap")?;
             }
             LogitsMode::All => {
-                // Speculative verification batch: output-norm all m tokens and
-                // project all m logits into `verify_logits`, then apply the
-                // exact same logit scale/softcap as single-token decode so
-                // greedy and sampled verification share one captured graph.
+                // Batched verify / multi-slot decode: output-norm all m tokens
+                // and project all m logits into the shared batch buffer, then
+                // apply the exact same logit scale/softcap as single decode.
                 ensure!(
-                    self.dflash2.is_some(),
-                    "LogitsMode::All requires an attached DFlash-2 drafter"
+                    self.batch.is_some(),
+                    "LogitsMode::All requires batched logits state"
                 );
-                let verify_rows = self.dflash2.as_ref().unwrap().verify_rows;
+                let batch_rows = self.batch.as_ref().unwrap().rows;
                 ensure!(
-                    u <= verify_rows,
-                    "verify batch size {u} exceeds allocated verify_rows {verify_rows}"
+                    u <= batch_rows,
+                    "batch size {u} exceeds allocated batch rows {batch_rows}"
                 );
                 rms_norm_f16(
                     &self.x,
@@ -1763,13 +2575,13 @@ impl MuseGlimmerModel {
                 )
                 .context("output_norm (verify batch)")?;
                 {
-                    let state = self.dflash2.as_mut().unwrap();
+                    let batch = self.batch.as_mut().unwrap();
                     linear_quant_f32(
                         &self.cublas,
                         &self.output_weight,
                         self.output_dtype,
                         &self.x_next,
-                        &mut state.verify_logits,
+                        &mut batch.batch_logits,
                         &mut self.scratch,
                         u,
                         n_vocab,
@@ -1778,7 +2590,7 @@ impl MuseGlimmerModel {
                     )
                     .context("output projection (verify batch)")?;
                     logit_scale_softcap_f32(
-                        &mut state.verify_logits,
+                        &mut batch.batch_logits,
                         u,
                         n_vocab,
                         logit_scale,
@@ -2010,6 +2822,15 @@ impl MuseGlimmerModel {
         // Ensure any feature injection from a previous speculative step has
         // finished reading the feature buffers before we overwrite them.
         self.sync_drafter_stream()?;
+        if self.kv_cache.is_paged() {
+            if !self.ensure_slot_pages_reclaiming(0, start + total)? {
+                bail!(
+                    "KV page pool exhausted while preparing legacy slot 0 for {} tokens",
+                    start + total
+                );
+            }
+            self.kv_cache.sync_page_tables(&self.stream)?;
+        }
 
         let drafter_info = self.dflash2.as_ref().map(|s| {
             let c = s.drafter.config();
@@ -2125,6 +2946,20 @@ impl MuseGlimmerModel {
             // exactly, so invalidate prefix-cache tracking conservatively.
             self.cached_tokens.clear();
         }
+        if let Some(st) = self.slots.get_mut(0) {
+            st.pos = start + total;
+            st.cached_tokens = self.cached_tokens.clone();
+        }
+        self.touch_slot(0);
+        if inject_dflash {
+            self.dflash_owner = Some((0, start + total));
+        } else if self.dflash_owner.map(|(s, _)| s) == Some(0) {
+            self.dflash_owner = None;
+        }
+        if self.kv_cache.is_paged() {
+            self.kv_cache.truncate_slot_pages(0, start + total);
+            self.kv_cache.sync_page_tables(&self.stream)?;
+        }
         last_logits.ok_or_else(|| anyhow::anyhow!("prefill produced no logits"))
     }
 
@@ -2137,6 +2972,12 @@ impl MuseGlimmerModel {
             self.cfg.max_ctx
         );
         self.sync_drafter_stream()?;
+        if self.kv_cache.is_paged() {
+            if !self.ensure_slot_pages_reclaiming(0, pos + 1)? {
+                bail!("KV page pool exhausted for legacy slot 0 at pos {pos}");
+            }
+            self.kv_cache.sync_page_tables(&self.stream)?;
+        }
         self.upload_token_and_positions(&[token], &[pos])?;
         self.run_decode_forward()?;
         self.current_pos = pos + 1;
@@ -2145,6 +2986,14 @@ impl MuseGlimmerModel {
             self.cached_tokens.push(token);
         } else {
             self.cached_tokens.clear();
+        }
+        if let Some(st) = self.slots.get_mut(0) {
+            st.pos = pos + 1;
+            st.cached_tokens = self.cached_tokens.clone();
+        }
+        self.touch_slot(0);
+        if self.dflash_owner.map(|(s, _)| s) == Some(0) {
+            self.dflash_owner = None;
         }
         self.read_logits()
     }
@@ -2159,6 +3008,12 @@ impl MuseGlimmerModel {
             self.cfg.max_ctx
         );
         self.sync_drafter_stream()?;
+        if self.kv_cache.is_paged() {
+            if !self.ensure_slot_pages_reclaiming(0, pos + 1)? {
+                bail!("KV page pool exhausted for legacy slot 0 at pos {pos}");
+            }
+            self.kv_cache.sync_page_tables(&self.stream)?;
+        }
         self.upload_token_and_positions(&[token], &[pos])?;
         if self.use_cuda_graph {
             self.run_decode_forward()?;
@@ -2178,13 +3033,34 @@ impl MuseGlimmerModel {
         } else {
             self.cached_tokens.clear();
         }
+        if let Some(st) = self.slots.get_mut(0) {
+            st.pos = pos + 1;
+            st.cached_tokens = self.cached_tokens.clone();
+        }
+        self.touch_slot(0);
+        if self.dflash_owner.map(|(s, _)| s) == Some(0) {
+            self.dflash_owner = None;
+        }
         self.read_token_id()
     }
 
     /// Batched target forward + GPU batch argmax for speculative verify.
     /// When CUDA Graphs are enabled, captures one graph per batch size `m`
     /// on first use and replays it thereafter (zero per-step host launches).
-    fn forward_verify_batch(&mut self, tokens: &[u32], positions: &[usize]) -> Result<()> {
+    /// Batched target forward + GPU batch argmax for speculative verify on a
+    /// specific slot. Uploads `[slot; m]` and syncs page tables before graph
+    /// capture/replay so one captured verify graph replays for any slot.
+    fn forward_verify_batch_slot(
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        slot: usize,
+    ) -> Result<()> {
+        ensure!(
+            slot < self.slots.len(),
+            "slot {slot} out of range for {} slots",
+            self.slots.len()
+        );
         ensure!(
             tokens.len() == positions.len(),
             "verify batch tokens/positions length mismatch"
@@ -2203,28 +3079,38 @@ impl MuseGlimmerModel {
             );
         }
         let m = tokens.len();
-        self.upload_token_and_positions(tokens, positions)?;
+        let batch_rows = self.batch.as_ref().map(|b| b.rows).unwrap_or(0);
+        ensure!(
+            m <= batch_rows,
+            "verify batch size {m} exceeds batch rows {batch_rows}"
+        );
+        let mut slot_ids = [0usize; MAX_VERIFY_TOKENS];
+        for s in slot_ids.iter_mut().take(m) {
+            *s = slot;
+        }
+        self.upload_token_positions_slots(tokens, positions, &slot_ids[..m])?;
+        self.kv_cache.sync_page_tables(&self.stream)?;
 
         if self.use_cuda_graph && self.cfg.n_layer % 2 == 0 {
-            let slot = m - 1;
-            if !self.verify_graphs[slot].is_captured() {
-                // Wait for the token/position uploads before starting capture
-                // (only on the one-time capture, never on graph replay).
+            let slot_idx = m - 1;
+            if !self.verify_graphs[slot_idx].is_captured() {
+                // Wait for the token/position/slot uploads before starting
+                // capture (one-time, never on graph replay).
                 self.stream.sync()?;
-                self.verify_graphs[slot].begin_capture(&self.stream)?;
-                let capture_res = match self.forward_core_mode(m, LogitsMode::All, true) {
+                self.verify_graphs[slot_idx].begin_capture(&self.stream)?;
+                let capture_res = match self.forward_core_paged(m, LogitsMode::All, true, true) {
                     Ok(()) => {
                         let n_vocab = self.cfg.n_vocab;
-                        let state = self.dflash2.as_mut().ok_or_else(|| {
+                        let batch = self.batch.as_mut().ok_or_else(|| {
                             anyhow::anyhow!(
-                                "forward_verify_batch requires an attached DFlash-2 drafter"
+                                "forward_verify_batch requires shared batch logits state"
                             )
                         })?;
                         argmax_batch_f32(
-                            &state.verify_logits,
+                            &batch.batch_logits,
                             m,
                             n_vocab,
-                            &mut state.verify_argmax_ids,
+                            &mut batch.batch_argmax_ids,
                             &self.stream,
                         )
                     }
@@ -2232,23 +3118,23 @@ impl MuseGlimmerModel {
                 };
                 if let Err(err) = capture_res {
                     // End capture so the stream is left in a valid state.
-                    let _ = self.verify_graphs[slot].end_capture(&self.stream);
+                    let _ = self.verify_graphs[slot_idx].end_capture(&self.stream);
                     return Err(err);
                 }
-                self.verify_graphs[slot].end_capture(&self.stream)?;
+                self.verify_graphs[slot_idx].end_capture(&self.stream)?;
             }
-            self.verify_graphs[slot].launch(&self.stream)?;
+            self.verify_graphs[slot_idx].launch(&self.stream)?;
         } else {
-            self.forward_core_mode(m, LogitsMode::All, true)?;
+            self.forward_core_paged(m, LogitsMode::All, true, true)?;
             let n_vocab = self.cfg.n_vocab;
-            let state = self.dflash2.as_mut().ok_or_else(|| {
-                anyhow::anyhow!("forward_verify_batch requires an attached DFlash-2 drafter")
+            let batch = self.batch.as_mut().ok_or_else(|| {
+                anyhow::anyhow!("forward_verify_batch requires shared batch logits state")
             })?;
             argmax_batch_f32(
-                &state.verify_logits,
+                &batch.batch_logits,
                 m,
                 n_vocab,
-                &mut state.verify_argmax_ids,
+                &mut batch.batch_argmax_ids,
                 &self.stream,
             )?;
         }
@@ -2289,21 +3175,29 @@ impl MuseGlimmerModel {
         Ok(())
     }
 
-    /// Record the exact token ids now present in the target KV cache after a
-    /// speculative step: `anchor` at `pos0`, accepted drafts at `pos0+1..`.
-    fn record_cached_speculative(
+    /// Record exact token ids now present in a slot's target KV cache after
+    /// a speculative step and advance its position.
+    fn record_slot_speculative(
         &mut self,
+        slot: usize,
         pos0: usize,
         anchor_token: u32,
         drafts: &[u32],
         n_accepted: usize,
     ) {
-        if self.cached_tokens.len() >= pos0 {
-            self.cached_tokens.truncate(pos0);
-            self.cached_tokens.push(anchor_token);
-            self.cached_tokens.extend_from_slice(&drafts[..n_accepted]);
+        let new_pos = pos0 + 1 + n_accepted;
+        let st = &mut self.slots[slot];
+        if st.cached_tokens.len() >= pos0 {
+            st.cached_tokens.truncate(pos0);
+            st.cached_tokens.push(anchor_token);
+            st.cached_tokens.extend_from_slice(&drafts[..n_accepted]);
         } else {
-            self.cached_tokens.clear();
+            st.cached_tokens.clear();
+        }
+        st.pos = new_pos;
+        self.touch_slot(slot);
+        if slot == 0 {
+            self.mirror_slot0_to_legacy();
         }
     }
 
@@ -2320,6 +3214,22 @@ impl MuseGlimmerModel {
         pos0: usize,
         n_draft: usize,
     ) -> Result<SpecStepResult> {
+        self.decode_speculative_step_slot(0, anchor_token, pos0, n_draft)
+    }
+
+    /// Slot-aware greedy DFlash-2 speculative decoding step.
+    pub fn decode_speculative_step_slot(
+        &mut self,
+        slot: usize,
+        anchor_token: u32,
+        pos0: usize,
+        n_draft: usize,
+    ) -> Result<SpecStepResult> {
+        ensure!(
+            slot < self.slots.len(),
+            "slot {slot} out of range for {} slots",
+            self.slots.len()
+        );
         ensure!(
             self.dflash2.is_some(),
             "no DFlash-2 drafter attached; call load_dflash2/attach_dflash2 first"
@@ -2335,6 +3245,7 @@ impl MuseGlimmerModel {
             self.cfg.max_ctx
         );
 
+        let batch_rows = self.batch.as_ref().map(|b| b.rows).unwrap_or(0);
         let req_draft = {
             let state = self.dflash2.as_ref().unwrap();
             let max_by_ctx = self.cfg.max_ctx.saturating_sub(pos0).saturating_sub(1);
@@ -2342,7 +3253,7 @@ impl MuseGlimmerModel {
                 .min(state.drafter.config().max_draft_tokens())
                 .min(max_by_ctx)
                 .min(state.feature_rows.saturating_sub(1))
-                .min(state.verify_rows.saturating_sub(1))
+                .min(batch_rows.saturating_sub(1))
                 .min(MAX_VERIFY_TOKENS.saturating_sub(1))
         };
         let will_run_draft = req_draft > 0;
@@ -2398,9 +3309,8 @@ impl MuseGlimmerModel {
         {
             let state = self.dflash2.as_ref().unwrap();
             ensure!(
-                m <= state.verify_rows,
-                "verify batch size {m} exceeds allocated verify_rows {}",
-                state.verify_rows
+                m <= batch_rows,
+                "verify batch size {m} exceeds allocated batch rows {batch_rows}"
             );
             ensure!(
                 m <= state.feature_rows,
@@ -2413,10 +3323,20 @@ impl MuseGlimmerModel {
         batch_tokens[0] = anchor_token;
         batch_tokens[1..m].copy_from_slice(&drafts);
         let mut positions = [0usize; MAX_VERIFY_TOKENS];
-        for (i, slot) in positions.iter_mut().enumerate().take(m) {
-            *slot = pos0 + i;
+        for (i, slot_pos) in positions.iter_mut().enumerate().take(m) {
+            *slot_pos = pos0 + i;
         }
-        self.forward_verify_batch(&batch_tokens[..m], &positions[..m])
+        if self.kv_cache.is_paged() {
+            if !self.ensure_slot_pages_reclaiming(slot, pos0 + m)? {
+                bail!(
+                    "KV page pool exhausted for slot {slot} verify batch positions {}..{}",
+                    pos0,
+                    pos0 + m
+                );
+            }
+            self.kv_cache.sync_page_tables(&self.stream)?;
+        }
+        self.forward_verify_batch_slot(&batch_tokens[..m], &positions[..m], slot)
             .with_context(|| format!("DFlash-2 verify batch at pos0={pos0} m={m}"))?;
 
         // Copy back only the m GPU argmax token ids (*4 bytes), never the
@@ -2430,9 +3350,9 @@ impl MuseGlimmerModel {
             "verify argmax copy ({m_words} bytes) exceeds stack buffer"
         );
         {
-            let state = self.dflash2.as_ref().unwrap();
-            state
-                .verify_argmax_ids
+            let batch = self.batch.as_ref().unwrap();
+            batch
+                .batch_argmax_ids
                 .copy_to_host_on(&mut id_bytes[..m_words], self.stream.raw())?;
         }
         self.stream.sync()?;
@@ -2479,8 +3399,9 @@ impl MuseGlimmerModel {
         );
 
         self.inject_accepted_features(pos0, n_accepted)?;
-        self.current_pos = pos0 + 1 + n_accepted;
-        self.record_cached_speculative(pos0, anchor_token, &drafts, n_accepted);
+        let new_pos = pos0 + 1 + n_accepted;
+        self.record_slot_speculative(slot, pos0, anchor_token, &drafts, n_accepted);
+        self.dflash_owner = Some((slot, new_pos));
         Ok(SpecStepResult {
             tokens: emitted,
             n_drafted,
@@ -2502,9 +3423,26 @@ impl MuseGlimmerModel {
         n_draft: usize,
         sampler: &mut crate::sampler::Sampler,
     ) -> Result<SpecStepResult> {
+        self.decode_speculative_step_sampled_slot(0, anchor_token, pos0, n_draft, sampler)
+    }
+
+    /// Slot-aware sampled DFlash-2 speculative decoding step.
+    pub fn decode_speculative_step_sampled_slot(
+        &mut self,
+        slot: usize,
+        anchor_token: u32,
+        pos0: usize,
+        n_draft: usize,
+        sampler: &mut crate::sampler::Sampler,
+    ) -> Result<SpecStepResult> {
+        ensure!(
+            slot < self.slots.len(),
+            "slot {slot} out of range for {} slots",
+            self.slots.len()
+        );
         let params = sampler.params().clone();
         if !(params.temperature > 0.0) || !params.temperature.is_finite() {
-            return self.decode_speculative_step(anchor_token, pos0, n_draft);
+            return self.decode_speculative_step_slot(slot, anchor_token, pos0, n_draft);
         }
         ensure!(
             self.dflash2.is_some(),
@@ -2521,6 +3459,7 @@ impl MuseGlimmerModel {
             self.cfg.max_ctx
         );
 
+        let batch_rows = self.batch.as_ref().map(|b| b.rows).unwrap_or(0);
         let req_draft = {
             let state = self.dflash2.as_ref().unwrap();
             let max_by_ctx = self.cfg.max_ctx.saturating_sub(pos0).saturating_sub(1);
@@ -2528,7 +3467,7 @@ impl MuseGlimmerModel {
                 .min(state.drafter.config().max_draft_tokens())
                 .min(max_by_ctx)
                 .min(state.feature_rows.saturating_sub(1))
-                .min(state.verify_rows.saturating_sub(1))
+                .min(batch_rows.saturating_sub(1))
                 .min(MAX_VERIFY_TOKENS.saturating_sub(1))
         };
         let will_run_draft = req_draft > 0;
@@ -2599,9 +3538,8 @@ impl MuseGlimmerModel {
         {
             let state = self.dflash2.as_ref().unwrap();
             ensure!(
-                m <= state.verify_rows,
-                "verify batch size {m} exceeds allocated verify_rows {}",
-                state.verify_rows
+                m <= batch_rows,
+                "verify batch size {m} exceeds allocated batch rows {batch_rows}"
             );
             ensure!(
                 m <= state.feature_rows,
@@ -2614,10 +3552,20 @@ impl MuseGlimmerModel {
         batch_tokens[0] = anchor_token;
         batch_tokens[1..m].copy_from_slice(&drafts);
         let mut positions = [0usize; MAX_VERIFY_TOKENS];
-        for (i, slot) in positions.iter_mut().enumerate().take(m) {
-            *slot = pos0 + i;
+        for (i, slot_pos) in positions.iter_mut().enumerate().take(m) {
+            *slot_pos = pos0 + i;
         }
-        self.forward_verify_batch(&batch_tokens[..m], &positions[..m])
+        if self.kv_cache.is_paged() {
+            if !self.ensure_slot_pages_reclaiming(slot, pos0 + m)? {
+                bail!(
+                    "KV page pool exhausted for slot {slot} verify batch positions {}..{}",
+                    pos0,
+                    pos0 + m
+                );
+            }
+            self.kv_cache.sync_page_tables(&self.stream)?;
+        }
+        self.forward_verify_batch_slot(&batch_tokens[..m], &positions[..m], slot)
             .with_context(|| format!("DFlash-2 sampled verify batch at pos0={pos0} m={m}"))?;
 
         // Build the exact target distribution per verify row and apply
@@ -2630,47 +3578,43 @@ impl MuseGlimmerModel {
                 .checked_mul(top_k)
                 .ok_or_else(|| anyhow::anyhow!("verify top-k element count overflow"))?;
             {
-                let state = self.dflash2.as_mut().unwrap();
+                let batch = self.batch.as_mut().unwrap();
                 ensure!(
-                    state.verify_topk_ids_host.len() >= total_topk
-                        && state.verify_topk_vals_host.len() >= total_topk,
-                    "DFlash-2 verify top-k staging too small for {total_topk} elements"
+                    batch.batch_topk_ids_host.len() >= total_topk
+                        && batch.batch_topk_vals_host.len() >= total_topk,
+                    "batch top-k staging too small for {total_topk} elements"
                 );
                 topk_batch_f32(
-                    &state.verify_logits,
+                    &batch.batch_logits,
                     m,
                     n_vocab,
                     top_k,
-                    &mut state.verify_topk_ids,
-                    &mut state.verify_topk_vals,
+                    &mut batch.batch_topk_ids,
+                    &mut batch.batch_topk_vals,
                     &self.stream,
                 )
                 .context("DFlash-2 verify top-k")?;
                 let stream_raw = self.stream.raw();
-                let DFlashState {
-                    verify_topk_ids,
-                    verify_topk_vals,
-                    verify_topk_ids_host,
-                    verify_topk_vals_host,
+                let BatchLogitsState {
+                    batch_topk_ids,
+                    batch_topk_vals,
+                    batch_topk_ids_host,
+                    batch_topk_vals_host,
                     ..
-                } = state;
+                } = batch;
                 let ids_bytes: &mut [u8] =
-                    bytemuck::cast_slice_mut(&mut verify_topk_ids_host[..total_topk]);
-                verify_topk_ids.copy_to_host_on(ids_bytes, stream_raw)?;
+                    bytemuck::cast_slice_mut(&mut batch_topk_ids_host[..total_topk]);
+                batch_topk_ids.copy_to_host_on(ids_bytes, stream_raw)?;
                 let vals_bytes: &mut [u8] =
-                    bytemuck::cast_slice_mut(&mut verify_topk_vals_host[..total_topk]);
-                verify_topk_vals.copy_to_host_on(vals_bytes, stream_raw)?;
+                    bytemuck::cast_slice_mut(&mut batch_topk_vals_host[..total_topk]);
+                batch_topk_vals.copy_to_host_on(vals_bytes, stream_raw)?;
             }
             self.stream.sync()?;
+            let batch = self.batch.as_ref().unwrap();
             let state = self.dflash2.as_mut().unwrap();
-            let DFlashState {
-                spec_rng,
-                verify_topk_ids_host,
-                verify_topk_vals_host,
-                ..
-            } = state;
-            let ids: &[i32] = &verify_topk_ids_host[..total_topk];
-            let vals: &[f32] = &verify_topk_vals_host[..total_topk];
+            let spec_rng = &mut state.spec_rng;
+            let ids: &[i32] = &batch.batch_topk_ids_host[..total_topk];
+            let vals: &[f32] = &batch.batch_topk_vals_host[..total_topk];
             sample_verify_step(
                 m,
                 n_drafted,
@@ -2698,27 +3642,24 @@ impl MuseGlimmerModel {
                 .ok_or_else(|| anyhow::anyhow!("verify logits element count overflow"))?;
             let stream_raw = self.stream.raw();
             {
-                let state = self.dflash2.as_mut().unwrap();
-                if state.verify_logits_host.len() < total {
-                    state.verify_logits_host.resize(total, 0.0);
+                let batch = self.batch.as_mut().unwrap();
+                if batch.batch_logits_host.len() < total {
+                    batch.batch_logits_host.resize(total, 0.0);
                 }
-                let DFlashState {
-                    verify_logits,
-                    verify_logits_host,
+                let BatchLogitsState {
+                    batch_logits,
+                    batch_logits_host,
                     ..
-                } = state;
+                } = batch;
                 let host_bytes: &mut [u8] =
-                    bytemuck::cast_slice_mut(&mut verify_logits_host[..total]);
-                verify_logits.copy_to_host_on(host_bytes, stream_raw)?;
+                    bytemuck::cast_slice_mut(&mut batch_logits_host[..total]);
+                batch_logits.copy_to_host_on(host_bytes, stream_raw)?;
             }
             self.stream.sync()?;
+            let batch = self.batch.as_ref().unwrap();
             let state = self.dflash2.as_mut().unwrap();
-            let DFlashState {
-                spec_rng,
-                verify_logits_host,
-                ..
-            } = state;
-            let host_logits = &verify_logits_host[..total];
+            let spec_rng = &mut state.spec_rng;
+            let host_logits = &batch.batch_logits_host[..total];
             sample_verify_step(
                 m,
                 n_drafted,
@@ -2753,13 +3694,254 @@ impl MuseGlimmerModel {
         );
 
         self.inject_accepted_features(pos0, n_accepted)?;
-        self.current_pos = pos0 + 1 + n_accepted;
-        self.record_cached_speculative(pos0, anchor_token, &drafts, n_accepted);
+        let new_pos = pos0 + 1 + n_accepted;
+        self.record_slot_speculative(slot, pos0, anchor_token, &drafts, n_accepted);
+        self.dflash_owner = Some((slot, new_pos));
         Ok(SpecStepResult {
             tokens: emitted,
             n_drafted,
             n_accepted,
         })
+    }
+
+    /// Decode one token simultaneously for `m` slots in a single batched
+    /// target forward pass, with GPU argmax/top-k sampling per slot.
+    pub fn decode_batch_slots(
+        &mut self,
+        slot_ids: &[usize],
+        tokens: &[u32],
+        positions: &[usize],
+        samplers: &mut [&mut crate::sampler::Sampler],
+    ) -> Result<Vec<u32>> {
+        let m = slot_ids.len();
+        ensure!(
+            m >= 1 && m <= MAX_VERIFY_TOKENS && m <= self.slots.len(),
+            "decode_batch_slots m={m} out of range 1..={}",
+            MAX_VERIFY_TOKENS.min(self.slots.len())
+        );
+        ensure!(
+            tokens.len() == m && positions.len() == m && samplers.len() == m,
+            "decode_batch_slots length mismatch: slots={} tokens={} positions={} samplers={}",
+            m,
+            tokens.len(),
+            positions.len(),
+            samplers.len()
+        );
+        for i in 0..m {
+            ensure!(
+                slot_ids[i] < self.slots.len(),
+                "slot id {} out of range",
+                slot_ids[i]
+            );
+            ensure!(
+                positions[i] < self.cfg.max_ctx,
+                "decode_batch_slots position[{}]={} exceeds max_ctx {}",
+                i,
+                positions[i],
+                self.cfg.max_ctx
+            );
+        }
+
+        self.ensure_batch_logits(MAX_VERIFY_TOKENS.max(self.slots.len()).max(m))?;
+        for i in 0..m {
+            if !self.ensure_slot_pages_reclaiming(slot_ids[i], positions[i] + 1)? {
+                bail!(
+                    "KV page pool exhausted for slot {} at position {}",
+                    slot_ids[i],
+                    positions[i]
+                );
+            }
+        }
+        self.kv_cache.sync_page_tables(&self.stream)?;
+        self.upload_token_positions_slots(tokens, positions, slot_ids)?;
+        let same_slot = m == 1;
+        self.forward_core_paged(m, LogitsMode::All, false, same_slot)?;
+
+        let params: Vec<SamplingParams> = samplers
+            .iter()
+            .map(|s| s.params().clone())
+            .collect();
+        let n_vocab = self.cfg.n_vocab;
+        let row_greedy: Vec<bool> = params
+            .iter()
+            .map(|p| !(p.temperature > 0.0) || !p.temperature.is_finite())
+            .collect();
+        let row_fast: Vec<bool> = (0..m)
+            .map(|i| {
+                !row_greedy[i]
+                    && params[i].top_k > 0
+                    && params[i].top_k <= VERIFY_TOPK_MAX
+                    && params[i].top_k <= n_vocab
+            })
+            .collect();
+        let has_greedy = row_greedy.iter().any(|&g| g);
+        let need_fallback = (0..m).any(|i| !row_greedy[i] && !row_fast[i]);
+        let max_top_k = (0..m)
+            .filter(|&i| row_fast[i])
+            .map(|i| params[i].top_k)
+            .max()
+            .unwrap_or(0);
+
+        let mut argmax_bytes = [0u8; MAX_VERIFY_TOKENS * 4];
+        let stream_raw = self.stream.raw();
+        {
+            let batch = self.batch.as_mut().unwrap();
+            if has_greedy {
+                argmax_batch_f32(
+                    &batch.batch_logits,
+                    m,
+                    n_vocab,
+                    &mut batch.batch_argmax_ids,
+                    &self.stream,
+                )
+                .context("decode_batch_slots argmax_batch")?;
+            }
+            if max_top_k > 0 {
+                topk_batch_f32(
+                    &batch.batch_logits,
+                    m,
+                    n_vocab,
+                    max_top_k,
+                    &mut batch.batch_topk_ids,
+                    &mut batch.batch_topk_vals,
+                    &self.stream,
+                )
+                .context("decode_batch_slots topk_batch")?;
+            }
+            let BatchLogitsState {
+                batch_logits,
+                batch_logits_host,
+                batch_argmax_ids,
+                batch_topk_ids,
+                batch_topk_vals,
+                batch_topk_ids_host,
+                batch_topk_vals_host,
+                ..
+            } = batch;
+            if has_greedy {
+                batch_argmax_ids
+                    .copy_to_host_on(&mut argmax_bytes[..m * 4], stream_raw)?;
+            }
+            if max_top_k > 0 {
+                let total = m * max_top_k;
+                ensure!(
+                    batch_topk_ids_host.len() >= total && batch_topk_vals_host.len() >= total,
+                    "batch top-k staging too small for {total} elements"
+                );
+                batch_topk_ids.copy_to_host_on(
+                    bytemuck::cast_slice_mut(&mut batch_topk_ids_host[..total]),
+                    stream_raw,
+                )?;
+                batch_topk_vals.copy_to_host_on(
+                    bytemuck::cast_slice_mut(&mut batch_topk_vals_host[..total]),
+                    stream_raw,
+                )?;
+            }
+            if need_fallback {
+                let total = m
+                    .checked_mul(n_vocab)
+                    .ok_or_else(|| anyhow::anyhow!("batch logits host size overflow"))?;
+                if batch_logits_host.len() < total {
+                    batch_logits_host.resize(total, 0.0);
+                }
+                for i in 0..m {
+                    if !row_greedy[i] && !row_fast[i] {
+                        let host_row = &mut batch_logits_host[i * n_vocab..(i + 1) * n_vocab];
+                        batch_logits.copy_to_host_at_on(
+                            i * n_vocab * 4,
+                            bytemuck::cast_slice_mut(host_row),
+                            stream_raw,
+                        )?;
+                    }
+                }
+            }
+        }
+        self.stream.sync()?;
+
+        let mut out_tokens = vec![0u32; m];
+        {
+            let batch = self.batch.as_ref().unwrap();
+            let slots = &mut self.slots;
+            for i in 0..m {
+                let token = if row_greedy[i] {
+                    let off = i * 4;
+                    let raw = i32::from_ne_bytes([
+                        argmax_bytes[off],
+                        argmax_bytes[off + 1],
+                        argmax_bytes[off + 2],
+                        argmax_bytes[off + 3],
+                    ]);
+                    ensure!(
+                        raw >= 0 && (raw as usize) < n_vocab,
+                        "decode_batch_slots argmax row {i} returned invalid token id {raw}"
+                    );
+                    raw as u32
+                } else if row_fast[i] {
+                    let top_k = params[i].top_k;
+                    let base = i * max_top_k;
+                    let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(top_k);
+                    for j in 0..top_k {
+                        let id = batch.batch_topk_ids_host[base + j];
+                        if id >= 0 && (id as usize) < n_vocab {
+                            candidates.push((id as u32, batch.batch_topk_vals_host[base + j]));
+                        }
+                    }
+                    let mut dist: Vec<(u32, f64)> = Vec::with_capacity(top_k);
+                    verify_distribution_from_candidates(
+                        &mut candidates,
+                        top_k,
+                        params[i].temperature,
+                        params[i].top_p,
+                        &mut dist,
+                    );
+                    let slot = slot_ids[i];
+                    if slots[slot].batch_rng_seed != Some(params[i].seed) {
+                        slots[slot].batch_rng = StdRng::seed_from_u64(params[i].seed);
+                        slots[slot].batch_rng_seed = Some(params[i].seed);
+                    }
+                    if dist.is_empty() {
+                        0
+                    } else {
+                        sample_token_from_dist(&dist, &mut slots[slot].batch_rng)
+                    }
+                } else {
+                    let row = &batch.batch_logits_host[i * n_vocab..(i + 1) * n_vocab];
+                    samplers[i].sample(row)
+                };
+                ensure!(
+                    (token as usize) < n_vocab,
+                    "decode_batch_slots row {i} returned invalid token {token}"
+                );
+                out_tokens[i] = token;
+            }
+        }
+
+        for i in 0..m {
+            let slot = slot_ids[i];
+            let pos = positions[i];
+            let tok = tokens[i];
+            let st = &mut self.slots[slot];
+            if st.cached_tokens.len() >= pos {
+                st.cached_tokens.truncate(pos);
+                st.cached_tokens.push(tok);
+            } else {
+                st.cached_tokens.clear();
+            }
+            st.pos = pos + 1;
+        }
+        for i in 0..m {
+            let slot = slot_ids[i];
+            self.touch_slot(slot);
+        }
+        if let Some((owner_slot, _)) = self.dflash_owner {
+            if slot_ids.contains(&owner_slot) {
+                self.dflash_owner = None;
+            }
+        }
+        if slot_ids.contains(&0) {
+            self.mirror_slot0_to_legacy();
+        }
+        Ok(out_tokens)
     }
 
     /// Byte sizes of the reusable workspaces and KV cache (for test/VRAM
@@ -2784,12 +3966,16 @@ impl MuseGlimmerModel {
             &self.ffn_act,
             &self.token_ids,
             &self.positions,
+            &self.slot_ids_dev,
             &self.last_hidden,
             &self.last_normed,
             &self.logits,
             &self.argmax_token,
         ] {
             total += buf.bytes();
+        }
+        if let Some(batch) = self.batch.as_ref() {
+            total += batch.vram_bytes();
         }
         if let Some(state) = self.dflash2.as_ref() {
             total += state.vram_bytes();
