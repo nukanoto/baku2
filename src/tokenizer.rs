@@ -16,6 +16,14 @@ const DEFAULT_EOS: u32 = 200001;
 const DEFAULT_EOT: u32 = 200008;
 const DEFAULT_PAD: u32 = 200018;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreTokenizer {
+    /// OpenAI `o200k_base` / Meta Llama-4 (`tokenizer.ggml.pre = "llama4"`).
+    Llama4O200k,
+    /// Legacy GPT-2 pre-tokenizer (`tokenizer.ggml.pre = "gpt2"`).
+    Gpt2,
+}
+
 /// Byte-level BPE tokenizer for Muse Glimmer 1.5.
 pub struct BpeTokenizer {
     vocab: Vec<String>,
@@ -23,6 +31,7 @@ pub struct BpeTokenizer {
     merges: HashMap<(String, String), u32>,
     byte_encoder: [char; 256],
     byte_decoder: HashMap<char, u8>,
+    pre_tokenizer: PreTokenizer,
     bos_id: u32,
     eos_id: u32,
     eot_id: u32,
@@ -66,7 +75,26 @@ impl BpeTokenizer {
         let pad = meta_u32(gguf, &["tokenizer.ggml.pad_token_id", "muse-glimmer.pad_token_id"])
             .unwrap_or(DEFAULT_PAD);
 
-        Ok(Self::build(tokens, merges, bos, eos, eot, pad, token_types))
+        let pre_tokenizer = match gguf
+            .get_meta("tokenizer.ggml.pre")
+            .and_then(MetadataValue::as_str)
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("gpt2") | Some("gpt-2") => PreTokenizer::Gpt2,
+            _ => PreTokenizer::Llama4O200k,
+        };
+
+        Ok(Self::build(
+            tokens,
+            merges,
+            bos,
+            eos,
+            eot,
+            pad,
+            token_types,
+            pre_tokenizer,
+        ))
     }
 
     /// Construct a tokenizer directly from vocab/merge lists (used by tests).
@@ -76,9 +104,19 @@ impl BpeTokenizer {
         bos: u32,
         eos: u32,
     ) -> Self {
-        Self::build(tokens, merges, bos, eos, DEFAULT_EOT, DEFAULT_PAD, None)
+        Self::build(
+            tokens,
+            merges,
+            bos,
+            eos,
+            DEFAULT_EOT,
+            DEFAULT_PAD,
+            None,
+            PreTokenizer::Llama4O200k,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         tokens: Vec<String>,
         merges: Vec<String>,
@@ -87,6 +125,7 @@ impl BpeTokenizer {
         eot_id: u32,
         pad_id: u32,
         token_types: Option<Vec<u32>>,
+        pre_tokenizer: PreTokenizer,
     ) -> Self {
         let byte_encoder = build_byte_encoder();
         let mut byte_decoder = HashMap::with_capacity(256);
@@ -176,6 +215,7 @@ impl BpeTokenizer {
             merges: merge_map,
             byte_encoder,
             byte_decoder,
+            pre_tokenizer,
             bos_id,
             eos_id,
             eot_id,
@@ -226,7 +266,11 @@ impl BpeTokenizer {
     }
 
     fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
-        for piece in pretokenize(text) {
+        let pieces = match self.pre_tokenizer {
+            PreTokenizer::Llama4O200k => pretokenize_o200k(text),
+            PreTokenizer::Gpt2 => pretokenize_gpt2(text),
+        };
+        for piece in pieces {
             let ids = self.encode_piece(piece);
             out.extend_from_slice(&ids);
         }
@@ -470,6 +514,230 @@ fn take_while_from(text: &str, start: usize, pred: impl Fn(char) -> bool) -> usi
     n
 }
 
+fn match_contraction_ci(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() < 2 || b[0] != b'\'' {
+        return None;
+    }
+    if b.len() >= 3 {
+        let a1 = b[1].to_ascii_lowercase();
+        let a2 = b[2].to_ascii_lowercase();
+        if (a1 == b'r' && a2 == b'e')
+            || (a1 == b'v' && a2 == b'e')
+            || (a1 == b'l' && a2 == b'l')
+        {
+            return Some(3);
+        }
+    }
+    match b[1].to_ascii_lowercase() {
+        b's' | b't' | b'm' | b'd' => Some(2),
+        _ => None,
+    }
+}
+
+/// Unicode combining marks (`\p{M}`) for common scripts (Latin, Japanese
+/// combining dakuten/handakuten, variation selectors, etc.).
+fn is_unicode_mark(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0x302A..=0x302F
+            | 0x3099..=0x309A
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+#[inline]
+fn is_o200k_letter_or_mark(c: char) -> bool {
+    c.is_alphabetic() || is_unicode_mark(c)
+}
+
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]` — letters and marks excluding lowercase (`Ll`).
+#[inline]
+fn is_o200k_upper(c: char) -> bool {
+    is_o200k_letter_or_mark(c) && !c.is_lowercase()
+}
+
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]` — letters and marks excluding uppercase (`Lu`).
+#[inline]
+fn is_o200k_lower(c: char) -> bool {
+    is_o200k_letter_or_mark(c) && !c.is_uppercase()
+}
+
+/// `[^\r\n\p{L}\p{N}]`
+#[inline]
+fn is_o200k_prefix(c: char) -> bool {
+    c != '\r' && c != '\n' && !c.is_alphabetic() && !c.is_numeric()
+}
+
+/// `[^\s\p{L}\p{N}]`
+#[inline]
+fn is_o200k_punct(c: char) -> bool {
+    !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric()
+}
+
+/// Exact OpenAI `o200k_base` / Meta Llama-4 (`tokenizer.ggml.pre = "llama4"`)
+/// pre-tokenizer regex:
+/// 1. `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+/// 2. `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+/// 3. `\p{N}{1,3}`
+/// 4. ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+/// 5. `\s*[\r\n]+`
+/// 6. `\s+(?!\S)`
+/// 7. `\s+`
+fn pretokenize_o200k(text: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut pos = 0usize;
+    let len = text.len();
+
+    while pos < len {
+        let rest = &text[pos..];
+        let first_ch = rest.chars().next().unwrap();
+
+        // Optional single prefix char `[^\r\n\p{L}\p{N}]?` for branches 1 & 2.
+        let word_start = if is_o200k_prefix(first_ch) {
+            pos + first_ch.len_utf8()
+        } else {
+            pos
+        };
+
+        // Branch 1: `[^\r\n\p{L}\p{N}]? U* L+ (?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+        if word_start < len {
+            let u_len = take_while_from(text, word_start, is_o200k_upper);
+            let u_end = word_start + u_len;
+            let l_after_u = take_while_from(text, u_end, is_o200k_lower);
+            let b1_end = if l_after_u > 0 {
+                Some(u_end + l_after_u)
+            } else if u_len > 0 {
+                // Backtrack greedy `U*` to the rightmost char in `word_start..u_end`
+                // that satisfies `L` (e.g. caseless CJK `Lo` characters).
+                let mut cur = u_end;
+                let mut found = None;
+                for ch in text[word_start..u_end].chars().rev() {
+                    if is_o200k_lower(ch) {
+                        found = Some(cur);
+                        break;
+                    }
+                    cur -= ch.len_utf8();
+                }
+                found
+            } else {
+                None
+            };
+            if let Some(mut end) = b1_end {
+                if let Some(c_len) = match_contraction_ci(&text[end..]) {
+                    end += c_len;
+                }
+                pieces.push(&text[pos..end]);
+                pos = end;
+                continue;
+            }
+
+            // Branch 2: `[^\r\n\p{L}\p{N}]? U+ L* (?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+            if u_len > 0 {
+                let mut end = u_end + take_while_from(text, u_end, is_o200k_lower);
+                if let Some(c_len) = match_contraction_ci(&text[end..]) {
+                    end += c_len;
+                }
+                pieces.push(&text[pos..end]);
+                pos = end;
+                continue;
+            }
+        }
+
+        // Branch 3: `\p{N}{1,3}`
+        if first_ch.is_numeric() {
+            let mut end = pos;
+            let mut count = 0usize;
+            for ch in rest.chars() {
+                if ch.is_numeric() && count < 3 {
+                    end += ch.len_utf8();
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            pieces.push(&text[pos..end]);
+            pos = end;
+            continue;
+        }
+
+        // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+        {
+            let p_start = if first_ch == ' ' { pos + 1 } else { pos };
+            let p_len = take_while_from(text, p_start, is_o200k_punct);
+            if p_len > 0 {
+                let mut end = p_start + p_len;
+                end += take_while_from(text, end, |c| c == '\r' || c == '\n' || c == '/');
+                pieces.push(&text[pos..end]);
+                pos = end;
+                continue;
+            }
+        }
+
+        // Branches 5, 6, 7: whitespace runs (`\s*[\r\n]+`, `\s+(?!\S)`, `\s+`).
+        let ws_len = take_while_from(text, pos, char::is_whitespace);
+        if ws_len > 0 {
+            let ws_end = pos + ws_len;
+            // Branch 5: `\s*[\r\n]+` — match up through the last `\r` or `\n` in this ws run.
+            if let Some(rel_nl) = text[pos..ws_end].rfind(|c| c == '\r' || c == '\n') {
+                let nl_ch = text[pos + rel_nl..ws_end].chars().next().unwrap();
+                let end = pos + rel_nl + nl_ch.len_utf8();
+                pieces.push(&text[pos..end]);
+                pos = end;
+                continue;
+            }
+            // Branch 6: `\s+(?!\S)`
+            if ws_end == len {
+                pieces.push(&text[pos..ws_end]);
+                pos = ws_end;
+                continue;
+            }
+            let last_ch = text[pos..ws_end].chars().last().unwrap();
+            let split = ws_end - last_ch.len_utf8();
+            if split > pos {
+                pieces.push(&text[pos..split]);
+                pos = split;
+                continue;
+            }
+            // Branch 7: `\s+` (single whitespace char before non-whitespace)
+            pieces.push(&text[pos..ws_end]);
+            pos = ws_end;
+            continue;
+        }
+
+        // Fallback: consume one char to guarantee progress.
+        let end = pos + first_ch.len_utf8();
+        pieces.push(&text[pos..end]);
+        pos = end;
+    }
+
+    pieces
+}
+
 fn match_contraction(s: &str) -> Option<usize> {
     for c in ["'re", "'ve", "'ll", "'s", "'t", "'m", "'d"] {
         if s.starts_with(c) {
@@ -479,9 +747,9 @@ fn match_contraction(s: &str) -> Option<usize> {
     None
 }
 
-/// Approximation of the GPT-2 pre-tokenizer regex:
+/// Approximation of the legacy GPT-2 pre-tokenizer regex:
 /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
-fn pretokenize(text: &str) -> Vec<&str> {
+fn pretokenize_gpt2(text: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let mut pos = 0usize;
     let len = text.len();
@@ -692,10 +960,45 @@ mod tests {
 
     #[test]
     fn pretokenize_pieces() {
-        assert_eq!(pretokenize("hello world"), vec!["hello", " world"]);
-        assert_eq!(pretokenize("a  b"), vec!["a", " ", " b"]);
-        assert_eq!(pretokenize("a   "), vec!["a", "   "]);
-        assert_eq!(pretokenize("it's"), vec!["it", "'s"]);
-        assert_eq!(pretokenize("123,456!"), vec!["123", ",", "456", "!"]);
+        assert_eq!(pretokenize_gpt2("hello world"), vec!["hello", " world"]);
+        assert_eq!(pretokenize_gpt2("a  b"), vec!["a", " ", " b"]);
+        assert_eq!(pretokenize_gpt2("a   "), vec!["a", "   "]);
+        assert_eq!(pretokenize_gpt2("it's"), vec!["it", "'s"]);
+        assert_eq!(pretokenize_gpt2("123,456!"), vec!["123", ",", "456", "!"]);
+    }
+
+    #[test]
+    fn pretokenize_llama4_o200k_atem_and_code() {
+        assert_eq!(
+            pretokenize_o200k("<atem:function_calls>\n<atem:invoke name=\"bash\">\n"),
+            vec![
+                "<atem",
+                ":function",
+                "_calls",
+                ">\n",
+                "<atem",
+                ":invoke",
+                " name",
+                "=\"",
+                "bash",
+                "\">\n",
+            ]
+        );
+        assert_eq!(
+            pretokenize_o200k("</atem:invoke>\n</atem:function_calls>"),
+            vec!["</", "atem", ":invoke", ">\n", "</", "atem", ":function", "_calls", ">"]
+        );
+        assert_eq!(
+            pretokenize_o200k("camelCase HTMLParser it's DON'T 1234567"),
+            vec!["camel", "Case", " HTMLParser", " it's", " DON'T", " ", "123", "456", "7"]
+        );
+        assert_eq!(
+            pretokenize_o200k("mcp__exa__web_search_exa"),
+            vec!["mcp", "__", "exa", "__", "web", "_search", "_exa"]
+        );
+        assert_eq!(
+            pretokenize_o200k("日本語テスト1234\n\n  hello"),
+            vec!["日本語テスト", "123", "4", "\n\n", " ", " hello"]
+        );
     }
 }

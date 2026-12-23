@@ -5,12 +5,15 @@
 //! reasoning/commentary/user channels, plus an incremental token parser for
 //! streaming reasoning, content and tool calls.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
 use crate::tokenizer::BpeTokenizer;
+
+static GLOBAL_TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallInput {
@@ -787,6 +790,41 @@ fn parse_typed_parameter(raw: &str, tool_name: &str, param: &str, tools: &[ToolD
     }
 }
 
+fn normalize_tool_name(name: &str, tools: &[ToolDefinition]) -> String {
+    let trimmed = name.trim();
+    if tools.is_empty() || tools.iter().any(|t| t.name == trimmed) {
+        return trimmed.to_string();
+    }
+    let stripped = trimmed.trim_end_matches(|c: char| c == '.' || c == ':' || c == ',' || c == ';');
+    if !stripped.is_empty() && tools.iter().any(|t| t.name == stripped) {
+        return stripped.to_string();
+    }
+    // Handle hallucinated namespaces like `functions.bash` or hallucinated
+    // method suffixes like `bash.exec` / `bash.execute` when the flat tool
+    // name exists unambiguously in `tools`.
+    if let Some((prefix, suffix)) = stripped.split_once('.') {
+        if let Some((_, last_seg)) = stripped.rsplit_once('.') {
+            if !last_seg.is_empty() && tools.iter().any(|t| t.name == last_seg) {
+                return last_seg.to_string();
+            }
+        }
+        let has_namespaced_peer = tools.iter().any(|t| {
+            t.name
+                .strip_prefix(prefix)
+                .map(|r| r.starts_with('.'))
+                .unwrap_or(false)
+        });
+        if !prefix.is_empty()
+            && !suffix.is_empty()
+            && !has_namespaced_peer
+            && tools.iter().any(|t| t.name == prefix)
+        {
+            return prefix.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Parse one or more invoke blocks from a body string into
 /// `(tool_name, arguments_json_object_string)` pairs. Accepts ATEM-prefixed and
 /// bare `<invoke>` / `<parameter>` tags, single- or double-quoted attributes,
@@ -821,11 +859,14 @@ pub fn parse_atem_tool_calls(
             None => (body.len(), body.len()),
         };
         let invoke_body = &body[open_end..invoke_body_end];
-        let tool_name = if invoke_name.is_empty() {
-            fallback_name.to_string()
-        } else {
-            invoke_name
-        };
+        let tool_name = normalize_tool_name(
+            if invoke_name.is_empty() {
+                fallback_name
+            } else {
+                &invoke_name
+            },
+            tools,
+        );
 
         let mut params: Vec<(String, String)> = Vec::new();
         let mut pos = 0usize;
@@ -893,6 +934,7 @@ pub fn parse_atem_tool_calls(
         && !fallback_name.is_empty()
         && find_earliest_ci(body, "<atem:parameter", "<parameter").is_some()
     {
+        let norm_name = normalize_tool_name(fallback_name, tools);
         let mut params: Vec<(String, String)> = Vec::new();
         let mut pos = 0usize;
         while pos < body.len() {
@@ -923,7 +965,7 @@ pub fn parse_atem_tool_calls(
                 None => (body.len(), body.len()),
             };
             let raw_value = &body[p_open_end..value_end];
-            let parsed = parse_typed_parameter(raw_value, fallback_name, &param_name, tools);
+            let parsed = parse_typed_parameter(raw_value, &norm_name, &param_name, tools);
             if let Some(existing) = params.iter_mut().find(|(k, _)| *k == param_name) {
                 existing.1 = parsed;
             } else {
@@ -942,7 +984,7 @@ pub fn parse_atem_tool_calls(
                 args.push_str(v);
             }
             args.push('}');
-            calls.push((fallback_name.to_string(), args));
+            calls.push((norm_name, args));
         }
     }
 
@@ -1061,8 +1103,9 @@ impl MuseGlimmerParser {
         self.tool_buf.clear();
         let mut calls = parse_atem_tool_calls(&body, &self.tool_fallback, &self.tools);
         if calls.is_empty() && !self.tool_fallback.is_empty() {
-            if let Some(call) = parse_json_tool_call(&body, &self.tool_fallback) {
-                calls.push(call);
+            let norm_fallback = normalize_tool_name(&self.tool_fallback, &self.tools);
+            if let Some((name, args)) = parse_json_tool_call(&body, &norm_fallback) {
+                calls.push((normalize_tool_name(&name, &self.tools), args));
             }
         }
         if calls.is_empty() {
@@ -1076,8 +1119,9 @@ impl MuseGlimmerParser {
             }
         } else {
             for (name, arguments) in calls {
+                let global_id = GLOBAL_TOOL_CALL_COUNTER.fetch_add(1, Ordering::Relaxed);
                 delta.tool_calls.push(ParsedToolCall {
-                    id: format!("call_baku2_{}", self.next_call_id),
+                    id: format!("call_baku2_{global_id}"),
                     name,
                     arguments,
                 });
@@ -1565,7 +1609,7 @@ mod tests {
         let d = parser.push_token(tok.eom_id(), &tok);
         assert_eq!(d.tool_calls.len(), 1);
         let call = &d.tool_calls[0];
-        assert_eq!(call.id, "call_baku2_0");
+        assert!(call.id.starts_with("call_baku2_"));
         assert_eq!(call.name, "search");
         let parsed: Value = serde_json::from_str(&call.arguments).unwrap();
         assert_eq!(parsed["query"], "  hello \"world\"\nline2");
@@ -1583,7 +1627,8 @@ mod tests {
         let _ = push_text(&mut parser, &tok, atem2);
         let d2 = parser.push_token(tok.eom_id(), &tok);
         assert_eq!(d2.tool_calls.len(), 1);
-        assert_eq!(d2.tool_calls[0].id, "call_baku2_1");
+        assert!(d2.tool_calls[0].id.starts_with("call_baku2_"));
+        assert_ne!(d2.tool_calls[0].id, call.id);
         assert_eq!(d2.tool_calls[0].name, "weather");
         assert_eq!(d2.tool_calls[0].arguments, "{\"city\":\"東京\"}");
     }
@@ -1761,6 +1806,34 @@ mod tests {
         assert!(d.tool_calls.is_empty());
         assert_eq!(d.content, raw);
         assert!(!parser.has_tool_calls());
+    }
+
+    #[test]
+    fn normalize_tool_name_handles_trailing_dot_and_hallucinated_namespaces() {
+        let tools = vec![
+            ToolDefinition {
+                name: "bash".to_string(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}}
+                }),
+            },
+            ToolDefinition {
+                name: "read".to_string(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}}
+                }),
+            },
+        ];
+        assert_eq!(normalize_tool_name("bash", &tools), "bash");
+        assert_eq!(normalize_tool_name("bash.", &tools), "bash");
+        assert_eq!(normalize_tool_name("bash.exec", &tools), "bash");
+        assert_eq!(normalize_tool_name("bash.execute", &tools), "bash");
+        assert_eq!(normalize_tool_name("functions.bash", &tools), "bash");
+        assert_eq!(normalize_tool_name("unknown.tool", &tools), "unknown.tool");
     }
 
 }
