@@ -350,6 +350,26 @@ impl BpeTokenizer {
         self.pad_id
     }
 
+    /// Look up a special token's id by its literal vocabulary string.
+    pub fn special_token_id(&self, token_str: &str) -> Option<u32> {
+        self.token_to_id.get(token_str).copied()
+    }
+
+    /// End-of-message token id (`<|eom|>`), defaulting to Muse Glimmer's 200007.
+    pub fn eom_id(&self) -> u32 {
+        self.special_token_id("<|eom|>").unwrap_or(200007)
+    }
+
+    /// Start-of-message token id (`<|start|>`), defaulting to 200022.
+    pub fn start_id(&self) -> u32 {
+        self.special_token_id("<|start|>").unwrap_or(200022)
+    }
+
+    /// Header/message separator token id (`<|message|>`), defaulting to 200023.
+    pub fn message_id(&self) -> u32 {
+        self.special_token_id("<|message|>").unwrap_or(200023)
+    }
+
     /// Whether the token id is a special/control token.
     pub fn is_special_token(&self, token: u32) -> bool {
         self.special_ids.contains(&token)

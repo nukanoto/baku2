@@ -50,14 +50,19 @@ impl Sampler {
             return argmax(logits);
         }
 
-        // Descending by logit value (total order handles infinities).
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-        // Top-k truncation.
+        // Descending by logit value (total order handles infinities; ties
+        // break by ascending token id to preserve deterministic behavior).
         let top_k = self.params.top_k;
         if top_k > 0 && top_k < candidates.len() {
+            candidates.select_nth_unstable_by(top_k - 1, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
             candidates.truncate(top_k);
+            candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        } else {
+            candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         }
+        // Top-k truncation handled above.
 
         // Temperature-scaled softmax over the retained candidates.
         let max_logit = candidates[0].1;

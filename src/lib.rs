@@ -1,3 +1,4 @@
+pub mod chat_template;
 pub mod cuda_ffi;
 pub mod dflash2;
 pub mod gguf;

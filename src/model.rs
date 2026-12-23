@@ -9,9 +9,9 @@ use crate::cuda_ffi::{
     repack_quant_bytes, repack_quant_weights, residual_add_rms_norm_f16, rms_norm_f16,
     CublasHandle, CudaGraph, CudaStream, DeviceBuf,
 };
-use crate::dflash2::DFlash2Drafter;
+use crate::dflash2::{DFlash2Drafter, DFlashKvSnapshot};
 use crate::gguf::GgufFile;
-use crate::kv_cache::HybridKvCache;
+use crate::kv_cache::{HybridKvCache, HybridKvSnapshot};
 use crate::types::{GgmlType, KvDtype, ModelConfig};
 
 /// Default prefill micro-batch (chunk) size.
@@ -36,6 +36,21 @@ pub struct SpecStepResult {
     pub n_accepted: usize,
 }
 
+/// One session snapshot held in the host-RAM LRU KV cache.
+#[derive(Debug, Clone)]
+struct RamKvEntry {
+    /// Exact token sequence captured by `kv`/`dflash_kv`.
+    tokens: Vec<u32>,
+    /// Target KV cache active prefix snapshot.
+    kv: HybridKvSnapshot,
+    /// Drafter KV ring snapshot when DFlash-2 is attached.
+    dflash_kv: Option<DFlashKvSnapshot>,
+    /// Sum of target + drafter snapshot bytes.
+    byte_size: usize,
+    /// Monotonic clock tick of the most recent use.
+    last_used: u64,
+}
+
 /// Target-side DFlash-2 integration state. Allocated only when a drafter is
 /// attached so non-speculative runs pay zero extra VRAM.
 struct DFlashState {
@@ -49,6 +64,9 @@ struct DFlashState {
     /// Reusable batched verify logits (F32 `[verify_rows, n_vocab]`).
     verify_logits: DeviceBuf,
     verify_rows: usize,
+    /// Host copy of verified logits for sampled speculative verification
+    /// (lazily sized on first sampled call).
+    verify_logits_host: Vec<f32>,
     /// Reusable batched argmax token ids (I32 `[verify_rows]`).
     verify_argmax_ids: DeviceBuf,
     /// True when feature injection was enqueued on the drafter stream and the
@@ -296,6 +314,9 @@ pub struct MuseGlimmerModel {
     argmax_token: DeviceBuf,
 
     current_pos: usize,
+    /// Exact token ids currently written into the target KV cache at
+    /// positions `0..current_pos` (cleared on cache reset).
+    cached_tokens: Vec<u32>,
     /// Configured prefill micro-batch size (`1..=MAX_UBATCH`, <= `max_ctx`).
     ubatch_max: usize,
     use_cuda_graph: bool,
@@ -305,6 +326,14 @@ pub struct MuseGlimmerModel {
     verify_graphs: Vec<CudaGraph>,
     /// Adaptive DFlash-2 draft truncation threshold (0.0 disables).
     draft_p_min: f32,
+    /// Host-RAM KV snapshot LRU cache capacity in bytes (0 = disabled).
+    ram_cache_max_bytes: usize,
+    /// Host-RAM LRU cache of multi-session KV snapshots.
+    ram_cache: Vec<RamKvEntry>,
+    /// Total bytes currently used by `ram_cache`.
+    ram_cache_bytes: usize,
+    /// Monotonic clock used for LRU eviction.
+    ram_cache_clock: u64,
     dflash2: Option<DFlashState>,
 }
 
@@ -714,11 +743,16 @@ impl MuseGlimmerModel {
             logits,
             argmax_token,
             current_pos: 0,
+            cached_tokens: Vec::new(),
             ubatch_max,
             use_cuda_graph: default_use_cuda_graph,
             graph: CudaGraph::new(),
             verify_graphs: (0..MAX_VERIFY_TOKENS).map(|_| CudaGraph::new()).collect(),
             draft_p_min: 0.0,
+            ram_cache_max_bytes: 0,
+            ram_cache: Vec::new(),
+            ram_cache_bytes: 0,
+            ram_cache_clock: 0,
             dflash2: None,
         })
     }
@@ -738,6 +772,98 @@ impl MuseGlimmerModel {
 
     pub fn kv_cache_vram_bytes(&self) -> usize {
         self.kv_cache.vram_bytes()
+    }
+
+    /// Configure the host-RAM KV snapshot cache budget (MiB). `0` disables
+    /// host caching and frees all cached snapshots. Shrinking evicts LRU
+    /// entries until the remaining set fits the new budget.
+    pub fn set_ram_cache_limit_mb(&mut self, max_mb: usize) {
+        self.ram_cache_max_bytes = max_mb.saturating_mul(1024 * 1024);
+        if self.ram_cache_max_bytes == 0 {
+            self.ram_cache.clear();
+            self.ram_cache_bytes = 0;
+            return;
+        }
+        self.evict_ram_cache_to_fit(0);
+    }
+
+    /// Return `(entry_count, total_bytes_used)` for the host-RAM KV cache.
+    pub fn ram_cache_stats(&self) -> (usize, usize) {
+        (self.ram_cache.len(), self.ram_cache_bytes)
+    }
+
+    fn evict_ram_cache_to_fit(&mut self, extra_bytes: usize) {
+        while self.ram_cache_bytes.saturating_add(extra_bytes) > self.ram_cache_max_bytes
+            && !self.ram_cache.is_empty()
+        {
+            let oldest = self
+                .ram_cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(i, _)| i)
+                .unwrap();
+            let removed = self.ram_cache.remove(oldest);
+            self.ram_cache_bytes = self.ram_cache_bytes.saturating_sub(removed.byte_size);
+        }
+    }
+
+    fn snapshot_active_session(
+        &mut self,
+    ) -> Result<(HybridKvSnapshot, Option<DFlashKvSnapshot>)> {
+        self.sync_drafter_stream()?;
+        let active = self.cached_tokens.len();
+        let kv = self.kv_cache.snapshot_active(active, &self.stream)?;
+        let dflash_kv = if let Some(state) = self.dflash2.as_ref() {
+            Some(state.drafter.snapshot_kv(active)?)
+        } else {
+            None
+        };
+        Ok((kv, dflash_kv))
+    }
+
+    /// Snapshot the currently active KV sequence into the host-RAM LRU cache.
+    /// Returns `true` if an entry was stored.
+    pub fn save_current_to_ram_cache(&mut self) -> Result<bool> {
+        if self.ram_cache_max_bytes == 0 || self.cached_tokens.len() < 32 {
+            return Ok(false);
+        }
+        let tokens = self.cached_tokens.clone();
+        let (kv, dflash_kv) = self.snapshot_active_session()?;
+        let byte_size =
+            kv.byte_size() + dflash_kv.as_ref().map(|s| s.byte_size()).unwrap_or(0);
+        if byte_size > self.ram_cache_max_bytes {
+            return Ok(false);
+        }
+        // Replace any entry whose snapshot is a prefix of (or equal to) the
+        // sequence being saved, since this snapshot supersedes it.
+        let mut i = 0usize;
+        while i < self.ram_cache.len() {
+            let existing = &self.ram_cache[i];
+            if existing.tokens.len() <= tokens.len()
+                && tokens[..existing.tokens.len()] == existing.tokens[..]
+            {
+                let removed = self.ram_cache.remove(i);
+                self.ram_cache_bytes = self.ram_cache_bytes.saturating_sub(removed.byte_size);
+            } else {
+                i += 1;
+            }
+        }
+        self.evict_ram_cache_to_fit(byte_size);
+        if self.ram_cache_bytes.saturating_add(byte_size) > self.ram_cache_max_bytes {
+            return Ok(false);
+        }
+        self.ram_cache_clock = self.ram_cache_clock.wrapping_add(1);
+        let last_used = self.ram_cache_clock;
+        self.ram_cache_bytes = self.ram_cache_bytes.saturating_add(byte_size);
+        self.ram_cache.push(RamKvEntry {
+            tokens,
+            kv,
+            dflash_kv,
+            byte_size,
+            last_used,
+        });
+        Ok(true)
     }
 
     /// Enable single-token CUDA Graph capture/replay for [`Self::decode_token`]
@@ -853,6 +979,7 @@ impl MuseGlimmerModel {
             features,
             verify_logits,
             verify_rows,
+            verify_logits_host: Vec::new(),
             verify_argmax_ids,
             pending_feature_inject: false,
         });
@@ -865,9 +992,6 @@ impl MuseGlimmerModel {
     }
 
     /// Wait for any pending feature-injection work on the drafter stream.
-    /// `DFlash2Drafter` does not expose a bare stream sync, but `draft_tokens`
-    /// synchronizes its stream before returning; a tiny throwaway draft is only
-    /// executed when switching from speculative mode back to regular decode.
     fn sync_drafter_stream(&mut self) -> Result<()> {
         let pending = self
             .dflash2
@@ -877,18 +1001,10 @@ impl MuseGlimmerModel {
         if !pending {
             return Ok(());
         }
-        if self.cfg.max_ctx < 2 {
-            return Ok(());
-        }
         let state = self.dflash2.as_mut().unwrap();
-        if state.drafter.config().max_draft_tokens() == 0 {
-            state.pending_feature_inject = false;
-            return Ok(());
-        }
-        let pos0 = (self.cfg.max_ctx - 2).min(1);
-        let _ = state
+        state
             .drafter
-            .draft_tokens_with_pmin(0, pos0, 1, 0.0)
+            .sync_stream()
             .context("synchronizing DFlash-2 stream")?;
         state.pending_feature_inject = false;
         Ok(())
@@ -904,6 +1020,7 @@ impl MuseGlimmerModel {
             state.pending_feature_inject = false;
         }
         self.current_pos = 0;
+        self.cached_tokens.clear();
         Ok(())
     }
 
@@ -1399,8 +1516,9 @@ impl MuseGlimmerModel {
             }
             LogitsMode::All => {
                 // Speculative verification batch: output-norm all m tokens and
-                // project all m logits into `verify_logits` (scale/softcap is
-                // skipped when monotonic since greedy argmax is invariant).
+                // project all m logits into `verify_logits`, then apply the
+                // exact same logit scale/softcap as single-token decode so
+                // greedy and sampled verification share one captured graph.
                 ensure!(
                     self.dflash2.is_some(),
                     "LogitsMode::All requires an attached DFlash-2 drafter"
@@ -1435,20 +1553,15 @@ impl MuseGlimmerModel {
                         &self.stream,
                     )
                     .context("output projection (verify batch)")?;
-                    // Greedy verify only needs argmax. When logit_scale > 0
-                    // the scale/softcap transform is strictly monotonically
-                    // increasing, so skip the full m*n_vocab pass when safe.
-                    if !(logit_scale > 0.0) {
-                        logit_scale_softcap_f32(
-                            &mut state.verify_logits,
-                            u,
-                            n_vocab,
-                            logit_scale,
-                            softcap,
-                            &self.stream,
-                        )
-                        .context("logit_scale_softcap (verify batch)")?;
-                    }
+                    logit_scale_softcap_f32(
+                        &mut state.verify_logits,
+                        u,
+                        n_vocab,
+                        logit_scale,
+                        softcap,
+                        &self.stream,
+                    )
+                    .context("logit_scale_softcap (verify batch)")?;
                 }
             }
         }
@@ -1518,17 +1631,136 @@ impl MuseGlimmerModel {
         Ok(())
     }
 
+    /// Longest common prefix length of two token sequences.
+    fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+        a.iter().zip(b).take_while(|(x, y)| x == y).count()
+    }
+
     /// Prefill `tokens` starting from the model's current sequence position
     /// (normally 0 after [`Self::reset_cache`]). Returns the post-softcap
     /// logits for the final token.
-    ///
-    /// While the SWA ring cache has headroom for the configured micro-batch,
-    /// chunks of up to `ubatch_max` tokens are processed together. Tail chunks
-    /// fed to DFlash-2 injection are capped at 1024 tokens so the drafter's
-    /// activation scratch stays within 64 MiB.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        ensure!(!tokens.is_empty(), "prefill requires at least one token");
         let start = self.current_pos;
+        self.prefill_from(tokens, start)
+    }
+
+    /// Prefix-cache-aware prefill: reuses the matching KV prefix when safe
+    /// for both the target SWA ring headroom and the drafter context ring,
+    /// otherwise falls back to a fresh prefill. Returns `(logits, common)`.
+    pub fn prefill_with_prefix_cache(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, usize)> {
+        ensure!(
+            !tokens.is_empty(),
+            "prefix-cache prefill requires at least one token"
+        );
+        ensure!(
+            tokens.len() <= self.cfg.max_ctx,
+            "prefill positions 0..{} exceed max_ctx {}",
+            tokens.len(),
+            self.cfg.max_ctx
+        );
+        let common =
+            Self::common_prefix_len(&self.cached_tokens, tokens).min(tokens.len().saturating_sub(1));
+        let prev_len = self.cached_tokens.len();
+        let target_swa_cap = (0..self.cfg.n_layer)
+            .filter(|&il| self.cfg.is_swa(il))
+            .map(|il| self.kv_cache.layer(il).capacity)
+            .min()
+            .unwrap_or(self.cfg.swa_window.max(1));
+        let target_swa_headroom = target_swa_cap.saturating_sub(self.cfg.swa_window);
+        let drafter_swa_headroom = self
+            .dflash2
+            .as_ref()
+            .map(|state| {
+                state
+                    .drafter
+                    .ctx_capacity()
+                    .saturating_sub(state.drafter.config().swa_window)
+            })
+            .unwrap_or(usize::MAX);
+        let min_headroom = target_swa_headroom.min(drafter_swa_headroom);
+        let vram_reusable = common > 0
+            && (prev_len <= self.cfg.swa_window
+                || prev_len.saturating_sub(common) <= min_headroom);
+
+        // Find the best reusable host-RAM snapshot (if host caching enabled).
+        let mut best_ram: Option<(usize, usize)> = None;
+        if self.ram_cache_max_bytes > 0 {
+            for (idx, entry) in self.ram_cache.iter().enumerate() {
+                // A drafter-enabled model cannot restore a target-only entry.
+                if self.dflash2.is_some() && entry.dflash_kv.is_none() {
+                    continue;
+                }
+                let entry_common = Self::common_prefix_len(&entry.tokens, tokens)
+                    .min(tokens.len().saturating_sub(1));
+                if entry_common == 0 {
+                    continue;
+                }
+                let entry_len = entry.tokens.len();
+                let reusable = entry_len <= self.cfg.swa_window
+                    || entry_len.saturating_sub(entry_common) <= min_headroom;
+                if reusable
+                    && best_ram
+                        .map(|(_, best_common)| entry_common > best_common)
+                        .unwrap_or(true)
+                {
+                    best_ram = Some((idx, entry_common));
+                }
+            }
+        }
+        let ram_common = best_ram.map(|(_, c)| c).unwrap_or(0);
+
+        if vram_reusable && common >= ram_common {
+            // If switching away from a longer cached session (e.g., two users
+            // sharing only the system header), save the old session to RAM
+            // before truncating its tail.
+            if prev_len.saturating_sub(common) >= 32 {
+                let _ = self.save_current_to_ram_cache()?;
+            }
+            self.sync_drafter_stream()?;
+            self.cached_tokens.truncate(common);
+            self.current_pos = common;
+            let logits = self.prefill_from(&tokens[common..], common)?;
+            Ok((logits, common))
+        } else if let Some((idx, ram_common)) = best_ram {
+            // Remove the matching entry before saving the current session so
+            // LRU eviction during the save cannot discard the entry we are
+            // about to restore.
+            let mut entry = self.ram_cache.remove(idx);
+            self.ram_cache_bytes = self.ram_cache_bytes.saturating_sub(entry.byte_size);
+            let _ = self.save_current_to_ram_cache()?;
+            self.sync_drafter_stream()?;
+            self.kv_cache.restore_snapshot(&entry.kv, &self.stream)?;
+            if let Some(ref snap) = entry.dflash_kv {
+                if let Some(state) = self.dflash2.as_mut() {
+                    state.drafter.restore_kv(snap)?;
+                    state.pending_feature_inject = false;
+                }
+            }
+            self.cached_tokens = entry.tokens[..ram_common].to_vec();
+            self.current_pos = ram_common;
+            // Keep the restored snapshot in the LRU cache, marking it most
+            // recently used so a subsequent session switch can reuse it.
+            self.ram_cache_clock = self.ram_cache_clock.wrapping_add(1);
+            entry.last_used = self.ram_cache_clock;
+            self.evict_ram_cache_to_fit(entry.byte_size);
+            if self.ram_cache_bytes.saturating_add(entry.byte_size) <= self.ram_cache_max_bytes {
+                self.ram_cache_bytes = self.ram_cache_bytes.saturating_add(entry.byte_size);
+                self.ram_cache.push(entry);
+            }
+            let logits = self.prefill_from(&tokens[ram_common..], ram_common)?;
+            Ok((logits, ram_common))
+        } else {
+            // Save the active session before replacing it so a switch to a
+            // disjoint sequence does not lose the current KV state.
+            let _ = self.save_current_to_ram_cache()?;
+            self.reset_cache()?;
+            let logits = self.prefill_from(tokens, 0)?;
+            Ok((logits, 0))
+        }
+    }
+
+    fn prefill_from(&mut self, tokens: &[u32], start: usize) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "prefill requires at least one token");
         let total = tokens.len();
         ensure!(
             start + total <= self.cfg.max_ctx,
@@ -1659,6 +1891,16 @@ impl MuseGlimmerModel {
         }
 
         self.current_pos = start + total;
+        if self.cached_tokens.len() == start {
+            self.cached_tokens.extend_from_slice(tokens);
+        } else if self.cached_tokens.len() > start {
+            self.cached_tokens.truncate(start);
+            self.cached_tokens.extend_from_slice(tokens);
+        } else {
+            // Non-contiguous start: sequence tracking cannot be represented
+            // exactly, so invalidate prefix-cache tracking conservatively.
+            self.cached_tokens.clear();
+        }
         last_logits.ok_or_else(|| anyhow::anyhow!("prefill produced no logits"))
     }
 
@@ -1674,6 +1916,12 @@ impl MuseGlimmerModel {
         self.upload_token_and_positions(&[token], &[pos])?;
         self.run_decode_forward()?;
         self.current_pos = pos + 1;
+        if pos <= self.cached_tokens.len() {
+            self.cached_tokens.truncate(pos);
+            self.cached_tokens.push(token);
+        } else {
+            self.cached_tokens.clear();
+        }
         self.read_logits()
     }
 
@@ -1700,6 +1948,12 @@ impl MuseGlimmerModel {
             )?;
         }
         self.current_pos = pos + 1;
+        if pos <= self.cached_tokens.len() {
+            self.cached_tokens.truncate(pos);
+            self.cached_tokens.push(token);
+        } else {
+            self.cached_tokens.clear();
+        }
         self.read_token_id()
     }
 
@@ -1775,6 +2029,58 @@ impl MuseGlimmerModel {
             )?;
         }
         Ok(())
+    }
+
+    /// Inject target-layer features for the accepted speculative prefix
+    /// (`anchor` + accepted drafts at positions `pos0..=pos0+n_accepted`).
+    fn inject_accepted_features(&mut self, pos0: usize, n_accepted: usize) -> Result<()> {
+        let n_inject = n_accepted + 1;
+        let mut inject_positions = [0i32; MAX_VERIFY_TOKENS];
+        for (i, slot) in inject_positions.iter_mut().enumerate().take(n_inject) {
+            *slot = (pos0 + i) as i32;
+        }
+        let state = self.dflash2.as_mut().unwrap();
+        let DFlashState {
+            drafter,
+            features,
+            pending_feature_inject,
+            ..
+        } = state;
+        let feature_refs = [
+            &features[0],
+            &features[1],
+            &features[2],
+            &features[3],
+            &features[4],
+        ];
+        drafter
+            .inject_target_features(&feature_refs, &inject_positions[..n_inject])
+            .with_context(|| {
+                format!(
+                    "DFlash-2 inject accepted features positions {pos0}..{}",
+                    pos0 + n_inject
+                )
+            })?;
+        *pending_feature_inject = true;
+        Ok(())
+    }
+
+    /// Record the exact token ids now present in the target KV cache after a
+    /// speculative step: `anchor` at `pos0`, accepted drafts at `pos0+1..`.
+    fn record_cached_speculative(
+        &mut self,
+        pos0: usize,
+        anchor_token: u32,
+        drafts: &[u32],
+        n_accepted: usize,
+    ) {
+        if self.cached_tokens.len() >= pos0 {
+            self.cached_tokens.truncate(pos0);
+            self.cached_tokens.push(anchor_token);
+            self.cached_tokens.extend_from_slice(&drafts[..n_accepted]);
+        } else {
+            self.cached_tokens.clear();
+        }
     }
 
     /// Run one DFlash-2 speculative decoding step starting from `anchor_token`
@@ -1948,40 +2254,172 @@ impl MuseGlimmerModel {
             "greedy verification accepted {n_accepted} of {n_drafted} drafts"
         );
 
-        // Inject only the accepted prefix (anchor + accepted drafts) target
-        // features: positions pos0 ..= pos0+n_accepted.
-        let n_inject = n_accepted + 1;
-        let mut inject_positions = [0i32; MAX_VERIFY_TOKENS];
-        for (i, slot) in inject_positions.iter_mut().enumerate().take(n_inject) {
-            *slot = (pos0 + i) as i32;
+        self.inject_accepted_features(pos0, n_accepted)?;
+        self.current_pos = pos0 + 1 + n_accepted;
+        self.record_cached_speculative(pos0, anchor_token, &drafts, n_accepted);
+        Ok(SpecStepResult {
+            tokens: emitted,
+            n_drafted,
+            n_accepted,
+        })
+    }
+
+    /// Sampled DFlash-2 speculative step (for `temperature > 0`). Uses the
+    /// same captured verify graphs and GPU forward path as greedy speculation,
+    /// then applies lossless rejection sampling against the drafted tokens.
+    pub fn decode_speculative_step_sampled(
+        &mut self,
+        anchor_token: u32,
+        pos0: usize,
+        n_draft: usize,
+        sampler: &mut crate::sampler::Sampler,
+    ) -> Result<SpecStepResult> {
+        if !(sampler.params().temperature > 0.0) || !sampler.params().temperature.is_finite() {
+            return self.decode_speculative_step(anchor_token, pos0, n_draft);
         }
-        {
-            let state = self.dflash2.as_mut().unwrap();
-            let DFlashState {
-                drafter,
-                features,
-                pending_feature_inject,
-                ..
-            } = state;
-            let feature_refs = [
-                &features[0],
-                &features[1],
-                &features[2],
-                &features[3],
-                &features[4],
-            ];
-            drafter
-                .inject_target_features(&feature_refs, &inject_positions[..n_inject])
-                .with_context(|| {
-                    format!(
-                        "DFlash-2 inject accepted features positions {pos0}..{}",
-                        pos0 + n_inject
-                    )
-                })?;
-            *pending_feature_inject = true;
+        ensure!(
+            self.dflash2.is_some(),
+            "no DFlash-2 drafter attached; call load_dflash2/attach_dflash2 first"
+        );
+        ensure!(
+            (anchor_token as usize) < self.cfg.n_vocab,
+            "anchor token {anchor_token} out of range for vocab {}",
+            self.cfg.n_vocab
+        );
+        ensure!(
+            pos0 < self.cfg.max_ctx,
+            "speculative position {pos0} exceeds max_ctx {}",
+            self.cfg.max_ctx
+        );
+
+        let req_draft = {
+            let state = self.dflash2.as_ref().unwrap();
+            let max_by_ctx = self.cfg.max_ctx.saturating_sub(pos0).saturating_sub(1);
+            n_draft
+                .min(state.drafter.config().max_draft_tokens())
+                .min(max_by_ctx)
+                .min(state.feature_rows.saturating_sub(1))
+                .min(state.verify_rows.saturating_sub(1))
+                .min(MAX_VERIFY_TOKENS.saturating_sub(1))
+        };
+        let will_run_draft = req_draft > 0;
+        if !will_run_draft {
+            self.sync_drafter_stream()?;
         }
 
-        self.current_pos = pos0 + n_inject;
+        let p_min = self.draft_p_min;
+        let drafts = {
+            let state = self.dflash2.as_mut().unwrap();
+            let drafts = state
+                .drafter
+                .draft_tokens_with_pmin(anchor_token, pos0, req_draft, p_min)
+                .with_context(|| {
+                    format!("DFlash-2 draft_tokens_with_pmin at pos0={pos0} p_min={p_min}")
+                })?;
+            if will_run_draft {
+                state.pending_feature_inject = false;
+            }
+            drafts
+        };
+        let n_drafted = drafts.len();
+        let m = n_drafted + 1;
+        ensure!(
+            pos0 + m <= self.cfg.max_ctx,
+            "speculative verify batch positions {}..{} exceed max_ctx {}",
+            pos0,
+            pos0 + m,
+            self.cfg.max_ctx
+        );
+        let swa_window = self.cfg.swa_window.max(1);
+        if let Some(min_cap) = (0..self.cfg.n_layer)
+            .filter(|&il| self.cfg.is_swa(il))
+            .map(|il| self.kv_cache.layer(il).capacity)
+            .min()
+        {
+            ensure!(
+                min_cap >= swa_window + m,
+                "SWA ring capacity {min_cap} lacks speculative headroom for verify batch m={m} \
+                 (need >= swa_window {swa_window} + m)"
+            );
+        }
+        {
+            let state = self.dflash2.as_ref().unwrap();
+            ensure!(
+                m <= state.verify_rows,
+                "verify batch size {m} exceeds allocated verify_rows {}",
+                state.verify_rows
+            );
+            ensure!(
+                m <= state.feature_rows,
+                "verify batch size {m} exceeds DFlash-2 feature rows {}",
+                state.feature_rows
+            );
+        }
+
+        let mut batch_tokens = [0u32; MAX_VERIFY_TOKENS];
+        batch_tokens[0] = anchor_token;
+        batch_tokens[1..m].copy_from_slice(&drafts);
+        let mut positions = [0usize; MAX_VERIFY_TOKENS];
+        for (i, slot) in positions.iter_mut().enumerate().take(m) {
+            *slot = pos0 + i;
+        }
+        self.forward_verify_batch(&batch_tokens[..m], &positions[..m])
+            .with_context(|| format!("DFlash-2 sampled verify batch at pos0={pos0} m={m}"))?;
+
+        // Copy all m verify logit rows to the lazily sized host buffer for
+        // lossless rejection sampling.
+        let n_vocab = self.cfg.n_vocab;
+        let total = m
+            .checked_mul(n_vocab)
+            .ok_or_else(|| anyhow::anyhow!("verify logits element count overflow"))?;
+        let stream_raw = self.stream.raw();
+        {
+            let state = self.dflash2.as_mut().unwrap();
+            if state.verify_logits_host.len() < total {
+                state.verify_logits_host.resize(total, 0.0);
+            }
+            let DFlashState {
+                verify_logits,
+                verify_logits_host,
+                ..
+            } = state;
+            let host_bytes: &mut [u8] =
+                bytemuck::cast_slice_mut(&mut verify_logits_host[..total]);
+            verify_logits.copy_to_host_on(host_bytes, stream_raw)?;
+        }
+        self.stream.sync()?;
+
+        // Exact lossless rejection sampling against the deterministic greedy
+        // drafter: accept stochastic target samples matching draft tokens;
+        // on the first mismatch emit the sampled target token and stop.
+        let mut emitted: Vec<u32> = Vec::with_capacity(m);
+        let mut n_accepted = 0usize;
+        {
+            let state = self.dflash2.as_ref().unwrap();
+            let host_logits = &state.verify_logits_host[..total];
+            for i in 0..m {
+                let row = &host_logits[i * n_vocab..(i + 1) * n_vocab];
+                let sampled = sampler.sample(row);
+                emitted.push(sampled);
+                if i < n_drafted && sampled == drafts[i] {
+                    n_accepted += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        ensure!(
+            !emitted.is_empty(),
+            "DFlash-2 sampled verification produced no emitted tokens"
+        );
+        ensure!(
+            n_accepted <= n_drafted,
+            "sampled verification accepted {n_accepted} of {n_drafted} drafts"
+        );
+
+        self.inject_accepted_features(pos0, n_accepted)?;
+        self.current_pos = pos0 + 1 + n_accepted;
+        self.record_cached_speculative(pos0, anchor_token, &drafts, n_accepted);
         Ok(SpecStepResult {
             tokens: emitted,
             n_drafted,

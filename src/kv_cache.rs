@@ -6,10 +6,32 @@
 //!   FP16 `[max_ctx, n_head_kv, head_dim]` or Q4_1
 //!   `[max_ctx, n_head_kv, head_dim / 32 * 20]` byte buffers for K and V.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 
 use crate::cuda_ffi::{DeviceBuf, CudaStream};
 use crate::types::{KvDtype, ModelConfig};
+
+/// Host-RAM snapshot of the active target KV cache prefix.
+#[derive(Debug, Clone)]
+pub struct HybridKvSnapshot {
+    /// Number of sequence positions captured.
+    pub pos: usize,
+    /// Per-layer K bytes (active prefix of the layer cache, offset 0).
+    pub k_layers: Vec<Vec<u8>>,
+    /// Per-layer V bytes (active prefix of the layer cache, offset 0).
+    pub v_layers: Vec<Vec<u8>>,
+}
+
+impl HybridKvSnapshot {
+    /// Total host bytes held by this snapshot (K + V across all layers).
+    pub fn byte_size(&self) -> usize {
+        self.k_layers
+            .iter()
+            .chain(self.v_layers.iter())
+            .map(|v| v.len())
+            .sum()
+    }
+}
 
 /// KV cache storage for a single transformer layer.
 pub struct LayerKvCache {
@@ -120,6 +142,20 @@ impl LayerKvCache {
         self.k_q4_1.is_some()
     }
 
+    /// Bytes per token position for one of K or V in this layer.
+    pub fn row_bytes(&self) -> usize {
+        match self.dtype {
+            KvDtype::F16 => self
+                .n_head_kv
+                .saturating_mul(self.head_dim)
+                .saturating_mul(2),
+            KvDtype::Q4_1 => self
+                .n_head_kv
+                .saturating_mul(self.head_dim / 32)
+                .saturating_mul(20),
+        }
+    }
+
     /// Allocated bytes for this layer's K and V buffers.
     pub fn vram_bytes(&self) -> usize {
         let mut total = 0usize;
@@ -202,6 +238,85 @@ impl HybridKvCache {
     /// Total allocated VRAM for all KV caches.
     pub fn vram_bytes(&self) -> usize {
         self.layers.iter().map(|l| l.vram_bytes()).sum()
+    }
+
+    /// Snapshot each layer's active prefix (`min(active_pos, capacity)` slots)
+    /// from device to host RAM. Synchronizes `stream` before returning.
+    pub fn snapshot_active(
+        &self,
+        active_pos: usize,
+        stream: &CudaStream,
+    ) -> Result<HybridKvSnapshot> {
+        let mut k_layers = Vec::with_capacity(self.layers.len());
+        let mut v_layers = Vec::with_capacity(self.layers.len());
+        for (il, layer) in self.layers.iter().enumerate() {
+            let slots = active_pos.min(layer.capacity);
+            let bytes = slots
+                .checked_mul(layer.row_bytes())
+                .ok_or_else(|| anyhow::anyhow!("KV snapshot size overflow at layer {il}"))?;
+            let (k_buf, v_buf) = match layer.dtype {
+                KvDtype::F16 => (layer.k_f16.as_ref(), layer.v_f16.as_ref()),
+                KvDtype::Q4_1 => (layer.k_q4_1.as_ref(), layer.v_q4_1.as_ref()),
+            };
+            let k_buf = k_buf.ok_or_else(|| anyhow::anyhow!("missing K cache layer {il}"))?;
+            let v_buf = v_buf.ok_or_else(|| anyhow::anyhow!("missing V cache layer {il}"))?;
+            ensure!(
+                bytes <= k_buf.bytes() && bytes <= v_buf.bytes(),
+                "layer {il}: snapshot prefix {bytes} bytes exceeds cache buffer"
+            );
+            let mut k_host = vec![0u8; bytes];
+            let mut v_host = vec![0u8; bytes];
+            if bytes > 0 {
+                k_buf.copy_to_host_on(&mut k_host, stream.raw())?;
+                v_buf.copy_to_host_on(&mut v_host, stream.raw())?;
+            }
+            k_layers.push(k_host);
+            v_layers.push(v_host);
+        }
+        stream.sync()?;
+        Ok(HybridKvSnapshot {
+            pos: active_pos,
+            k_layers,
+            v_layers,
+        })
+    }
+
+    /// Restore a host-RAM snapshot back to device offset 0 for every layer and
+    /// synchronize `stream`.
+    pub fn restore_snapshot(
+        &mut self,
+        snap: &HybridKvSnapshot,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        ensure!(
+            snap.k_layers.len() == self.layers.len() && snap.v_layers.len() == self.layers.len(),
+            "KV snapshot layer count mismatch: expected {}, got K={} V={}",
+            self.layers.len(),
+            snap.k_layers.len(),
+            snap.v_layers.len()
+        );
+        for (il, layer) in self.layers.iter_mut().enumerate() {
+            let expected = snap.pos.min(layer.capacity).checked_mul(layer.row_bytes())
+                .ok_or_else(|| anyhow::anyhow!("KV restore size overflow at layer {il}"))?;
+            let k_bytes = &snap.k_layers[il];
+            let v_bytes = &snap.v_layers[il];
+            ensure!(
+                k_bytes.len() == expected && v_bytes.len() == expected,
+                "layer {il}: snapshot bytes K={} V={} do not match expected {expected}",
+                k_bytes.len(),
+                v_bytes.len()
+            );
+            let (k_buf, v_buf) = match layer.dtype {
+                KvDtype::F16 => (layer.k_f16.as_mut(), layer.v_f16.as_mut()),
+                KvDtype::Q4_1 => (layer.k_q4_1.as_mut(), layer.v_q4_1.as_mut()),
+            };
+            let k_buf = k_buf.ok_or_else(|| anyhow::anyhow!("missing K cache layer {il}"))?;
+            let v_buf = v_buf.ok_or_else(|| anyhow::anyhow!("missing V cache layer {il}"))?;
+            k_buf.copy_from_host_at_on(0, k_bytes, stream.raw())?;
+            v_buf.copy_from_host_at_on(0, v_bytes, stream.raw())?;
+        }
+        stream.sync()?;
+        Ok(())
     }
 
     pub fn layer(&self, il: usize) -> &LayerKvCache {

@@ -8,7 +8,7 @@
 //!   target-layer feature buffers `[token, 5 * n_embd]` -> `fc` (Q4_K) ->
 //!   `enc.output_norm` (RMSNorm eps=1e-5) -> per-drafter-layer K/V projection
 //!   -> per-head K RMSNorm + NEOX RoPE -> writes into each layer's FP16 SWA
-//!   context ring buffer at slot `pos % swa_window`.
+//!   context ring buffer at slot `pos % ctx_capacity`.
 //! * **Draft block decode** (`draft_tokens`): embeds `[anchor, MASK, ...]` with
 //!   the target model's shared Q8_0 token embeddings, runs the 5 drafter layers
 //!   (RMSNorm -> dynamic 2-tap conv -> Q/K/V -> QK-norm + NEOX RoPE ->
@@ -906,6 +906,26 @@ fn load_quant_tensor(
     }
 }
 
+/// Host-RAM snapshot of the drafter's injected-context SWA ring caches.
+#[derive(Debug, Clone)]
+pub struct DFlashKvSnapshot {
+    /// Per-layer K bytes (ring slots `0..slots`).
+    pub k_layers: Vec<Vec<u8>>,
+    /// Per-layer V bytes (ring slots `0..slots`).
+    pub v_layers: Vec<Vec<u8>>,
+}
+
+impl DFlashKvSnapshot {
+    /// Total host bytes held by this snapshot (K + V across all layers).
+    pub fn byte_size(&self) -> usize {
+        self.k_layers
+            .iter()
+            .chain(self.v_layers.iter())
+            .map(|v| v.len())
+            .sum()
+    }
+}
+
 /// Loaded DFlash-2 drafter (weights, SWA context caches, workspaces).
 pub struct DFlash2Drafter {
     cfg: DFlash2Config,
@@ -923,9 +943,11 @@ pub struct DFlash2Drafter {
     selector_next: DeviceBuf,
     layers: Vec<DFlashLayerWeights>,
 
-    /// Per-layer injected-context SWA ring caches [swa_window, n_head_kv, head_dim] FP16.
+    /// Per-layer injected-context SWA ring caches
+    /// `[ctx_capacity, n_head_kv, head_dim]` FP16.
     k_ctx: Vec<DeviceBuf>,
     v_ctx: Vec<DeviceBuf>,
+    ctx_capacity: usize,
 
     stream: CudaStream,
     cublas: CublasHandle,
@@ -1195,9 +1217,16 @@ impl DFlash2Drafter {
         let scratch = DeviceBuf::alloc(SCRATCH_BYTES)
             .with_context(|| format!("allocating DFlash-2 scratch ({SCRATCH_BYTES} bytes)"))?;
 
-        // Per-layer SWA context ring buffers (FP16, layout [swa_window, n_head_kv, head_dim]).
-        let ctx_elems = cfg
-            .swa_window
+        // Per-layer SWA context ring buffers (FP16, layout
+        // [ctx_capacity, n_head_kv, head_dim]). Extra 512-slot headroom lets
+        // small prefix rollbacks retain valid drafter context without
+        // invalidating the ring.
+        let ctx_capacity = if max_ctx > cfg.swa_window {
+            cfg.swa_window.saturating_add(512).min(max_ctx)
+        } else {
+            cfg.swa_window.min(max_ctx).max(1)
+        };
+        let ctx_elems = ctx_capacity
             .checked_mul(n_head_kv)
             .and_then(|v| v.checked_mul(head_dim))
             .ok_or_else(|| anyhow::anyhow!("DFlash-2 context cache size overflow"))?;
@@ -1276,6 +1305,7 @@ impl DFlash2Drafter {
             layers,
             k_ctx,
             v_ctx,
+            ctx_capacity,
             stream,
             cublas,
             scratch,
@@ -1328,6 +1358,79 @@ impl DFlash2Drafter {
     /// Whether CUDA Graph capture for draft steps is currently enabled.
     pub fn use_cuda_graph(&self) -> bool {
         self.use_cuda_graph
+    }
+
+    /// Injected-context SWA ring capacity (slots).
+    pub fn ctx_capacity(&self) -> usize {
+        self.ctx_capacity
+    }
+
+    /// Bytes per token position for one of K or V in a drafter layer (FP16).
+    pub fn row_bytes(&self) -> usize {
+        self.cfg
+            .n_head_kv
+            .saturating_mul(self.cfg.head_dim)
+            .saturating_mul(2)
+    }
+
+    /// Wait for all queued drafter-stream work.
+    pub fn sync_stream(&self) -> Result<()> {
+        self.stream.sync().context("syncing DFlash-2 stream")
+    }
+
+    /// Snapshot the active prefix of the injected-context SWA ring caches to
+    /// host RAM (at most `min(active_pos, ctx_capacity)` slots per layer).
+    pub fn snapshot_kv(&self, active_pos: usize) -> Result<DFlashKvSnapshot> {
+        self.stream.sync().context("syncing DFlash-2 stream")?;
+        let slots = active_pos.min(self.ctx_capacity);
+        let bytes = slots
+            .checked_mul(self.row_bytes())
+            .ok_or_else(|| anyhow::anyhow!("DFlash-2 snapshot size overflow"))?;
+        let mut k_layers = Vec::with_capacity(self.k_ctx.len());
+        let mut v_layers = Vec::with_capacity(self.v_ctx.len());
+        for il in 0..self.k_ctx.len() {
+            let mut k_host = vec![0u8; bytes];
+            let mut v_host = vec![0u8; bytes];
+            if bytes > 0 {
+                self.k_ctx[il].copy_to_host_on(&mut k_host, self.stream.raw())?;
+                self.v_ctx[il].copy_to_host_on(&mut v_host, self.stream.raw())?;
+            }
+            k_layers.push(k_host);
+            v_layers.push(v_host);
+        }
+        self.stream.sync().context("syncing DFlash-2 stream")?;
+        Ok(DFlashKvSnapshot {
+            k_layers,
+            v_layers,
+        })
+    }
+
+    /// Restore host-RAM drafter K/V snapshots back to the device ring caches.
+    pub fn restore_kv(&mut self, snap: &DFlashKvSnapshot) -> Result<()> {
+        ensure!(
+            snap.k_layers.len() == self.k_ctx.len() && snap.v_layers.len() == self.v_ctx.len(),
+            "DFlash-2 snapshot layer count mismatch: expected {}, got K={} V={}",
+            self.k_ctx.len(),
+            snap.k_layers.len(),
+            snap.v_layers.len()
+        );
+        let max_bytes = self.ctx_capacity.saturating_mul(self.row_bytes());
+        for il in 0..self.k_ctx.len() {
+            let k_bytes = &snap.k_layers[il];
+            let v_bytes = &snap.v_layers[il];
+            ensure!(
+                k_bytes.len() == v_bytes.len() && k_bytes.len() <= max_bytes,
+                "layer {il}: invalid DFlash-2 snapshot sizes K={} V={} (max {max_bytes})",
+                k_bytes.len(),
+                v_bytes.len()
+            );
+            if !k_bytes.is_empty() {
+                self.k_ctx[il].copy_from_host_at_on(0, k_bytes, self.stream.raw())?;
+                self.v_ctx[il].copy_from_host_at_on(0, v_bytes, self.stream.raw())?;
+            }
+        }
+        self.stream.sync().context("syncing DFlash-2 stream")?;
+        Ok(())
     }
 
     /// Zero the injected-context KV ring caches (call at the start of a new
@@ -1394,6 +1497,7 @@ impl DFlash2Drafter {
         let n_embd = cfg.n_embd;
         let kv_dim = cfg.kv_dim();
         let fc_in = cfg.fc_in_dim();
+        let ctx_capacity = self.ctx_capacity;
         let row_bytes = n_tokens
             .checked_mul(n_embd)
             .and_then(|v| v.checked_mul(2))
@@ -1413,14 +1517,13 @@ impl DFlash2Drafter {
                 "positions[{i}]={p} exceeds target max_ctx {}",
                 self.max_ctx
             );
-            // The context cache is a ring of `swa_window` slots; a single
+            // The context cache is a ring of `ctx_capacity` slots; a single
             // injection batch must not contain two tokens targeting the same
             // slot (caller should inject in position-ordered chunks).
             ensure!(
-                slots.insert((p as usize) % cfg.swa_window),
+                slots.insert((p as usize) % ctx_capacity),
                 "inject_target_features: positions collide in SWA ring slot (position {p}); \
-                 inject batches must span fewer than swa_window ({}) positions",
-                cfg.swa_window
+                 inject batches must span fewer than ctx_capacity ({ctx_capacity}) positions"
             );
         }
         self.ensure_inject_capacity(n_tokens)?;
@@ -1520,7 +1623,7 @@ impl DFlash2Drafter {
                     as_i32(n_tokens, "n_tokens")?,
                     as_i32(cfg.n_head_kv, "n_head_kv")?,
                     as_i32(cfg.head_dim, "head_dim")?,
-                    as_i32(cfg.swa_window, "swa_window")?,
+                    as_i32(ctx_capacity, "ctx_capacity")?,
                     cfg.rope_theta,
                     cfg.rms_norm_eps,
                     self.stream.raw(),
@@ -1674,6 +1777,7 @@ impl DFlash2Drafter {
         let eps = cfg.rms_norm_eps;
         let rope_theta = cfg.rope_theta;
         let swa_window = cfg.swa_window;
+        let ctx_capacity = self.ctx_capacity;
         let kernel = cfg.conv_kernel_size;
         let group = cfg.conv_group_size;
 
@@ -1814,7 +1918,7 @@ impl DFlash2Drafter {
                     self.d_positions.as_ptr() as *const i32,
                     as_i32(n_block, "n_block")?,
                     as_i32(swa_window, "swa_window")?,
-                    as_i32(swa_window, "ctx_capacity")?,
+                    as_i32(ctx_capacity, "ctx_capacity")?,
                     as_i32(n_head, "n_head")?,
                     as_i32(n_head_kv, "n_head_kv")?,
                     as_i32(head_dim, "head_dim")?,

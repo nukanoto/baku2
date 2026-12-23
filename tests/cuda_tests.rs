@@ -12,7 +12,8 @@ use baku2::cuda_ffi::{
 };
 use baku2::gguf::GgufFile;
 use baku2::model::{LayerWeights, MuseGlimmerModel};
-use baku2::types::{GgmlType, KvDtype, ModelConfig};
+use baku2::sampler::Sampler;
+use baku2::types::{GgmlType, KvDtype, ModelConfig, SamplingParams};
 use half::f16;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -2361,6 +2362,245 @@ fn test_verify_cuda_graph_matches_eager() {
     // p_min=0.0 always drafts; p_min=0.5 typically supplies variable/empty m.
     assert!(saw_multi_drafted, "expected at least one non-empty draft batch");
     let _ = saw_empty_drafts;
+}
+
+#[test]
+fn test_prefix_cache_matches_fresh_prefill() {
+    let _g = gpu_guard();
+    for with_drafter in [false, true] {
+        let (mut model, _cpu) = build_tiny_model(0xC0DE ^ with_drafter as u64, KvDtype::F16);
+        if with_drafter {
+            let gguf = build_tiny_drafter_gguf(0xCAFE);
+            model.load_dflash2(&gguf).unwrap();
+            assert!(model.has_dflash2());
+        }
+        let cfg = model.config().clone();
+        let seq1: Vec<u32> = (0..16)
+            .map(|i| ((i * 37 + 11) % cfg.n_vocab as usize) as u32)
+            .collect();
+
+        model.reset_cache().unwrap();
+        let (l1, common1) = model.prefill_with_prefix_cache(&seq1).unwrap();
+        assert_eq!(common1, 0);
+        assert_eq!(l1.len(), cfg.n_vocab);
+
+        // Multi-turn append: 16 cached + 8 new tokens.
+        let extra: Vec<u32> = (0..8)
+            .map(|i| ((i * 53 + 7) % cfg.n_vocab as usize) as u32)
+            .collect();
+        let mut seq2 = seq1.clone();
+        seq2.extend_from_slice(&extra);
+        let (l2, common2) = model.prefill_with_prefix_cache(&seq2).unwrap();
+        assert_eq!(common2, seq1.len());
+        model.reset_cache().unwrap();
+        let fresh2 = model.prefill(&seq2).unwrap();
+        assert_close(
+            &l2,
+            &fresh2,
+            1e-2,
+            1e-2,
+            &format!("prefix-cache append vs fresh (drafter={with_drafter})"),
+        );
+
+        // Small rollback: keep 12-token prefix of cached seq2, replace tail.
+        model.reset_cache().unwrap();
+        let _ = model.prefill_with_prefix_cache(&seq2).unwrap();
+        let tail: Vec<u32> = (0..10)
+            .map(|i| ((i * 71 + 3) % cfg.n_vocab as usize) as u32)
+            .collect();
+        let mut seq3 = seq2[..12].to_vec();
+        seq3.extend_from_slice(&tail);
+        let (l3, common3) = model.prefill_with_prefix_cache(&seq3).unwrap();
+        assert_eq!(common3, 12);
+        model.reset_cache().unwrap();
+        let fresh3 = model.prefill(&seq3).unwrap();
+        assert_close(
+            &l3,
+            &fresh3,
+            1e-2,
+            1e-2,
+            &format!("prefix-cache rollback vs fresh (drafter={with_drafter})"),
+        );
+
+        // Disjoint first token -> common=0 fallback to fresh prefill.
+        model.reset_cache().unwrap();
+        let _ = model.prefill_with_prefix_cache(&seq3).unwrap();
+        let mut seq4 = seq3.clone();
+        seq4[0] = (seq4[0] + 1) % cfg.n_vocab as u32;
+        let (l4, common4) = model.prefill_with_prefix_cache(&seq4).unwrap();
+        assert_eq!(common4, 0);
+        model.reset_cache().unwrap();
+        let fresh4 = model.prefill(&seq4).unwrap();
+        assert_close(
+            &l4,
+            &fresh4,
+            1e-4,
+            1e-4,
+            &format!("prefix-cache fallback vs fresh (drafter={with_drafter})"),
+        );
+    }
+}
+
+#[test]
+fn test_dflash2_speculative_sampled_e2e() {
+    let _g = gpu_guard();
+    let (mut model, _cpu) = build_tiny_model(0x5A11, KvDtype::F16);
+    let cfg = model.config().clone();
+    let gguf = build_tiny_drafter_gguf(0xD00D);
+    model.load_dflash2(&gguf).unwrap();
+
+    let n_prefill = 10usize;
+    let target_gen_len = 20usize;
+    let prompt: Vec<u32> = (0..n_prefill)
+        .map(|i| ((i * 41 + 5) % cfg.n_vocab as usize) as u32)
+        .collect();
+
+    // Greedy baseline via standard single-token decode.
+    model.reset_cache().unwrap();
+    let prefill_logits = model.prefill(&prompt).unwrap();
+    let first = greedy_argmax(&prefill_logits);
+    let mut baseline = vec![first];
+    while baseline.len() < target_gen_len {
+        let prev = *baseline.last().unwrap();
+        let pos = n_prefill + baseline.len() - 1;
+        baseline.push(model.decode_token_greedy(prev, pos).unwrap());
+    }
+
+    // Sampled path with temperature=0.0 must delegate to greedy and match
+    // the baseline bit-for-bit.
+    let mut greedy_sampler = Sampler::new(SamplingParams {
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        seed: 123,
+    });
+    model.reset_cache().unwrap();
+    let prefill_logits_g = model.prefill(&prompt).unwrap();
+    let first_g = greedy_argmax(&prefill_logits_g);
+    let mut seq = vec![first_g];
+    let mut anchor = first_g;
+    let mut pos0 = n_prefill;
+    while seq.len() < target_gen_len {
+        let step = model
+            .decode_speculative_step_sampled(anchor, pos0, 4, &mut greedy_sampler)
+            .unwrap();
+        assert!(!step.tokens.is_empty());
+        assert_eq!(step.tokens.len(), step.n_accepted + 1);
+        assert!(step.n_accepted <= step.n_drafted && step.n_drafted <= 4);
+        seq.extend_from_slice(&step.tokens);
+        anchor = *step.tokens.last().unwrap();
+        pos0 += step.n_accepted + 1;
+    }
+    assert_eq!(
+        &seq[..target_gen_len],
+        &baseline[..],
+        "decode_speculative_step_sampled(temp=0) must match greedy decode"
+    );
+
+    // Stochastic sampled speculative decoding (temp=0.8, top_p=0.95, top_k=16)
+    // across the SWA window boundary (swa_window=16).
+    let mut sampler = Sampler::new(SamplingParams {
+        temperature: 0.8,
+        top_p: 0.95,
+        top_k: 16,
+        seed: 42,
+    });
+    model.reset_cache().unwrap();
+    let logits = model.prefill(&prompt).unwrap();
+    let first_s = sampler.sample(&logits);
+    let mut generated = vec![first_s];
+    let mut anchor = first_s;
+    let mut pos0 = n_prefill;
+    while generated.len() < target_gen_len {
+        let step = model
+            .decode_speculative_step_sampled(anchor, pos0, 4, &mut sampler)
+            .unwrap();
+        assert!(!step.tokens.is_empty());
+        assert_eq!(step.tokens.len(), step.n_accepted + 1);
+        assert!(step.n_accepted <= step.n_drafted && step.n_drafted <= 4);
+        for &tok in &step.tokens {
+            assert!((tok as usize) < cfg.n_vocab);
+        }
+        generated.extend_from_slice(&step.tokens);
+        anchor = *step.tokens.last().unwrap();
+        pos0 += step.n_accepted + 1;
+    }
+    assert!(generated.len() >= target_gen_len);
+    assert!(pos0 > cfg.swa_window);
+}
+
+#[test]
+fn test_ram_kv_cache_multi_session_roundtrip() {
+    let _g = gpu_guard();
+    for with_drafter in [false, true] {
+        let (mut model, _cpu) = build_tiny_model(0x5E55 ^ with_drafter as u64, KvDtype::F16);
+        let cfg = model.config().clone();
+        if with_drafter {
+            let gguf = build_tiny_drafter_gguf(0x5E56);
+            model.load_dflash2(&gguf).unwrap();
+            assert!(model.has_dflash2());
+        }
+        model.reset_cache().unwrap();
+        model.set_ram_cache_limit_mb(64);
+        assert_eq!(model.ram_cache_stats(), (0, 0));
+
+        let seq_a1: Vec<u32> = (0..32)
+            .map(|i| ((i * 37 + 13) % cfg.n_vocab as usize) as u32)
+            .collect();
+        let seq_b1: Vec<u32> = (0..32)
+            .map(|i| ((i * 53 + 211) % cfg.n_vocab as usize) as u32)
+            .collect();
+        assert_ne!(seq_a1[0], seq_b1[0]);
+        let mut seq_a2 = seq_a1.clone();
+        seq_a2.extend((0..8).map(|i| ((i * 71 + 3) % cfg.n_vocab as usize) as u32));
+        let mut seq_b2 = seq_b1.clone();
+        seq_b2.extend((0..8).map(|i| ((i * 79 + 7) % cfg.n_vocab as usize) as u32));
+
+        // Session A turn 1 (nothing cached in RAM yet).
+        let (la1, common_a1) = model.prefill_with_prefix_cache(&seq_a1).unwrap();
+        assert_eq!(common_a1, 0);
+        assert_eq!(la1.len(), cfg.n_vocab);
+
+        // Session B turn 1 (disjoint -> saves Session A to host RAM).
+        let (lb1, common_b1) = model.prefill_with_prefix_cache(&seq_b1).unwrap();
+        assert_eq!(common_b1, 0);
+        assert_eq!(lb1.len(), cfg.n_vocab);
+        let (entries_after_b, bytes_after_b) = model.ram_cache_stats();
+        assert!(entries_after_b >= 1, "Session A must be saved to host RAM");
+        assert!(bytes_after_b > 0);
+
+        // Session A turn 2: restored from host RAM prefix (32 tokens).
+        let (la2, common_a2) = model.prefill_with_prefix_cache(&seq_a2).unwrap();
+        assert_eq!(
+            common_a2, 32,
+            "Session A turn 2 must restore 32 cached tokens from host RAM (drafter={with_drafter})"
+        );
+        model.reset_cache().unwrap();
+        let fresh_a2 = model.prefill(&seq_a2).unwrap();
+        assert_close(
+            &la2,
+            &fresh_a2,
+            1e-2,
+            1e-2,
+            &format!("RAM-cache restored Session A vs fresh (drafter={with_drafter})"),
+        );
+
+        // Session B turn 2: restored from host RAM prefix (32 tokens).
+        let (lb2, common_b2) = model.prefill_with_prefix_cache(&seq_b2).unwrap();
+        assert_eq!(
+            common_b2, 32,
+            "Session B turn 2 must restore 32 cached tokens from host RAM (drafter={with_drafter})"
+        );
+        model.reset_cache().unwrap();
+        let fresh_b2 = model.prefill(&seq_b2).unwrap();
+        assert_close(
+            &lb2,
+            &fresh_b2,
+            1e-2,
+            1e-2,
+            &format!("RAM-cache restored Session B vs fresh (drafter={with_drafter})"),
+        );
+    }
 }
 
 #[test]
