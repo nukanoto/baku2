@@ -5940,6 +5940,7 @@ impl Hy41Model {
                     selected_pools: &selected,
                     kpool,
                     n_sel_pools,
+                    rope_delta: self.rope_delta,
                 };
                 dfly.draft_tokens_with_confs(
                     seed_token,
@@ -6013,6 +6014,14 @@ impl Hy41Model {
         for c in self.indexer_caches.iter_mut().flatten() {
             c.pool_built_count = c.pool_built_count.min(built);
         }
+        if !self.pool_mrope_pos.is_empty() {
+            let valid_pools = if new_pos == 0 {
+                0
+            } else {
+                (new_pos - 1) / kpool + 1
+            };
+            self.pool_mrope_pos.truncate(valid_pools);
+        }
 
         // 4. Export target state for row `accepted` (last committed token).
         {
@@ -6070,13 +6079,6 @@ impl Hy41Model {
             self.cached_tokens.clear();
         }
         let prev = PrevTokens::from_cached(&self.cached_tokens, self.cfg.engram_ngram_size);
-
-        // Multimodal turns (rope_delta != 0) use shifted M-RoPE decode
-        // positions that DFly2.1's 1D-RoPE drafter does not model; fall back
-        // to exact M=1 target decoding for these turns.
-        if self.rope_delta != 0 {
-            return self.fallback_greedy_spec_step(seed_token, pos0, prev.as_slice());
-        }
 
         let (drafts, used_lookup) =
             self.propose_spec_drafts(seed_token, pos0, draft_n, conf_thresh)?;
@@ -6159,28 +6161,6 @@ impl Hy41Model {
             self.cached_tokens.clear();
         }
         let prev = PrevTokens::from_cached(&self.cached_tokens, self.cfg.engram_ngram_size);
-
-        // Multimodal turns (rope_delta != 0) use shifted M-RoPE decode
-        // positions; fall back to exact M=1 target decoding.
-        if self.rope_delta != 0 {
-            let graphs_before = self.cuda_graph_captured_count();
-            let t_fb = std::time::Instant::now();
-            self.forward_chunk(&[seed_token], pos0, prev.as_slice(), LogitsMode::LastOnly)
-                .with_context(|| format!("sampled M-RoPE fallback at position {pos0}"))?;
-            let logits = self.read_logits()?;
-            let bonus = sampler.sample(&logits);
-            self.cached_tokens.push(seed_token);
-            self.current_pos = pos0 + 1;
-            let verify_ms = t_fb.elapsed().as_secs_f64() * 1000.0;
-            self.update_verify_ema(1, verify_ms, graphs_before);
-            self.note_decode_step(1);
-            self.maybe_adaptive_promote_and_decay()?;
-            return Ok(Hy41SpecStepResult {
-                tokens: vec![bonus],
-                n_drafted: 0,
-                n_accepted: 0,
-            });
-        }
 
         let (drafts, used_lookup) =
             self.propose_spec_drafts(seed_token, pos0, draft_n, conf_thresh)?;

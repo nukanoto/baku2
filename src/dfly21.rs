@@ -946,6 +946,10 @@ pub struct DflyTargetCtx<'a> {
     pub selected_pools: &'a [Option<&'a DeviceBuf>],
     pub kpool: usize,
     pub n_sel_pools: usize,
+    /// Shift between sequential KV cache index (`anchor_pos`) and scalar RoPE
+    /// position (`rope_pos = anchor_pos - rope_delta`). Zero for text-only
+    /// turns; positive after multimodal image prefill under M-RoPE.
+    pub rope_delta: i32,
 }
 
 fn alloc_dev(bytes: usize, what: &str) -> Result<DeviceBuf> {
@@ -1182,6 +1186,7 @@ pub struct DFly21Drafter {
     seed_token_host: PinnedHostBuf,
     step_token_host: PinnedHostBuf,
     positions_host: PinnedHostBuf,
+    anchor_pos_host: PinnedHostBuf,
     /// Single 8-byte contiguous host result slot: `[0..4)` = argmax token id
     /// (i32), `[4..8)` = confidence probability (f32). One D2H per draft slot.
     lc_result_host: PinnedHostBuf,
@@ -1196,6 +1201,7 @@ pub struct DFly21Drafter {
 
     // runtime device buffers
     positions_dev: DeviceBuf,
+    anchor_pos_dev: DeviceBuf,
     token_id_dev: DeviceBuf,
     seed_emb_f16: DeviceBuf,
     prev_emb_f16: DeviceBuf,
@@ -1568,12 +1574,14 @@ impl DFly21Drafter {
             seed_token_host: PinnedHostBuf::new(4)?,
             step_token_host: PinnedHostBuf::new(4)?,
             positions_host: PinnedHostBuf::new(rows * 4)?,
+            anchor_pos_host: PinnedHostBuf::new(4)?,
             lc_result_host: PinnedHostBuf::new(8)?,
             emb_stage_host: PinnedHostBuf::new(n_embd * 2)?,
             use_cuda_graph: true,
             cuda_graphs: HashMap::new(),
             lc_graphs: (0..rows).map(|_| None).collect(),
             positions_dev: alloc(rows * 4, "positions")?,
+            anchor_pos_dev: alloc(4, "anchor_pos")?,
             token_id_dev: alloc(4, "token_id")?,
             seed_emb_f16: alloc(n_embd * 2, "seed_emb")?,
             prev_emb_f16: alloc(n_embd * 2, "prev_emb")?,
@@ -1845,7 +1853,7 @@ impl DFly21Drafter {
                 &self.draft_kv_f16,
                 Some(&layer.attn_sinks),
                 selection,
-                &self.positions_dev,
+                &self.anchor_pos_dev,
                 &mut self.attn_latent_f16,
                 rows,
                 n_head,
@@ -2248,15 +2256,22 @@ impl DFly21Drafter {
         )
         .context("DFly2.1 seed embedding lookup")?;
 
-        // 2. Positions [anchor_pos .. anchor_pos + rows).
+        // 2. RoPE positions [(anchor_pos - rope_delta) .. + rows) and target
+        //    KV cache anchor [anchor_pos]. For pure text (rope_delta == 0)
+        //    they are identical; after multimodal M-RoPE prefill they split
+        //    cleanly while keeping CUDA Graph capture/replay intact.
         {
+            let rope_start = (anchor_pos as i32) - ctx.rope_delta;
             let h = self.positions_host.as_i32_mut_slice();
             for i in 0..rows {
-                h[i] = (anchor_pos + i) as i32;
+                h[i] = rope_start + (i as i32);
             }
+            self.anchor_pos_host.as_i32_mut_slice()[0] = anchor_pos as i32;
         }
         self.positions_host
             .copy_to_device_range_on(&mut self.positions_dev, 0, 0, rows * 4, stream)?;
+        self.anchor_pos_host
+            .copy_to_device_range_on(&mut self.anchor_pos_dev, 0, 0, 4, stream)?;
 
         // prev_emb starts as seed embedding.
         copy_d2d(
