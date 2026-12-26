@@ -18,6 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -640,6 +641,15 @@ fn new_response_id() -> String {
     format!("resp_baku2_{t:x}_{n}")
 }
 
+fn new_anthropic_message_id() -> String {
+    let n = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("msg_baku2_{t:x}_{n}")
+}
+
 fn earliest_stop(text: &str, stops: &[String]) -> Option<usize> {
     stops
         .iter()
@@ -1140,7 +1150,39 @@ fn push_responses_item(
                         .or_else(|| obj.get("id").and_then(Value::as_str))
                         .map(str::to_string)
                         .filter(|s| !s.is_empty());
-                    let output = responses_content_text(obj.get("output"));
+                    let output = responses_content_text_and_images(obj.get("output"), images)?;
+                    let name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    msgs.push(ChatMessageInput {
+                        role: "tool".to_string(),
+                        content: Some(output),
+                        reasoning_content: None,
+                        name,
+                        tool_call_id: call_id,
+                        tool_calls: Vec::new(),
+                    });
+                }
+                "computer_call_output" | "local_shell_call_output" | "custom_tool_call_output" => {
+                    let call_id = obj
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| obj.get("id").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .filter(|s| !s.is_empty());
+                    let output = match obj.get("output") {
+                        Some(Value::Object(out_obj)) if out_obj.contains_key("image_url") => {
+                            let bytes = parse_image_url_value(
+                                out_obj.get("image_url").expect("image_url present"),
+                            )?;
+                            let idx = images.len();
+                            images.push(bytes);
+                            hy41_image_placeholder(idx)
+                        }
+                        other => responses_content_text_and_images(other, images)?,
+                    };
                     let name = obj
                         .get("name")
                         .and_then(Value::as_str)
@@ -1237,6 +1279,508 @@ fn parse_responses_text_schema(text: Option<&Value>) -> Option<Value> {
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Native Anthropic Messages API (`POST /v1/messages`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct AnthropicMessagesRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    stop_sequences: Option<Vec<String>>,
+    #[serde(default)]
+    system: Option<Value>,
+    #[serde(default)]
+    messages: Vec<AnthropicMessage>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    thinking: Option<Value>,
+    #[serde(default)]
+    output_config: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicMessage {
+    role: String,
+    #[serde(default)]
+    content: Value,
+}
+
+#[derive(Debug)]
+struct AnthropicError {
+    status: StatusCode,
+    message: String,
+}
+
+impl AnthropicError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<ApiError> for AnthropicError {
+    fn from(e: ApiError) -> Self {
+        Self {
+            status: e.status,
+            message: e.message,
+        }
+    }
+}
+
+impl IntoResponse for AnthropicError {
+    fn into_response(self) -> Response {
+        let ty = if self.status.is_client_error() {
+            "invalid_request_error"
+        } else {
+            "api_error"
+        };
+        let body = Json(json!({
+            "type": "error",
+            "error": {
+                "type": ty,
+                "message": self.message,
+            }
+        }));
+        (self.status, body).into_response()
+    }
+}
+
+fn anthropic_system_text(system: Option<&Value>) -> String {
+    match system {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| {
+                let obj = b.as_object()?;
+                let ty = obj.get("type").and_then(Value::as_str).unwrap_or("text");
+                if ty != "text" {
+                    return None;
+                }
+                obj.get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn anthropic_tool_definitions(tools: Option<&Vec<Value>>) -> Vec<ToolDefinition> {
+    let Some(tools) = tools else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for raw in tools {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let parameters = obj
+            .get("input_schema")
+            .cloned()
+            .or_else(|| obj.get("parameters").cloned())
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        out.push(ToolDefinition {
+            name: name.to_string(),
+            description,
+            parameters,
+        });
+    }
+    out
+}
+
+/// Append a single Anthropic content block (`text`, `image`, `image_url`) to
+/// `out`, inserting [`hy41_image_placeholder`] with the image's global index.
+/// Returns whether the block contributed any content.
+fn anthropic_block_into_text_and_images(
+    block: &Value,
+    images: &mut Vec<Vec<u8>>,
+    out: &mut String,
+    last_was_text: &mut bool,
+) -> Result<bool, String> {
+    if let Some(img_res) = image_from_responses_part(block) {
+        let bytes = img_res?;
+        let idx = images.len();
+        images.push(bytes);
+        out.push_str(&hy41_image_placeholder(idx));
+        *last_was_text = false;
+        return Ok(true);
+    }
+    let ty = block
+        .as_object()
+        .and_then(|o| o.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if matches!(ty, "" | "text" | "input_text" | "output_text") {
+        let text = block
+            .as_object()
+            .and_then(|o| o.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !text.is_empty() {
+            if *last_was_text && !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(text);
+            *last_was_text = true;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Extract text + inline images from an Anthropic `tool_result.content` value
+/// (string or array of text/image blocks), preserving images inline with
+/// global placeholder indices.
+fn anthropic_tool_result_content(
+    content: Option<&Value>,
+    images: &mut Vec<Vec<u8>>,
+) -> Result<String, String> {
+    match content {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Array(blocks)) => {
+            let mut out = String::new();
+            let mut last_was_text = false;
+            for block in blocks {
+                anthropic_block_into_text_and_images(block, images, &mut out, &mut last_was_text)?;
+            }
+            Ok(out)
+        }
+        Some(other) => Ok(responses_content_text(Some(other))),
+    }
+}
+
+/// Resolve the reasoning effort from Anthropic `thinking` / `output_config`.
+/// Returns `None` when the server default should be used.
+fn anthropic_reasoning_effort(
+    thinking: Option<&Value>,
+    output_config: Option<&Value>,
+) -> Option<String> {
+    let thinking_type = thinking
+        .and_then(|v| v.get("type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if thinking_type.eq_ignore_ascii_case("disabled") {
+        return Some("none".to_string());
+    }
+    if let Some(effort) = output_config
+        .and_then(|v| v.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(effort.to_string());
+    }
+    if thinking_type.eq_ignore_ascii_case("enabled")
+        || thinking_type.eq_ignore_ascii_case("adaptive")
+    {
+        return Some("high".to_string());
+    }
+    None
+}
+
+fn anthropic_messages_to_inputs(
+    system: Option<&Value>,
+    messages: &[AnthropicMessage],
+) -> Result<(Vec<ChatMessageInput>, Vec<Vec<u8>>), String> {
+    let mut msgs = Vec::new();
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    let sys_text = anthropic_system_text(system);
+    if !sys_text.is_empty() {
+        msgs.push(ChatMessageInput {
+            role: "system".to_string(),
+            content: Some(sys_text),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        });
+    }
+    for msg in messages {
+        match &msg.content {
+            Value::String(s) => {
+                msgs.push(ChatMessageInput {
+                    role: msg.role.clone(),
+                    content: Some(s.clone()),
+                    reasoning_content: None,
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                });
+            }
+            Value::Array(blocks) => {
+                if msg.role == "assistant" {
+                    let mut thinking_parts: Vec<String> = Vec::new();
+                    let mut text_parts: Vec<String> = Vec::new();
+                    let mut tool_calls: Vec<ToolCallInput> = Vec::new();
+                    for block in blocks {
+                        let Some(obj) = block.as_object() else {
+                            continue;
+                        };
+                        match obj.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "thinking" => {
+                                if let Some(t) =
+                                    obj.get("thinking").and_then(Value::as_str).filter(|s| !s.is_empty())
+                                {
+                                    thinking_parts.push(t.to_string());
+                                }
+                            }
+                            "text" => {
+                                if let Some(t) =
+                                    obj.get("text").and_then(Value::as_str).filter(|s| !s.is_empty())
+                                {
+                                    text_parts.push(t.to_string());
+                                }
+                            }
+                            "tool_use" => {
+                                let id = obj
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string);
+                                let name = obj
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let arguments = parse_tool_arguments(
+                                    obj.get("input").cloned().or_else(|| Some(json!({}))),
+                                );
+                                tool_calls.push(ToolCallInput {
+                                    id,
+                                    name,
+                                    arguments,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    let reasoning_content = if thinking_parts.is_empty() {
+                        None
+                    } else {
+                        Some(thinking_parts.join("\n"))
+                    };
+                    let content = if text_parts.is_empty() {
+                        None
+                    } else {
+                        Some(text_parts.join("\n"))
+                    };
+                    msgs.push(ChatMessageInput {
+                        role: "assistant".to_string(),
+                        content,
+                        reasoning_content,
+                        name: None,
+                        tool_call_id: None,
+                        tool_calls,
+                    });
+                } else {
+                    let role = if msg.role.is_empty() {
+                        "user".to_string()
+                    } else {
+                        msg.role.clone()
+                    };
+                    let mut pending = String::new();
+                    let mut pending_any = false;
+                    let mut last_was_text = false;
+                    for block in blocks {
+                        let is_tool_result = block
+                            .as_object()
+                            .and_then(|o| o.get("type"))
+                            .and_then(Value::as_str)
+                            == Some("tool_result");
+                        if is_tool_result {
+                            if pending_any {
+                                msgs.push(ChatMessageInput {
+                                    role: role.clone(),
+                                    content: Some(std::mem::take(&mut pending)),
+                                    reasoning_content: None,
+                                    name: None,
+                                    tool_call_id: None,
+                                    tool_calls: Vec::new(),
+                                });
+                                pending_any = false;
+                                last_was_text = false;
+                            }
+                            let tool_use_id = block
+                                .as_object()
+                                .and_then(|o| o.get("tool_use_id"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                            let tool_content = anthropic_tool_result_content(
+                                block.as_object().and_then(|o| o.get("content")),
+                                &mut images,
+                            )?;
+                            msgs.push(ChatMessageInput {
+                                role: "tool".to_string(),
+                                content: Some(tool_content),
+                                reasoning_content: None,
+                                name: None,
+                                tool_call_id: tool_use_id,
+                                tool_calls: Vec::new(),
+                            });
+                        } else if anthropic_block_into_text_and_images(
+                            block,
+                            &mut images,
+                            &mut pending,
+                            &mut last_was_text,
+                        )? {
+                            pending_any = true;
+                        }
+                    }
+                    if pending_any {
+                        msgs.push(ChatMessageInput {
+                            role,
+                            content: Some(pending),
+                            reasoning_content: None,
+                            name: None,
+                            tool_call_id: None,
+                            tool_calls: Vec::new(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((msgs, images))
+}
+
+fn anthropic_content_blocks(result: &GenResult) -> Vec<Value> {
+    let mut content = Vec::new();
+    if !result.reasoning.is_empty() {
+        content.push(json!({
+            "type": "thinking",
+            "thinking": result.reasoning,
+            "signature": "baku2_sig",
+        }));
+    }
+    if !result.content.is_empty() || result.tool_calls.is_empty() {
+        content.push(json!({
+            "type": "text",
+            "text": result.content,
+        }));
+    }
+    for tc in &result.tool_calls {
+        let input = if tc.arguments.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str::<Value>(&tc.arguments) {
+                Ok(v @ Value::Object(_)) => v,
+                _ => json!({}),
+            }
+        };
+        content.push(json!({
+            "type": "tool_use",
+            "id": tc.id,
+            "name": tc.name,
+            "input": input,
+        }));
+    }
+    content
+}
+
+fn anthropic_stop_reason(result: &GenResult) -> &'static str {
+    if !result.tool_calls.is_empty() {
+        "tool_use"
+    } else if result.finish_reason == "length" {
+        "max_tokens"
+    } else {
+        "end_turn"
+    }
+}
+
+fn build_anthropic_message(id: &str, model_name: &str, result: &GenResult) -> Value {
+    json!({
+        "id": id,
+        "type": "message",
+        "role": "assistant",
+        "model": model_name,
+        "content": anthropic_content_blocks(result),
+        "stop_reason": anthropic_stop_reason(result),
+        "stop_sequence": null,
+        "usage": {
+            "input_tokens": result.prompt_tokens,
+            "output_tokens": result.completion_tokens,
+        },
+    })
+}
+
+fn resolve_anthropic_effort(
+    thinking: Option<&Value>,
+    output_config: Option<&Value>,
+    default_effort: &str,
+) -> Result<String, AnthropicError> {
+    match anthropic_reasoning_effort(thinking, output_config) {
+        Some(raw) => {
+            let mapped = if raw.eq_ignore_ascii_case("max") {
+                "xhigh".to_string()
+            } else {
+                raw
+            };
+            normalize_reasoning_effort(&mapped).ok_or_else(|| {
+                AnthropicError::bad_request(format!(
+                    "invalid output_config.effort '{mapped}' (expected none|low|medium|high|xhigh|max)"
+                ))
+            })
+        }
+        None => Ok(default_effort.to_string()),
+    }
+}
+
+fn sse_response(rx: mpsc::UnboundedReceiver<String>) -> Response {
+    let stream = UnboundedReceiverStream::new(rx)
+        .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)));
+    let body = Body::from_stream(stream);
+    let mut response = Response::new(body);
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+    response
 }
 
 fn responses_usage_json(
@@ -1385,6 +1929,18 @@ struct OpenMessageItem {
 enum StreamMode {
     ChatCompletions,
     Responses(Arc<StdMutex<ResponsesStreamState>>),
+    AnthropicMessages(Arc<StdMutex<AnthropicStreamState>>),
+}
+
+#[derive(Default)]
+struct AnthropicStreamState {
+    next_block_index: usize,
+    open_block: Option<AnthropicOpenBlock>,
+}
+
+enum AnthropicOpenBlock {
+    Thinking { index: usize },
+    Text { index: usize },
 }
 
 #[derive(Clone)]
@@ -1394,6 +1950,7 @@ struct StreamCtx {
     model_name: String,
     created: u64,
     include_usage: bool,
+    prompt_tokens: usize,
     mode: StreamMode,
 }
 
@@ -1416,11 +1973,62 @@ impl StreamCtx {
         ))
     }
 
+    fn send_anthropic_event(&self, event: &str, payload: Value) -> bool {
+        self.send_raw(format!("event: {event}\n{}", sse_data(&payload)))
+    }
+
+    fn close_anthropic_block(&self, st: &mut AnthropicStreamState) -> bool {
+        let Some(block) = st.open_block.take() else {
+            return true;
+        };
+        match block {
+            AnthropicOpenBlock::Thinking { index } => {
+                if !self.send_anthropic_event(
+                    "content_block_delta",
+                    json!({
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "signature_delta", "signature": "baku2_sig"},
+                    }),
+                ) {
+                    return false;
+                }
+                self.send_anthropic_event(
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": index}),
+                )
+            }
+            AnthropicOpenBlock::Text { index } => self.send_anthropic_event(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": index}),
+            ),
+        }
+    }
+
     fn send_start(&self) -> bool {
         match &self.mode {
             StreamMode::ChatCompletions => {
                 self.send_chat_delta(json!({"role": "assistant"}), None)
             }
+            StreamMode::AnthropicMessages(_) => self.send_anthropic_event(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": self.id,
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [],
+                        "model": self.model_name,
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": {
+                            "input_tokens": self.prompt_tokens,
+                            "output_tokens": 0,
+                        },
+                    },
+                }),
+            ),
             StreamMode::Responses(state) => {
                 let mut st = state.lock().unwrap();
                 let created = build_responses_progress_object(
@@ -1469,6 +2077,39 @@ impl StreamCtx {
         match &self.mode {
             StreamMode::ChatCompletions => {
                 self.send_chat_delta(json!({"reasoning_content": delta}), None)
+            }
+            StreamMode::AnthropicMessages(state) => {
+                let mut st = state.lock().unwrap();
+                let index = match st.open_block {
+                    Some(AnthropicOpenBlock::Thinking { index }) => index,
+                    _ => {
+                        if !self.close_anthropic_block(&mut st) {
+                            return false;
+                        }
+                        let index = st.next_block_index;
+                        st.next_block_index += 1;
+                        st.open_block = Some(AnthropicOpenBlock::Thinking { index });
+                        if !self.send_anthropic_event(
+                            "content_block_start",
+                            json!({
+                                "type": "content_block_start",
+                                "index": index,
+                                "content_block": {"type": "thinking", "thinking": ""},
+                            }),
+                        ) {
+                            return false;
+                        }
+                        index
+                    }
+                };
+                self.send_anthropic_event(
+                    "content_block_delta",
+                    json!({
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "thinking_delta", "thinking": delta},
+                    }),
+                )
             }
             StreamMode::Responses(state) => {
                 let mut st = state.lock().unwrap();
@@ -1571,6 +2212,39 @@ impl StreamCtx {
             StreamMode::ChatCompletions => {
                 self.send_chat_delta(json!({"content": delta}), None)
             }
+            StreamMode::AnthropicMessages(state) => {
+                let mut st = state.lock().unwrap();
+                let index = match st.open_block {
+                    Some(AnthropicOpenBlock::Text { index }) => index,
+                    _ => {
+                        if !self.close_anthropic_block(&mut st) {
+                            return false;
+                        }
+                        let index = st.next_block_index;
+                        st.next_block_index += 1;
+                        st.open_block = Some(AnthropicOpenBlock::Text { index });
+                        if !self.send_anthropic_event(
+                            "content_block_start",
+                            json!({
+                                "type": "content_block_start",
+                                "index": index,
+                                "content_block": {"type": "text", "text": ""},
+                            }),
+                        ) {
+                            return false;
+                        }
+                        index
+                    }
+                };
+                self.send_anthropic_event(
+                    "content_block_delta",
+                    json!({
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "text_delta", "text": delta},
+                    }),
+                )
+            }
             StreamMode::Responses(state) => {
                 let mut st = state.lock().unwrap();
                 if st.message.is_none() {
@@ -1602,6 +2276,46 @@ impl StreamCtx {
 
     fn send_tool_call(&self, idx: usize, tc: &ParsedToolCall) -> bool {
         match &self.mode {
+            StreamMode::AnthropicMessages(state) => {
+                let mut st = state.lock().unwrap();
+                if !self.close_anthropic_block(&mut st) {
+                    return false;
+                }
+                let index = st.next_block_index;
+                st.next_block_index += 1;
+                if !self.send_anthropic_event(
+                    "content_block_start",
+                    json!({
+                        "type": "content_block_start",
+                        "index": index,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": {},
+                        },
+                    }),
+                ) {
+                    return false;
+                }
+                if !self.send_anthropic_event(
+                    "content_block_delta",
+                    json!({
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": tc.arguments,
+                        },
+                    }),
+                ) {
+                    return false;
+                }
+                self.send_anthropic_event(
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": index}),
+                )
+            }
             StreamMode::ChatCompletions => self.send_chat_delta(
                 json!({
                     "tool_calls": [{
@@ -1754,6 +2468,29 @@ impl StreamCtx {
 
     fn send_finish(&self, result: &GenResult) -> bool {
         match &self.mode {
+            StreamMode::AnthropicMessages(state) => {
+                let mut st = state.lock().unwrap();
+                if !self.close_anthropic_block(&mut st) {
+                    return false;
+                }
+                let stop_reason = anthropic_stop_reason(result);
+                if !self.send_anthropic_event(
+                    "message_delta",
+                    json!({
+                        "type": "message_delta",
+                        "delta": {
+                            "stop_reason": stop_reason,
+                            "stop_sequence": null,
+                        },
+                        "usage": {
+                            "output_tokens": result.completion_tokens,
+                        },
+                    }),
+                ) {
+                    return false;
+                }
+                self.send_anthropic_event("message_stop", json!({"type": "message_stop"}))
+            }
             StreamMode::ChatCompletions => {
                 if !self.send_chat_delta(json!({}), Some(result.finish_reason)) {
                     return false;
@@ -1804,6 +2541,15 @@ impl StreamCtx {
 
     fn send_error(&self, message: &str) {
         match &self.mode {
+            StreamMode::AnthropicMessages(_) => {
+                let _ = self.send_anthropic_event(
+                    "error",
+                    json!({
+                        "type": "error",
+                        "error": {"type": "api_error", "message": message},
+                    }),
+                );
+            }
             StreamMode::ChatCompletions => {
                 let event = sse_data(&json!({
                     "error": {"message": message, "type": "server_error"}
@@ -2954,6 +3700,7 @@ async fn chat_completions(
             model_name: model_name.clone(),
             created,
             include_usage,
+            prompt_tokens: prompt_tokens.len(),
             mode: StreamMode::ChatCompletions,
         };
         let job = IncomingJob {
@@ -3155,6 +3902,7 @@ async fn responses_handler(
             model_name: model_name.clone(),
             created,
             include_usage: false,
+            prompt_tokens: prompt_tokens.len(),
             mode: StreamMode::Responses(Arc::new(StdMutex::new(
                 ResponsesStreamState::default(),
             ))),
@@ -3204,6 +3952,135 @@ async fn responses_handler(
             .map_err(|_| ApiError::internal("scheduler dropped request"))?
             .map_err(|e| ApiError::internal(format!("{e:#}")))?;
         let body = build_responses_object(&id, created, &model_name, &outcome.result);
+        Ok(Json(body).into_response())
+    }
+}
+
+async fn anthropic_messages(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<AnthropicMessagesRequest>, JsonRejection>,
+) -> Result<Response, AnthropicError> {
+    let Json(req) = body.map_err(|e| {
+        AnthropicError::bad_request(format!("invalid request body: {}", e.body_text()))
+    })?;
+    if state.max_ctx == 0 {
+        return Err(AnthropicError::internal("server max_ctx is zero"));
+    }
+    let AnthropicMessagesRequest {
+        model,
+        max_tokens,
+        stream,
+        temperature,
+        top_p,
+        top_k,
+        stop_sequences,
+        system,
+        messages,
+        tools,
+        thinking,
+        output_config,
+    } = req;
+    if messages.is_empty() {
+        return Err(AnthropicError::bad_request("messages must not be empty"));
+    }
+    let (chat_msgs, raw_images) = anthropic_messages_to_inputs(system.as_ref(), &messages)
+        .map_err(AnthropicError::bad_request)?;
+    if !raw_images.is_empty() {
+        return Err(AnthropicError::bad_request(VISION_NOT_LOADED_ERROR));
+    }
+    let tool_defs = anthropic_tool_definitions(tools.as_ref());
+    let effort = resolve_anthropic_effort(
+        thinking.as_ref(),
+        output_config.as_ref(),
+        &state.default_reasoning_effort,
+    )?;
+    let prompt_opts = PromptOptions {
+        reasoning_effort: Some(effort.clone()),
+        response_format_schema: None,
+        add_generation_prompt: true,
+        current_date: None,
+    };
+    let bos = bos_token_string(&state.tokenizer);
+    let prompt = render_muse_glimmer_prompt(&bos, &chat_msgs, &tool_defs, &prompt_opts);
+    let prompt_tokens = state.tokenizer.encode(&prompt, false);
+    if prompt_tokens.is_empty() {
+        return Err(AnthropicError::bad_request("encoded prompt is empty"));
+    }
+    if prompt_tokens.len() >= state.max_ctx {
+        return Err(AnthropicError::bad_request(format!(
+            "prompt ({} tokens) exceeds maximum context length {}",
+            prompt_tokens.len(),
+            state.max_ctx
+        )));
+    }
+
+    let available = state.max_ctx - prompt_tokens.len();
+    let requested_max = max_tokens.unwrap_or(state.default_max_tokens);
+    let max_tokens = requested_max.clamp(1, available);
+    let default_seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(42);
+    let params = SamplingParams {
+        temperature: temperature.unwrap_or(state.default_temperature),
+        top_p: top_p.unwrap_or(0.95),
+        top_k: top_k.unwrap_or(64),
+        seed: default_seed,
+    };
+    let model_name = model.unwrap_or_else(|| state.alias.clone());
+    let id = new_anthropic_message_id();
+    let gen_opts = GenOptions {
+        max_tokens,
+        params,
+        stops: stop_sequences.unwrap_or_default(),
+        tool_defs,
+        extract_reasoning: true,
+        prefilled_to_user: effort == "none",
+    };
+
+    if stream.unwrap_or(false) {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let stream_ctx = StreamCtx {
+            tx,
+            id: id.clone(),
+            model_name: model_name.clone(),
+            created: unix_secs(),
+            include_usage: false,
+            prompt_tokens: prompt_tokens.len(),
+            mode: StreamMode::AnthropicMessages(Arc::new(StdMutex::new(
+                AnthropicStreamState::default(),
+            ))),
+        };
+        let job = IncomingJob {
+            prompt_tokens,
+            opts: gen_opts,
+            stream: Some(stream_ctx),
+            done_tx: None,
+            stream_started: false,
+        };
+        state
+            .job_tx
+            .send(job)
+            .map_err(|_| AnthropicError::internal("scheduler thread is not running"))?;
+        Ok(sse_response(rx))
+    } else {
+        let (done_tx, done_rx) = oneshot::channel();
+        let job = IncomingJob {
+            prompt_tokens,
+            opts: gen_opts,
+            stream: None,
+            done_tx: Some(done_tx),
+            stream_started: false,
+        };
+        state
+            .job_tx
+            .send(job)
+            .map_err(|_| AnthropicError::internal("scheduler thread is not running"))?;
+        let outcome = done_rx
+            .await
+            .map_err(|_| AnthropicError::internal("scheduler dropped request"))?
+            .map_err(|e| AnthropicError::internal(format!("{e:#}")))?;
+        let body = build_anthropic_message(&id, &model_name, &outcome.result);
         Ok(Json(body).into_response())
     }
 }
@@ -3776,6 +4653,7 @@ async fn hy41_chat_completions(
             model_name: model_name.clone(),
             created,
             include_usage,
+            prompt_tokens: prompt_tokens.len(),
             mode: StreamMode::ChatCompletions,
         };
         let state_clone = Arc::clone(&state);
@@ -3950,6 +4828,7 @@ async fn hy41_responses_handler(
             model_name: model_name.clone(),
             created,
             include_usage: false,
+            prompt_tokens: prompt_tokens.len(),
             mode: StreamMode::Responses(Arc::new(StdMutex::new(
                 ResponsesStreamState::default(),
             ))),
@@ -4003,12 +4882,124 @@ async fn hy41_responses_handler(
     }
 }
 
+async fn hy41_anthropic_messages(
+    State(state): State<Arc<Hy41AppState>>,
+    body: Result<Json<AnthropicMessagesRequest>, JsonRejection>,
+) -> Result<Response, AnthropicError> {
+    let Json(req) = body.map_err(|e| {
+        AnthropicError::bad_request(format!("invalid request body: {}", e.body_text()))
+    })?;
+    if state.max_ctx == 0 {
+        return Err(AnthropicError::internal("server max_ctx is zero"));
+    }
+    let AnthropicMessagesRequest {
+        model,
+        max_tokens,
+        stream,
+        temperature,
+        top_p,
+        top_k,
+        stop_sequences,
+        system,
+        messages,
+        tools,
+        thinking,
+        output_config,
+    } = req;
+    if messages.is_empty() {
+        return Err(AnthropicError::bad_request("messages must not be empty"));
+    }
+    let (chat_msgs, raw_images) = anthropic_messages_to_inputs(system.as_ref(), &messages)
+        .map_err(AnthropicError::bad_request)?;
+    let tool_defs = anthropic_tool_definitions(tools.as_ref());
+    let effort = resolve_anthropic_effort(
+        thinking.as_ref(),
+        output_config.as_ref(),
+        &state.default_reasoning_effort,
+    )?;
+    let prompt = hy41_prompt_for_chat(&chat_msgs, &tool_defs, &effort);
+    let (prompt_tokens, mm_prompt) = prepare_hy41_prompt_tokens(&state, &prompt, raw_images)
+        .await
+        .map_err(AnthropicError::from)?;
+    let mm_prompt = mm_prompt.map(Arc::new);
+    let available = state.max_ctx - prompt_tokens.len();
+    let requested_max = max_tokens.unwrap_or(state.default_max_tokens);
+    let max_tokens = requested_max.clamp(1, available);
+    let default_seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(42);
+    let params = SamplingParams {
+        temperature: temperature.unwrap_or(state.default_temperature),
+        top_p: top_p.unwrap_or(0.95),
+        top_k: top_k.unwrap_or(64),
+        seed: default_seed,
+    };
+    let model_name = model.unwrap_or_else(|| state.alias.clone());
+    let id = new_anthropic_message_id();
+    let gen_opts = Hy41GenOptions {
+        max_tokens,
+        params,
+        stops: stop_sequences.unwrap_or_default(),
+        tool_defs,
+        reasoning_effort: effort,
+    };
+
+    if stream.unwrap_or(false) {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let stream_ctx = StreamCtx {
+            tx,
+            id: id.clone(),
+            model_name: model_name.clone(),
+            created: unix_secs(),
+            include_usage: false,
+            prompt_tokens: prompt_tokens.len(),
+            mode: StreamMode::AnthropicMessages(Arc::new(StdMutex::new(
+                AnthropicStreamState::default(),
+            ))),
+        };
+        let state_clone = Arc::clone(&state);
+        let opts_clone = gen_opts.clone();
+        let prompt_clone = prompt_tokens.clone();
+        let mm_clone = mm_prompt.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = run_hy41_generation(
+                &state_clone,
+                &prompt_clone,
+                mm_clone.as_deref(),
+                &opts_clone,
+                Some(stream_ctx),
+            ) {
+                tracing::error!("Hy4.1-flash streaming anthropic messages request failed: {e:#}");
+            }
+        });
+        Ok(sse_response(rx))
+    } else {
+        let state_clone = Arc::clone(&state);
+        let outcome = tokio::task::spawn_blocking(move || {
+            run_hy41_generation(
+                &state_clone,
+                &prompt_tokens,
+                mm_prompt.as_deref(),
+                &gen_opts,
+                None,
+            )
+        })
+        .await
+        .map_err(|e| AnthropicError::internal(format!("blocking task failed: {e}")))?
+        .map_err(|e| AnthropicError::internal(format!("{e:#}")))?;
+        let body = build_anthropic_message(&id, &model_name, &outcome.result);
+        Ok(Json(body).into_response())
+    }
+}
+
 fn build_hy41_router(state: Arc<Hy41AppState>) -> Router {
     Router::new()
         .route("/health", get(hy41_health))
         .route("/v1/models", get(hy41_list_models))
         .route("/v1/chat/completions", post(hy41_chat_completions))
         .route("/v1/responses", post(hy41_responses_handler))
+        .route("/v1/messages", post(hy41_anthropic_messages))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
@@ -4273,6 +5264,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/responses", post(responses_handler))
+        .route("/v1/messages", post(anthropic_messages))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
@@ -5205,5 +6197,440 @@ mod tests {
         );
         assert_eq!(msgs[0].content.as_deref(), Some(expected.as_str()));
         assert_eq!(images, vec![b"hello".to_vec(), b"world".to_vec()]);
+    }
+
+    #[test]
+    fn responses_input_to_messages_preserves_images_in_tool_outputs() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [
+                        {"type": "input_text", "text": "shot"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="}
+                    ]
+                },
+                {
+                    "type": "computer_call_output",
+                    "call_id": "cu_1",
+                    "output": {
+                        "type": "computer_screenshot",
+                        "image_url": "data:image/png;base64,d29ybGQ="
+                    }
+                },
+                {
+                    "type": "local_shell_call_output",
+                    "call_id": "sh_1",
+                    "output": "ok"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "ct_1",
+                    "output": [{"type": "input_text", "text": "done"}]
+                }
+            ]
+        }))
+        .unwrap();
+        let (msgs, images) =
+            parse_responses_messages(req.instructions.as_deref(), req.input.as_ref()).unwrap();
+        assert_eq!(images, vec![b"hello".to_vec(), b"world".to_vec()]);
+        assert_eq!(msgs.len(), 4);
+
+        assert_eq!(msgs[0].role, "tool");
+        assert_eq!(msgs[0].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(
+            msgs[0].content.as_deref(),
+            Some(format!("shot{}", hy41_image_placeholder(0)).as_str())
+        );
+
+        assert_eq!(msgs[1].role, "tool");
+        assert_eq!(msgs[1].tool_call_id.as_deref(), Some("cu_1"));
+        assert_eq!(
+            msgs[1].content.as_deref(),
+            Some(hy41_image_placeholder(1).as_str())
+        );
+
+        assert_eq!(msgs[2].role, "tool");
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("sh_1"));
+        assert_eq!(msgs[2].content.as_deref(), Some("ok"));
+
+        assert_eq!(msgs[3].role, "tool");
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("ct_1"));
+        assert_eq!(msgs[3].content.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn anthropic_messages_to_inputs_full_conversation_with_images() {
+        let req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "model": "hy41",
+            "max_tokens": 256,
+            "system": [
+                {"type": "text", "text": "You are helpful."},
+                {"type": "text", "text": "Be brief."}
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "before"},
+                        {"type": "image", "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "aGVsbG8="
+                        }},
+                        {"type": "text", "text": "after"}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "step 1"},
+                        {"type": "thinking", "thinking": "step 2"},
+                        {"type": "text", "text": "Let me look"},
+                        {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "x"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": [
+                                {"type": "text", "text": "result"},
+                                {"type": "image", "source": {
+                                    "type": "base64",
+                                    "media_type": "image/png",
+                                    "data": "d29ybGQ="
+                                }}
+                            ]
+                        },
+                        {"type": "text", "text": "next"}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": "data:image/png;base64,YmF6"}
+                    ]
+                }
+            ],
+            "tools": [
+                {
+                    "name": "lookup",
+                    "description": "look things up",
+                    "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+                },
+                {
+                    "name": "other",
+                    "parameters": {"type": "object", "properties": {}}
+                },
+                {"description": "missing name"}
+            ],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "output_config": {"effort": "low"}
+        }))
+        .unwrap();
+
+        assert_eq!(req.max_tokens, Some(256));
+        assert_eq!(
+            anthropic_system_text(req.system.as_ref()),
+            "You are helpful.\nBe brief."
+        );
+        let tool_defs = anthropic_tool_definitions(req.tools.as_ref());
+        assert_eq!(tool_defs.len(), 2);
+        assert_eq!(tool_defs[0].name, "lookup");
+        assert_eq!(tool_defs[0].description.as_deref(), Some("look things up"));
+        assert_eq!(tool_defs[0].parameters["properties"]["q"]["type"], "string");
+        assert_eq!(tool_defs[1].name, "other");
+
+        let (msgs, images) =
+            anthropic_messages_to_inputs(req.system.as_ref(), &req.messages).unwrap();
+        assert_eq!(images, vec![b"hello".to_vec(), b"world".to_vec(), b"baz".to_vec()]);
+        assert_eq!(msgs.len(), 6);
+
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(msgs[0].content.as_deref(), Some("You are helpful.\nBe brief."));
+
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(
+            msgs[1].content.as_deref(),
+            Some(format!("before{}after", hy41_image_placeholder(0)).as_str())
+        );
+
+        assert_eq!(msgs[2].role, "assistant");
+        assert_eq!(msgs[2].reasoning_content.as_deref(), Some("step 1\nstep 2"));
+        assert_eq!(msgs[2].content.as_deref(), Some("Let me look"));
+        assert_eq!(msgs[2].tool_calls.len(), 1);
+        assert_eq!(msgs[2].tool_calls[0].id.as_deref(), Some("toolu_1"));
+        assert_eq!(msgs[2].tool_calls[0].name, "lookup");
+        assert_eq!(msgs[2].tool_calls[0].arguments, json!({"q": "x"}));
+
+        assert_eq!(msgs[3].role, "tool");
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("toolu_1"));
+        assert_eq!(
+            msgs[3].content.as_deref(),
+            Some(format!("result{}", hy41_image_placeholder(1)).as_str())
+        );
+
+        assert_eq!(msgs[4].role, "user");
+        assert_eq!(msgs[4].content.as_deref(), Some("next"));
+
+        assert_eq!(msgs[5].role, "user");
+        assert_eq!(
+            msgs[5].content.as_deref(),
+            Some(hy41_image_placeholder(2).as_str())
+        );
+
+        assert_eq!(
+            anthropic_reasoning_effort(req.thinking.as_ref(), req.output_config.as_ref()),
+            Some("low".to_string())
+        );
+    }
+
+    #[test]
+    fn anthropic_reasoning_effort_mapping() {
+        assert_eq!(
+            anthropic_reasoning_effort(Some(&json!({"type": "disabled"})), None),
+            Some("none".to_string())
+        );
+        assert_eq!(
+            anthropic_reasoning_effort(Some(&json!({"type": "enabled"})), None),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            anthropic_reasoning_effort(Some(&json!({"type": "adaptive"})), None),
+            Some("high".to_string())
+        );
+        assert_eq!(anthropic_reasoning_effort(None, None), None);
+        assert_eq!(
+            anthropic_reasoning_effort(None, Some(&json!({"effort": "max"}))),
+            Some("max".to_string())
+        );
+        // disabled wins over output_config.effort
+        assert_eq!(
+            anthropic_reasoning_effort(
+                Some(&json!({"type": "disabled"})),
+                Some(&json!({"effort": "high"}))
+            ),
+            Some("none".to_string())
+        );
+        // "max" maps to xhigh in the server's normalized effort space
+        assert_eq!(
+            resolve_anthropic_effort(None, Some(&json!({"effort": "max"})), "high").unwrap(),
+            "xhigh"
+        );
+        assert_eq!(
+            resolve_anthropic_effort(None, None, "medium").unwrap(),
+            "medium"
+        );
+    }
+
+    #[test]
+    fn anthropic_nonstream_message_json_shape() {
+        let result = GenResult {
+            reasoning: "think".to_string(),
+            content: "answer".to_string(),
+            tool_calls: vec![ParsedToolCall {
+                id: "toolu_1".to_string(),
+                name: "lookup".to_string(),
+                arguments: "{\"q\":1}".to_string(),
+            }],
+            finish_reason: "tool_calls",
+            prompt_tokens: 10,
+            cached_tokens: 4,
+            completion_tokens: 7,
+        };
+        let msg = build_anthropic_message("msg_baku2_1", "hy41", &result);
+        assert_eq!(msg["id"], "msg_baku2_1");
+        assert_eq!(msg["type"], "message");
+        assert_eq!(msg["role"], "assistant");
+        assert_eq!(msg["model"], "hy41");
+        assert_eq!(msg["stop_reason"], "tool_use");
+        assert!(msg["stop_sequence"].is_null());
+        assert_eq!(msg["usage"]["input_tokens"], 10);
+        assert_eq!(msg["usage"]["output_tokens"], 7);
+        let content = msg["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0]["type"], "thinking");
+        assert_eq!(content[0]["thinking"], "think");
+        assert_eq!(content[0]["signature"], "baku2_sig");
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "answer");
+        assert_eq!(content[2]["type"], "tool_use");
+        assert_eq!(content[2]["id"], "toolu_1");
+        assert_eq!(content[2]["name"], "lookup");
+        assert_eq!(content[2]["input"], json!({"q": 1}));
+
+        // Empty content with no tool calls still emits an empty text block.
+        let empty = GenResult {
+            reasoning: String::new(),
+            content: String::new(),
+            tool_calls: Vec::new(),
+            finish_reason: "stop",
+            prompt_tokens: 3,
+            cached_tokens: 0,
+            completion_tokens: 0,
+        };
+        let msg2 = build_anthropic_message("msg_baku2_2", "muse", &empty);
+        assert_eq!(msg2["stop_reason"], "end_turn");
+        let c2 = msg2["content"].as_array().unwrap();
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0]["type"], "text");
+        assert_eq!(c2[0]["text"], "");
+
+        let length_limited = GenResult {
+            finish_reason: "length",
+            ..empty
+        };
+        assert_eq!(
+            build_anthropic_message("msg_baku2_3", "muse", &length_limited)["stop_reason"],
+            "max_tokens"
+        );
+    }
+
+    #[test]
+    fn anthropic_sse_event_sequence() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let ctx = StreamCtx {
+            tx,
+            id: "msg_baku2_test".to_string(),
+            model_name: "hy41".to_string(),
+            created: 1,
+            include_usage: false,
+            prompt_tokens: 12,
+            mode: StreamMode::AnthropicMessages(Arc::new(StdMutex::new(
+                AnthropicStreamState::default(),
+            ))),
+        };
+        let tc = ParsedToolCall {
+            id: "toolu_1".to_string(),
+            name: "lookup".to_string(),
+            arguments: "{\"q\":1}".to_string(),
+        };
+        assert!(ctx.send_start());
+        assert!(ctx.send_reasoning("think"));
+        assert!(ctx.send_reasoning(" more"));
+        assert!(ctx.send_content("hello"));
+        assert!(ctx.send_content(" world"));
+        assert!(ctx.send_tool_call(0, &tc));
+        let result = GenResult {
+            reasoning: "think more".to_string(),
+            content: "hello world".to_string(),
+            tool_calls: vec![tc],
+            finish_reason: "tool_calls",
+            prompt_tokens: 12,
+            cached_tokens: 0,
+            completion_tokens: 5,
+        };
+        assert!(ctx.send_finish(&result));
+
+        let mut events: Vec<(String, Value)> = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            let (ev_line, data_line) = chunk.split_once('\n').expect("event + data lines");
+            let event = ev_line
+                .strip_prefix("event: ")
+                .expect("event line prefix")
+                .to_string();
+            let data = data_line
+                .strip_prefix("data: ")
+                .expect("data line prefix")
+                .trim();
+            events.push((event, serde_json::from_str(data).expect("valid json data")));
+        }
+        let names: Vec<&str> = events.iter().map(|(e, _)| e.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+
+        // message_start
+        assert_eq!(events[0].1["type"], "message_start");
+        assert_eq!(events[0].1["message"]["id"], "msg_baku2_test");
+        assert_eq!(events[0].1["message"]["type"], "message");
+        assert_eq!(events[0].1["message"]["role"], "assistant");
+        assert_eq!(events[0].1["message"]["model"], "hy41");
+        assert_eq!(events[0].1["message"]["content"], json!([]));
+        assert!(events[0].1["message"]["stop_reason"].is_null());
+        assert_eq!(events[0].1["message"]["usage"]["input_tokens"], 12);
+        assert_eq!(events[0].1["message"]["usage"]["output_tokens"], 0);
+
+        // thinking block
+        assert_eq!(events[1].1["type"], "content_block_start");
+        assert_eq!(events[1].1["index"], 0);
+        assert_eq!(events[1].1["content_block"]["type"], "thinking");
+        assert_eq!(events[2].1["delta"]["type"], "thinking_delta");
+        assert_eq!(events[2].1["delta"]["thinking"], "think");
+        assert_eq!(events[3].1["delta"]["type"], "thinking_delta");
+        assert_eq!(events[3].1["delta"]["thinking"], " more");
+        assert_eq!(events[4].1["delta"]["type"], "signature_delta");
+        assert_eq!(events[4].1["delta"]["signature"], "baku2_sig");
+        assert_eq!(events[5].1["type"], "content_block_stop");
+        assert_eq!(events[5].1["index"], 0);
+
+        // text block
+        assert_eq!(events[6].1["index"], 1);
+        assert_eq!(events[6].1["content_block"]["type"], "text");
+        assert_eq!(events[7].1["delta"]["type"], "text_delta");
+        assert_eq!(events[7].1["delta"]["text"], "hello");
+        assert_eq!(events[8].1["delta"]["text"], " world");
+        assert_eq!(events[9].1["index"], 1);
+
+        // tool_use block
+        assert_eq!(events[10].1["index"], 2);
+        assert_eq!(events[10].1["content_block"]["type"], "tool_use");
+        assert_eq!(events[10].1["content_block"]["id"], "toolu_1");
+        assert_eq!(events[10].1["content_block"]["name"], "lookup");
+        assert_eq!(events[10].1["content_block"]["input"], json!({}));
+        assert_eq!(events[11].1["delta"]["type"], "input_json_delta");
+        assert_eq!(events[11].1["delta"]["partial_json"], "{\"q\":1}");
+        assert_eq!(events[12].1["index"], 2);
+
+        // finish
+        assert_eq!(events[13].1["type"], "message_delta");
+        assert_eq!(events[13].1["delta"]["stop_reason"], "tool_use");
+        assert!(events[13].1["delta"]["stop_sequence"].is_null());
+        assert_eq!(events[13].1["usage"]["output_tokens"], 5);
+        assert_eq!(events[14].1["type"], "message_stop");
+    }
+
+    #[tokio::test]
+    async fn anthropic_error_json_shape() {
+        let resp = AnthropicError::bad_request("bad input").into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(v["error"]["message"], "bad input");
+
+        let resp = AnthropicError::internal("boom").into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "api_error");
+        assert_eq!(v["error"]["message"], "boom");
     }
 }
