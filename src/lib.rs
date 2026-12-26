@@ -1,9 +1,15 @@
 pub mod chat_template;
+pub mod cpu_moe;
 pub mod cuda_ffi;
 pub mod dflash2;
+pub mod dfly21;
+pub mod engram;
 pub mod gguf;
+pub mod hy41_chat;
+pub mod hy41_model;
 pub mod kv_cache;
 pub mod model;
+pub mod prompt_lookup;
 pub mod sampler;
 pub mod tokenizer;
 pub mod types;

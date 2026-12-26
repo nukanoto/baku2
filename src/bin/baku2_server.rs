@@ -11,7 +11,7 @@
 //! single-slot DFlash-2 speculation), keeping HTTP and SSE handling async.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -35,8 +35,10 @@ use baku2::chat_template::{
     render_muse_glimmer_prompt, ChatMessageInput, MuseGlimmerParser, ParsedDelta, ParsedToolCall,
     PromptOptions, ToolCallInput, ToolDefinition,
 };
-use baku2::gguf::GgufFile;
-use baku2::model::{MuseGlimmerModel, SpecStepResult};
+use baku2::gguf::{GgufFile, GgufSet};
+use baku2::hy41_chat::{render_hy41_prompt, Hy41Parser, Hy41PromptOptions};
+use baku2::hy41_model::{HotExpertProfile, Hy41LoadOptions, Hy41Model};
+use baku2::model::{MuseGlimmerModel, SpecStepResult, MAX_UBATCH};
 use baku2::sampler::Sampler;
 use baku2::tokenizer::BpeTokenizer;
 use baku2::types::{KvDtype, SamplingParams};
@@ -94,9 +96,10 @@ struct Args {
     #[arg(long)]
     draft: Option<PathBuf>,
 
-    /// Maximum number of draft tokens proposed per speculative step.
-    #[arg(long, default_value_t = 7)]
-    draft_n: usize,
+    /// Maximum number of draft tokens proposed per speculative step
+    /// (Muse Glimmer DFlash-2 default: 7; Hy4.1 DFly2.1 default: 7).
+    #[arg(long)]
+    draft_n: Option<usize>,
 
     /// Minimum softmax probability threshold for DFlash-2 draft truncation (0.0 disables; llama.cpp default: 0.10)
     #[arg(long, default_value_t = 0.10)]
@@ -106,9 +109,10 @@ struct Args {
     #[arg(long)]
     no_cuda_graph: bool,
 
-    /// Prefill micro-batch size (track 3: 1024 / 2048).
-    #[arg(long, default_value_t = 1024)]
-    ubatch: usize,
+    /// Prefill micro-batch size (default: 1024 for Muse Glimmer, 512 for
+    /// Hy4.1-flash when unspecified).
+    #[arg(long)]
+    ubatch: Option<usize>,
 
     /// Maximum number of concurrently active slots (continuous batching, 1..=16).
     #[arg(long, default_value_t = 4, value_parser = parse_parallel)]
@@ -129,6 +133,98 @@ struct Args {
     /// Host RAM LRU KV snapshot cache budget in MiB for multi-session prefix reuse (0 disables).
     #[arg(long, default_value_t = 16384)]
     cache_ram_mb: usize,
+
+    /// Hy4.1-flash: number of leading routed MoE layers to offload to GPU
+    /// (default: auto-fit remaining VRAM).
+    #[arg(long)]
+    gpu_moe_layers: Option<usize>,
+
+    /// Hy4.1-flash: CPU MoE worker threads (0 = auto).
+    #[arg(long, default_value_t = 0)]
+    cpu_threads: usize,
+
+    /// Hy4.1-flash: NVMe Engram host LRU row cache size in MiB.
+    #[arg(long, default_value_t = 256)]
+    engram_cache_mb: usize,
+
+    /// Hy4.1-flash: path to the DFly2.1 drafter safetensors file
+    /// (auto-discovers `dfly2.1.safetensors` next to `--model`).
+    #[arg(long)]
+    dfly: Option<PathBuf>,
+
+    /// Hy4.1-flash: disable DFly2.1 speculative drafting.
+    #[arg(long)]
+    no_dfly: bool,
+
+    /// Hy4.1-flash: enable the DualPipe microbatch-overlapped verification
+    /// schedule for M=4..=8 speculative verification (default: off; single
+    /// batch is faster for single-request verification).
+    #[arg(long)]
+    dualpipe: bool,
+
+    /// Hy4.1-flash: disable DualPipe (compatibility flag; overrides
+    /// `--dualpipe` when both are passed).
+    #[arg(long)]
+    no_dualpipe: bool,
+
+    /// Hy4.1-flash: compress the large selected backbone matrices from Q8_0
+    /// to Q4_K_REPACK (opt-in; default keeps Q8_0 for accuracy/DFly2.1
+    /// acceptance).
+    #[arg(long)]
+    compress_backbone_q4k: bool,
+
+    /// Hy4.1-flash: keep the non-expert backbone weights in raw Q8_0
+    /// (compatibility flag; the default).
+    #[arg(long)]
+    keep_backbone_q8: bool,
+
+    /// Hy4.1-flash: opt-in hot-aware cold-tail expert pruning cap per token
+    /// (default: none = exact, all experts run).
+    #[arg(long)]
+    moe_cold_cap: Option<usize>,
+
+    /// Hy4.1-flash: opt-in hot-aware weight-mass cold pruning threshold in
+    /// `(0.0, 1.0)` (e.g. `0.85`).
+    #[arg(long)]
+    moe_cold_mass: Option<f32>,
+
+    /// Hy4.1-flash: minimum DFly2.1 confidence threshold for draft tokens
+    /// (used by `--dfly-policy cum`; 0.0 disables truncation in both modes).
+    #[arg(long, default_value_t = 0.55)]
+    dfly_conf: f32,
+
+    /// Hy4.1-flash: DFly2.1 draft-length policy: `auto` (empirical
+    /// throughput-optimal length) or `cum` (legacy cumulative `--dfly-conf`
+    /// cutoff).
+    #[arg(long, default_value = "auto")]
+    dfly_policy: String,
+
+    /// Hy4.1-flash: disable zero-cost prompt-lookup n-gram speculation
+    /// (default: enabled).
+    #[arg(long)]
+    no_prompt_lookup: bool,
+
+    /// Hy4.1-flash: hot experts cached per MoE layer (default: auto-fit VRAM).
+    #[arg(long)]
+    expert_cache_slots: Option<usize>,
+
+    /// Hy4.1-flash: skip the parallel CPU MoE page pre-warm sweep at load.
+    #[arg(long)]
+    no_prewarm: bool,
+
+    /// Hy4.1-flash: path to a calibrated hot-expert profile JSON
+    /// (auto-discovers `hot_experts.json` next to `--model`).
+    #[arg(long)]
+    hot_experts: Option<PathBuf>,
+
+    /// Hy4.1-flash: disable auto-discovery/use of a hot-expert profile.
+    #[arg(long)]
+    no_hot_experts: bool,
+
+    /// Hy4.1-flash: keep `output.weight` (`lm_head`) in native BF16 instead of
+    /// quantizing to Q8_0 on load (higher quality, ~347 MiB more VRAM).
+    #[arg(long)]
+    lm_head_bf16: bool,
 }
 
 struct AppState {
@@ -2836,6 +2932,958 @@ async fn responses_handler(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Hy4.1-flash dedicated single-slot server path
+// ---------------------------------------------------------------------------
+
+struct Hy41AppState {
+    model: Arc<StdMutex<Hy41Model>>,
+    tokenizer: Arc<BpeTokenizer>,
+    max_ctx: usize,
+    alias: String,
+    default_max_tokens: usize,
+    default_temperature: f32,
+    default_reasoning_effort: String,
+    gpu_moe_layers: usize,
+    expert_cache_slots: usize,
+    vram_bytes: usize,
+    cpu_moe_bytes: usize,
+    has_dfly: bool,
+    draft_n: usize,
+    dfly_conf: f32,
+}
+
+#[derive(Clone)]
+struct Hy41GenOptions {
+    max_tokens: usize,
+    params: SamplingParams,
+    stops: Vec<String>,
+    tool_defs: Vec<ToolDefinition>,
+    reasoning_effort: String,
+}
+
+fn hy41_parser_push(
+    parser: &mut Hy41Parser,
+    tokenizer: &BpeTokenizer,
+    token: u32,
+) -> ParsedDelta {
+    let bytes = tokenizer.decode_token_bytes(token);
+    let text = tokenizer.token_str(token).unwrap_or("");
+    let is_special = tokenizer.is_special_token(token);
+    parser.push_token(token, text, &bytes, is_special)
+}
+
+fn run_hy41_generation(
+    state: &Hy41AppState,
+    prompt_tokens: &[u32],
+    opts: &Hy41GenOptions,
+    stream: Option<StreamCtx>,
+) -> Result<GenOutcome> {
+    let mut processor = Processor::new(stream.clone(), opts.stops.clone());
+    if let Some(sc) = &stream {
+        if !sc.send_start() {
+            return Ok(GenOutcome {
+                result: GenResult {
+                    reasoning: String::new(),
+                    content: String::new(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop",
+                    prompt_tokens: prompt_tokens.len(),
+                    cached_tokens: 0,
+                    completion_tokens: 0,
+                },
+                disconnected: true,
+            });
+        }
+    }
+    let mut model = match state.model.lock() {
+        Ok(m) => m,
+        Err(_) => {
+            let err = anyhow!("Hy4.1-flash model mutex poisoned");
+            if let Some(sc) = &stream {
+                sc.send_error(&format!("{err:#}"));
+            }
+            return Err(err);
+        }
+    };
+    let (mut logits, cached) = match model.prefill_with_prefix_cache(prompt_tokens) {
+        Ok(v) => v,
+        Err(e) => {
+            drop(model);
+            if let Some(sc) = &stream {
+                sc.send_error(&format!("{e:#}"));
+            }
+            return Err(e);
+        }
+    };
+    let mut parser = Hy41Parser::new(&opts.tool_defs, &opts.reasoning_effort);
+    let mut sampler = Sampler::new(opts.params.clone());
+    let eos = state.tokenizer.eos_id();
+    let mut generated_count = 0usize;
+    let mut finish_mode = FinishMode::Stop;
+    let mut pos = prompt_tokens.len();
+    let max_ctx = state.max_ctx;
+    let use_spec = state.has_dfly && state.draft_n > 0;
+    let mut spec_steps = 0usize;
+    let mut total_drafted = 0usize;
+    let mut total_accepted = 0usize;
+    if use_spec {
+        let first = sampler.sample(&logits);
+        let mut anchor = first;
+        let mut anchor_emitted = false;
+        'spec: loop {
+            if generated_count >= opts.max_tokens {
+                finish_mode = FinishMode::Length;
+                break;
+            }
+            if processor.stream_closed() {
+                processor.disconnected = true;
+                break;
+            }
+            if anchor == eos {
+                finish_mode = FinishMode::Stop;
+                break;
+            }
+            if !anchor_emitted {
+                generated_count += 1;
+                let delta = hy41_parser_push(&mut parser, &state.tokenizer, anchor);
+                if !processor.process_delta(delta) {
+                    if processor.stop_seq {
+                        finish_mode = FinishMode::StopSequence;
+                    }
+                    break;
+                }
+                if processor.stream_closed() {
+                    processor.disconnected = true;
+                    break;
+                }
+                if generated_count >= opts.max_tokens {
+                    finish_mode = FinishMode::Length;
+                    break;
+                }
+                if pos >= max_ctx {
+                    finish_mode = FinishMode::Length;
+                    break;
+                }
+            }
+            let res = match model.decode_speculative_step_sampled(
+                anchor,
+                pos,
+                state.draft_n,
+                state.dfly_conf,
+                &mut sampler,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    drop(model);
+                    if let Some(sc) = &stream {
+                        sc.send_error(&format!("{e:#}"));
+                    }
+                    return Err(e);
+                }
+            };
+            spec_steps += 1;
+            total_drafted += res.n_drafted;
+            total_accepted += res.n_accepted;
+            pos += 1 + res.n_accepted;
+            let mut stopped = false;
+            let mut next_anchor = None;
+            for &tok in &res.tokens {
+                if tok == eos {
+                    finish_mode = FinishMode::Stop;
+                    stopped = true;
+                    break;
+                }
+                generated_count += 1;
+                let delta = hy41_parser_push(&mut parser, &state.tokenizer, tok);
+                if !processor.process_delta(delta) {
+                    if processor.stop_seq {
+                        finish_mode = FinishMode::StopSequence;
+                    }
+                    stopped = true;
+                    break;
+                }
+                if processor.stream_closed() {
+                    processor.disconnected = true;
+                    stopped = true;
+                    break;
+                }
+                next_anchor = Some(tok);
+                if generated_count >= opts.max_tokens {
+                    finish_mode = FinishMode::Length;
+                    stopped = true;
+                    break;
+                }
+                if pos >= max_ctx {
+                    finish_mode = FinishMode::Length;
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                break 'spec;
+            }
+            match next_anchor {
+                Some(tok) => {
+                    anchor = tok;
+                    anchor_emitted = true;
+                }
+                None => break 'spec,
+            }
+        }
+        if spec_steps > 0 {
+            let acceptance = if total_drafted > 0 {
+                total_accepted as f64 / total_drafted as f64 * 100.0
+            } else {
+                0.0
+            };
+            let mean_len = 1.0 + total_accepted as f64 / spec_steps as f64;
+            tracing::info!(
+                "Hy4.1 draft acceptance: {:.1}% ({}/{}), mean len: {:.2}",
+                acceptance,
+                total_accepted,
+                total_drafted,
+                mean_len
+            );
+        }
+    } else {
+        loop {
+            if generated_count >= opts.max_tokens {
+                finish_mode = FinishMode::Length;
+                break;
+            }
+            if processor.stream_closed() {
+                processor.disconnected = true;
+                break;
+            }
+            let next = sampler.sample(&logits);
+            if next == eos {
+                finish_mode = FinishMode::Stop;
+                break;
+            }
+            generated_count += 1;
+            let delta = hy41_parser_push(&mut parser, &state.tokenizer, next);
+            if !processor.process_delta(delta) {
+                if processor.stop_seq {
+                    finish_mode = FinishMode::StopSequence;
+                }
+                break;
+            }
+            if processor.stream_closed() {
+                processor.disconnected = true;
+                break;
+            }
+            if generated_count >= opts.max_tokens {
+                finish_mode = FinishMode::Length;
+                break;
+            }
+            if pos >= max_ctx {
+                finish_mode = FinishMode::Length;
+                break;
+            }
+            logits = match model.decode_token(next, pos) {
+                Ok(l) => l,
+                Err(e) => {
+                    drop(model);
+                    if let Some(sc) = &stream {
+                        sc.send_error(&format!("{e:#}"));
+                    }
+                    return Err(e);
+                }
+            };
+            pos += 1;
+        }
+    }
+    {
+        let (hot_hits, hot_total) = model.hot_cache_stats();
+        let hot_pct = if hot_total > 0 {
+            hot_hits as f64 / hot_total as f64 * 100.0
+        } else {
+            0.0
+        };
+        let (eng_hits, eng_misses) = model.engram_cache_stats();
+        let eng_total = eng_hits + eng_misses;
+        let eng_pct = if eng_total > 0 {
+            eng_hits as f64 / eng_total as f64 * 100.0
+        } else {
+            0.0
+        };
+        let tel = model.hot_cache_telemetry();
+        let n_moe_layers = model
+            .config()
+            .n_layer
+            .saturating_sub(model.config().n_layer_dense_lead)
+            .max(1) as f64;
+        let prefill_hit = if tel.prefill_total_routes > 0 {
+            tel.prefill_hot_hits as f64 / tel.prefill_total_routes as f64 * 100.0
+        } else {
+            0.0
+        };
+        let verify_hit = if tel.verify_total_routes > 0 {
+            tel.verify_hot_hits as f64 / tel.verify_total_routes as f64 * 100.0
+        } else {
+            0.0
+        };
+        let unique_cold_per_layer = if tel.verify_steps > 0 {
+            tel.verify_unique_cold_experts_total as f64 / tel.verify_steps as f64 / n_moe_layers
+        } else {
+            0.0
+        };
+        let cold_gb_per_tok = if tel.verify_committed_tokens > 0 {
+            tel.verify_cold_bytes_total as f64 / tel.verify_committed_tokens as f64 / 1e9
+        } else {
+            0.0
+        };
+        let eff_ddr4_gbs = if tel.verify_cpu_moe_ms_total > 0.0 {
+            tel.verify_cold_bytes_total as f64 / (tel.verify_cpu_moe_ms_total / 1000.0) / 1e9
+        } else {
+            0.0
+        };
+        tracing::info!(
+            hot_expert_hit_pct = hot_pct,
+            engram_hit_pct = eng_pct,
+            prefill_hit_pct = prefill_hit,
+            verify_hit_pct = verify_hit,
+            unique_cold_per_layer,
+            cold_gb_per_tok,
+            eff_ddr4_gbs,
+            promotions_applied = tel.promotions_applied,
+            dfly_steps = tel.dfly_steps,
+            lookup_steps = tel.lookup_steps,
+            "Hy4.1 hot_expert_hit%: {:.2}%, engram_hit%: {:.2}% | HotCache: prefill_hit={:.1}% verify_hit={:.1}% | unique_cold={:.1}/layer | cold_GB/tok={:.2} | eff_DDR4={:.1} GB/s | promos={} | Spec: dfly_steps={} lookup_steps={}",
+            hot_pct,
+            eng_pct,
+            prefill_hit,
+            verify_hit,
+            unique_cold_per_layer,
+            cold_gb_per_tok,
+            eff_ddr4_gbs,
+            tel.promotions_applied,
+            tel.dfly_steps,
+            tel.lookup_steps
+        );
+    }
+    drop(model);
+
+    let disconnected = processor.disconnected;
+    if !processor.stop_seq && !disconnected {
+        let tail = parser.finish();
+        if !processor.process_delta(tail) && processor.stop_seq {
+            finish_mode = FinishMode::StopSequence;
+        }
+    }
+    if !processor.stop_seq && !disconnected {
+        let _ = processor.flush_stream_tail();
+    }
+    let has_tool_calls = parser.has_tool_calls() || !processor.tool_calls.is_empty();
+    let finish_reason: &'static str = match finish_mode {
+        FinishMode::Length => "length",
+        FinishMode::StopSequence => "stop",
+        FinishMode::Stop => {
+            if has_tool_calls {
+                "tool_calls"
+            } else {
+                "stop"
+            }
+        }
+    };
+    let content = processor.final_content();
+    let reasoning = std::mem::take(&mut processor.reasoning);
+    let tool_calls = std::mem::take(&mut processor.tool_calls);
+    let result = GenResult {
+        reasoning,
+        content,
+        tool_calls,
+        finish_reason,
+        prompt_tokens: prompt_tokens.len(),
+        cached_tokens: cached,
+        completion_tokens: generated_count,
+    };
+    if let Some(sc) = &processor.stream {
+        if !disconnected {
+            let _ = sc.send_finish(&result);
+        }
+    }
+    Ok(GenOutcome {
+        result,
+        disconnected,
+    })
+}
+
+async fn hy41_health(State(state): State<Arc<Hy41AppState>>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "model": state.alias,
+        "architecture": "hy_v4_flash",
+        "max_ctx": state.max_ctx,
+        "parallel": 1,
+        "gpu_moe_layers": state.gpu_moe_layers,
+        "expert_cache_slots": state.expert_cache_slots,
+        "has_dfly21": state.has_dfly,
+        "draft_n": state.draft_n,
+        "vram_mib": (state.vram_bytes as f64) / (1024.0 * 1024.0),
+        "cpu_moe_mib": (state.cpu_moe_bytes as f64) / (1024.0 * 1024.0),
+    }))
+}
+
+async fn hy41_list_models(State(state): State<Arc<Hy41AppState>>) -> Json<Value> {
+    Json(json!({
+        "object": "list",
+        "data": [{
+            "id": state.alias,
+            "object": "model",
+            "created": unix_secs(),
+            "owned_by": "baku2",
+        }],
+    }))
+}
+
+fn hy41_prompt_for_chat(
+    msgs: &[ChatMessageInput],
+    tool_defs: &[ToolDefinition],
+    effort: &str,
+) -> String {
+    let prompt_opts = Hy41PromptOptions {
+        add_generation_prompt: true,
+        reasoning_effort: effort.to_string(),
+        preserved_thinking: None,
+    };
+    render_hy41_prompt(msgs, tool_defs, &prompt_opts)
+}
+
+async fn hy41_chat_completions(
+    State(state): State<Arc<Hy41AppState>>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Result<Response, ApiError> {
+    if req.messages.is_empty() {
+        return Err(ApiError::bad_request("messages must not be empty"));
+    }
+    if state.max_ctx == 0 {
+        return Err(ApiError::internal("server max_ctx is zero"));
+    }
+    let ChatCompletionRequest {
+        model,
+        messages,
+        stream,
+        stream_options,
+        max_tokens,
+        max_completion_tokens,
+        temperature,
+        top_p,
+        top_k,
+        seed,
+        stop,
+        tools,
+        tool_choice,
+        reasoning_effort,
+        response_format: _,
+    } = req;
+    let tool_defs = parse_tool_definitions(tools.as_ref(), tool_choice.as_ref());
+    let effort = match reasoning_effort.as_deref() {
+        Some(raw) => normalize_reasoning_effort(raw).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "invalid reasoning_effort '{raw}' (expected none|low|medium|high|xhigh)"
+            ))
+        })?,
+        None => state.default_reasoning_effort.clone(),
+    };
+    let chat_msgs: Vec<ChatMessageInput> = messages
+        .into_iter()
+        .map(chat_message_to_input)
+        .collect();
+    let prompt = hy41_prompt_for_chat(&chat_msgs, &tool_defs, &effort);
+    let prompt_tokens = state.tokenizer.encode(&prompt, false);
+    if prompt_tokens.is_empty() {
+        return Err(ApiError::bad_request("encoded prompt is empty"));
+    }
+    if prompt_tokens.len() >= state.max_ctx {
+        return Err(ApiError::bad_request(format!(
+            "prompt ({} tokens) exceeds maximum context length {}",
+            prompt_tokens.len(),
+            state.max_ctx
+        )));
+    }
+    let available = state.max_ctx - prompt_tokens.len();
+    let requested_max = max_tokens
+        .or(max_completion_tokens)
+        .unwrap_or(state.default_max_tokens);
+    let max_tokens = requested_max.clamp(1, available);
+    let default_seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(42);
+    let params = SamplingParams {
+        temperature: temperature.unwrap_or(state.default_temperature),
+        top_p: top_p.unwrap_or(0.95),
+        top_k: top_k.unwrap_or(64),
+        seed: seed.unwrap_or(default_seed),
+    };
+    let stops = stop.map(Stop::into_vec).unwrap_or_default();
+    let model_name = model.unwrap_or_else(|| state.alias.clone());
+    let id = new_completion_id();
+    let created = unix_secs();
+    let gen_opts = Hy41GenOptions {
+        max_tokens,
+        params,
+        stops,
+        tool_defs,
+        reasoning_effort: effort,
+    };
+
+    if stream {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let include_usage = stream_options
+            .as_ref()
+            .map(|o| o.include_usage)
+            .unwrap_or(false);
+        let stream_ctx = StreamCtx {
+            tx,
+            id: id.clone(),
+            model_name: model_name.clone(),
+            created,
+            include_usage,
+            mode: StreamMode::ChatCompletions,
+        };
+        let state_clone = Arc::clone(&state);
+        let opts_clone = gen_opts.clone();
+        let prompt_clone = prompt_tokens.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = run_hy41_generation(
+                &state_clone,
+                &prompt_clone,
+                &opts_clone,
+                Some(stream_ctx),
+            ) {
+                tracing::error!("Hy4.1-flash streaming chat request failed: {e:#}");
+            }
+        });
+        let stream = UnboundedReceiverStream::new(rx)
+            .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)));
+        let body = Body::from_stream(stream);
+        let mut response = Response::new(body);
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        Ok(response)
+    } else {
+        let state_clone = Arc::clone(&state);
+        let outcome = tokio::task::spawn_blocking(move || {
+            run_hy41_generation(&state_clone, &prompt_tokens, &gen_opts, None)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("blocking task failed: {e}")))?
+        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        let result = outcome.result;
+        let mut message = json!({"role": "assistant"});
+        let content_value = if result.content.is_empty() && !result.tool_calls.is_empty() {
+            Value::Null
+        } else {
+            json!(result.content)
+        };
+        message["content"] = content_value;
+        if !result.reasoning.is_empty() {
+            message["reasoning_content"] = json!(result.reasoning);
+        }
+        if !result.tool_calls.is_empty() {
+            let tool_calls: Vec<Value> = result
+                .tool_calls
+                .iter()
+                .map(|tc| {
+                    json!({
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                        }
+                    })
+                })
+                .collect();
+            message["tool_calls"] = Value::Array(tool_calls);
+        }
+        let body = json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model_name,
+            "choices": [{
+                "index": 0,
+                "message": message,
+                "finish_reason": result.finish_reason,
+            }],
+            "usage": usage_json(
+                result.prompt_tokens,
+                result.completion_tokens,
+                result.cached_tokens,
+            ),
+        });
+        Ok(Json(body).into_response())
+    }
+}
+
+async fn hy41_responses_handler(
+    State(state): State<Arc<Hy41AppState>>,
+    Json(req): Json<ResponsesRequest>,
+) -> Result<Response, ApiError> {
+    if state.max_ctx == 0 {
+        return Err(ApiError::internal("server max_ctx is zero"));
+    }
+    let ResponsesRequest {
+        model,
+        instructions,
+        input,
+        tools,
+        tool_choice,
+        max_output_tokens,
+        max_tokens,
+        temperature,
+        top_p,
+        top_k,
+        seed,
+        stream,
+        reasoning,
+        text: _,
+    } = req;
+    let chat_msgs = parse_responses_messages(instructions.as_deref(), input.as_ref());
+    if chat_msgs.is_empty() {
+        return Err(ApiError::bad_request("input must not be empty"));
+    }
+    let tool_defs = parse_tool_definitions(tools.as_ref(), tool_choice.as_ref());
+    let req_effort = reasoning
+        .as_ref()
+        .and_then(|v| v.get("effort"))
+        .and_then(Value::as_str);
+    let effort = match req_effort {
+        Some(raw) => normalize_reasoning_effort(raw).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "invalid reasoning.effort '{raw}' (expected none|low|medium|high|xhigh)"
+            ))
+        })?,
+        None => state.default_reasoning_effort.clone(),
+    };
+    let prompt = hy41_prompt_for_chat(&chat_msgs, &tool_defs, &effort);
+    let prompt_tokens = state.tokenizer.encode(&prompt, false);
+    if prompt_tokens.is_empty() {
+        return Err(ApiError::bad_request("encoded prompt is empty"));
+    }
+    if prompt_tokens.len() >= state.max_ctx {
+        return Err(ApiError::bad_request(format!(
+            "prompt ({} tokens) exceeds maximum context length {}",
+            prompt_tokens.len(),
+            state.max_ctx
+        )));
+    }
+    let available = state.max_ctx - prompt_tokens.len();
+    let requested_max = max_output_tokens
+        .or(max_tokens)
+        .unwrap_or(state.default_max_tokens);
+    let max_tokens = requested_max.clamp(1, available);
+    let default_seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(42);
+    let params = SamplingParams {
+        temperature: temperature.unwrap_or(state.default_temperature),
+        top_p: top_p.unwrap_or(0.95),
+        top_k: top_k.unwrap_or(64),
+        seed: seed.unwrap_or(default_seed),
+    };
+    let model_name = model.unwrap_or_else(|| state.alias.clone());
+    let id = new_response_id();
+    let created = unix_secs();
+    let gen_opts = Hy41GenOptions {
+        max_tokens,
+        params,
+        stops: Vec::new(),
+        tool_defs,
+        reasoning_effort: effort,
+    };
+
+    if stream {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let stream_ctx = StreamCtx {
+            tx,
+            id: id.clone(),
+            model_name: model_name.clone(),
+            created,
+            include_usage: false,
+            mode: StreamMode::Responses(Arc::new(StdMutex::new(
+                ResponsesStreamState::default(),
+            ))),
+        };
+        let state_clone = Arc::clone(&state);
+        let opts_clone = gen_opts.clone();
+        let prompt_clone = prompt_tokens.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = run_hy41_generation(
+                &state_clone,
+                &prompt_clone,
+                &opts_clone,
+                Some(stream_ctx),
+            ) {
+                tracing::error!("Hy4.1-flash streaming responses request failed: {e:#}");
+            }
+        });
+        let stream = UnboundedReceiverStream::new(rx)
+            .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)));
+        let body = Body::from_stream(stream);
+        let mut response = Response::new(body);
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        Ok(response)
+    } else {
+        let state_clone = Arc::clone(&state);
+        let outcome = tokio::task::spawn_blocking(move || {
+            run_hy41_generation(&state_clone, &prompt_tokens, &gen_opts, None)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("blocking task failed: {e}")))?
+        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        let body = build_responses_object(&id, created, &model_name, &outcome.result);
+        Ok(Json(body).into_response())
+    }
+}
+
+fn build_hy41_router(state: Arc<Hy41AppState>) -> Router {
+    Router::new()
+        .route("/health", get(hy41_health))
+        .route("/v1/models", get(hy41_list_models))
+        .route("/v1/chat/completions", post(hy41_chat_completions))
+        .route("/v1/responses", post(hy41_responses_handler))
+        .with_state(state)
+}
+
+const MUSE_DEFAULT_UBATCH: usize = 1024;
+const HY41_DEFAULT_UBATCH: usize = 512;
+
+fn resolve_ubatch(explicit: Option<usize>, is_hy41: bool) -> usize {
+    explicit.unwrap_or(if is_hy41 {
+        HY41_DEFAULT_UBATCH
+    } else {
+        MUSE_DEFAULT_UBATCH
+    })
+}
+
+fn discover_hot_experts_path(args: &Args) -> Option<PathBuf> {
+    if args.no_hot_experts {
+        return None;
+    }
+    if let Some(p) = &args.hot_experts {
+        return Some(p.clone());
+    }
+    let dir = args
+        .model
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let cand = dir.join("hot_experts.json");
+    if cand.is_file() {
+        return Some(cand);
+    }
+    None
+}
+
+fn load_hot_experts_profile(args: &Args) -> Result<Option<HotExpertProfile>> {
+    let Some(path) = discover_hot_experts_path(args) else {
+        return Ok(None);
+    };
+    match HotExpertProfile::load(&path) {
+        Ok(profile) => {
+            tracing::info!(
+                "loaded hot-expert profile: {} (total_tokens={}, moe_layers={})",
+                path.display(),
+                profile.total_tokens,
+                profile.counts.iter().filter(|c| !c.is_empty()).count()
+            );
+            Ok(Some(profile))
+        }
+        Err(e) => {
+            if args.hot_experts.is_some() {
+                Err(e).with_context(|| {
+                    format!("failed to load hot-expert profile {}", path.display())
+                })
+            } else {
+                tracing::warn!(
+                    "failed to load auto-discovered hot-expert profile {}: {e:#}",
+                    path.display()
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn discover_dfly_path(args: &Args) -> Option<PathBuf> {
+    if args.no_dfly {
+        return None;
+    }
+    if let Some(p) = &args.dfly {
+        return Some(p.clone());
+    }
+    let dir = args
+        .model
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    for name in ["dfly2.1.safetensors", "model-00132-of-00132.safetensors"] {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+async fn run_hy41_server(args: Args, default_reasoning_effort: String) -> Result<()> {
+    let gguf = Arc::new(GgufSet::open(&args.model)?);
+    let tokenizer = BpeTokenizer::from_gguf(gguf.primary())?;
+    let cfg = gguf.hy41_config(args.max_ctx)?;
+    let ubatch = resolve_ubatch(args.ubatch, true)
+        .clamp(1, MAX_UBATCH)
+        .min(args.max_ctx.max(1));
+    tracing::info!(
+        "loading Hy4.1-flash model: {} layers, embd={}, vocab={}, max_ctx={}, ubatch={}",
+        cfg.n_layer,
+        cfg.n_embd,
+        cfg.n_vocab,
+        cfg.max_ctx,
+        ubatch
+    );
+    let dfly_dynamic_len = match args.dfly_policy.as_str() {
+        "auto" => true,
+        "cum" => false,
+        other => {
+            anyhow::bail!("invalid --dfly-policy `{other}` (expected `auto` or `cum`)")
+        }
+    };
+    let dfly_path = if args.no_dfly {
+        None
+    } else {
+        discover_dfly_path(&args)
+    };
+    let hot_profile = load_hot_experts_profile(&args)?;
+    let opts = Hy41LoadOptions {
+        max_ctx: args.max_ctx,
+        ubatch_max: ubatch,
+        gpu_moe_layers: args.gpu_moe_layers,
+        expert_cache_slots: args.expert_cache_slots,
+        cpu_threads: args.cpu_threads,
+        engram_cache_mb: args.engram_cache_mb,
+        reserve_dfly_vram: dfly_path.is_some(),
+        no_prewarm: args.no_prewarm,
+        use_cuda_graph: !args.no_cuda_graph,
+        hot_experts: hot_profile,
+        keep_lm_head_bf16: args.lm_head_bf16,
+        use_dualpipe: args.dualpipe && !args.no_dualpipe,
+        keep_backbone_q8: args.keep_backbone_q8 || !args.compress_backbone_q4k,
+        moe_cold_cap: args.moe_cold_cap,
+        moe_cold_mass: args.moe_cold_mass,
+        use_prompt_lookup: !args.no_prompt_lookup,
+        dfly_dynamic_len,
+    };
+    let mut model =
+        Hy41Model::load(Arc::clone(&gguf), opts).context("failed to load Hy4.1-flash model")?;
+    model.reset_cache().context("failed to reset cache")?;
+    {
+        let tel = model.hot_cache_telemetry();
+        tracing::info!(
+            "hot_slots: min={} mean={:.1} max={} total={} ({:.1} MiB)",
+            tel.slots_min,
+            tel.slots_mean,
+            tel.slots_max,
+            tel.slots_total,
+            tel.cache_mib
+        );
+    }
+    if args.no_cuda_graph {
+        tracing::info!("CUDA Graph decode disabled (--no-cuda-graph)");
+    }
+    if let Some(path) = &dfly_path {
+        match model.load_dfly21(path) {
+            Ok(()) => tracing::info!(
+                "loaded DFly2.1 drafter: {} (draft_n={}, dfly_conf={}, policy={})",
+                path.display(),
+                args.draft_n.unwrap_or(7),
+                args.dfly_conf,
+                args.dfly_policy
+            ),
+            Err(e) => {
+                if args.dfly.is_some() {
+                    return Err(e).with_context(|| {
+                        format!("failed to load DFly2.1 drafter {}", path.display())
+                    });
+                }
+                tracing::warn!(
+                    "failed to load auto-discovered DFly2.1 drafter {}: {e:#}",
+                    path.display()
+                );
+            }
+        }
+    }
+    let gpu_moe_layers = model.gpu_moe_layers();
+    let expert_cache_slots = model.expert_cache_slots_per_layer();
+    let has_dfly = model.has_dfly21();
+    let dfly_draft_n = args.draft_n.unwrap_or(7);
+    if has_dfly && dfly_draft_n > 0 {
+        tracing::info!(
+            "DFly2.1 speculative decoding available: greedy + sampled (temperature > 0)"
+        );
+    }
+    let vram_bytes = model.vram_bytes();
+    let cpu_moe_bytes = model.cpu_moe_bytes();
+    drop(gguf);
+
+    let tokenizer = Arc::new(tokenizer);
+    let state = Arc::new(Hy41AppState {
+        model: Arc::new(StdMutex::new(model)),
+        tokenizer,
+        max_ctx: args.max_ctx,
+        alias: args.alias.clone(),
+        default_max_tokens: args.default_max_tokens,
+        default_temperature: args.default_temperature,
+        default_reasoning_effort,
+        gpu_moe_layers,
+        expert_cache_slots,
+        vram_bytes,
+        cpu_moe_bytes,
+        has_dfly,
+        draft_n: dfly_draft_n,
+        dfly_conf: args.dfly_conf,
+    });
+    let app = build_hy41_router(state);
+    let addr = format!("{}:{}", args.host, args.port);
+    let listener = TcpListener::bind(&addr)
+        .await
+        .with_context(|| format!("failed to bind {addr}"))?;
+    tracing::info!(
+        "baku2_server (Hy4.1-flash) listening on http://{addr} (alias={}, gpu_moe_layers={}, expert_cache_slots={}, has_dfly21={})",
+        args.alias,
+        gpu_moe_layers,
+        expert_cache_slots,
+        has_dfly
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("HTTP server error")?;
+    Ok(())
+}
+
 fn parse_global_kv(s: &str) -> Result<KvDtype> {
     match s.to_ascii_lowercase().as_str() {
         "f16" | "fp16" | "half" => Ok(KvDtype::F16),
@@ -2897,9 +3945,18 @@ async fn main() -> Result<()> {
             )
         })?;
 
+    if let Ok(probe) = GgufSet::open(&args.model) {
+        if probe.architecture() == Some("hy_v4_flash") {
+            drop(probe);
+            return run_hy41_server(args, default_reasoning_effort).await;
+        }
+    }
+
     let gguf = GgufFile::open(&args.model)?;
     let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
     let cfg = gguf.model_config(args.max_ctx, global_kv)?;
+    let muse_ubatch = resolve_ubatch(args.ubatch, false);
+    let load_ubatch = muse_ubatch.clamp(1, MAX_UBATCH).min(args.max_ctx.max(1));
     tracing::info!(
         "loading model: {} layers, embd={}, vocab={}, max_ctx={}, global_kv={:?}, ubatch={}, parallel={}",
         cfg.n_layer,
@@ -2907,14 +3964,15 @@ async fn main() -> Result<()> {
         cfg.n_vocab,
         cfg.max_ctx,
         cfg.global_kv_dtype,
-        args.ubatch,
+        load_ubatch,
         args.parallel
     );
+    let muse_draft_n = args.draft_n.unwrap_or(7);
     let mut model = MuseGlimmerModel::load_with_options(
         &gguf,
         args.max_ctx,
         global_kv,
-        args.ubatch,
+        muse_ubatch,
         args.parallel,
     )
     .context("failed to load Muse Glimmer model")?;
@@ -2940,7 +3998,7 @@ async fn main() -> Result<()> {
         tracing::info!(
             "loaded DFlash-2 drafter: {} (draft_n={}, draft_p_min={})",
             draft_path.display(),
-            args.draft_n,
+            muse_draft_n,
             args.draft_p_min
         );
     }
@@ -2954,7 +4012,7 @@ async fn main() -> Result<()> {
     let (job_tx, job_rx) = mpsc::unbounded_channel::<IncomingJob>();
     let scheduler_tokenizer = Arc::clone(&tokenizer);
     let scheduler_max_ctx = args.max_ctx;
-    let scheduler_draft_n = args.draft_n;
+    let scheduler_draft_n = muse_draft_n;
     let scheduler_parallel = args.parallel;
     tracing::info!(
         parallel = scheduler_parallel,
@@ -3234,11 +4292,13 @@ mod tests {
                 "/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
             ))
         );
-        assert_eq!(args.draft_n, 5);
+        assert_eq!(args.draft_n, Some(5));
         assert!((args.draft_p_min - 0.25).abs() < 1e-6);
         assert!(args.no_cuda_graph);
         assert_eq!(args.global_kv, "q4_1");
-        assert_eq!(args.ubatch, 1024);
+        assert_eq!(args.ubatch, None);
+        assert_eq!(resolve_ubatch(args.ubatch, false), 1024);
+        assert_eq!(resolve_ubatch(args.ubatch, true), 512);
         assert_eq!(args.parallel, 4);
         assert_eq!(args.default_max_tokens, 8192);
         assert!((args.default_temperature - 1.0).abs() < 1e-6);
@@ -3276,6 +4336,175 @@ mod tests {
     }
 
     #[test]
+    fn server_args_parse_hy41_flags() {
+        let args = Args::try_parse_from([
+            "baku2_server",
+            "--model",
+            "/models/hy41.gguf",
+            "--gpu-moe-layers",
+            "6",
+            "--cpu-threads",
+            "30",
+            "--engram-cache-mb",
+            "128",
+        ])
+        .unwrap();
+        assert_eq!(args.gpu_moe_layers, Some(6));
+        assert_eq!(args.cpu_threads, 30);
+        assert_eq!(args.engram_cache_mb, 128);
+        let defaults =
+            Args::try_parse_from(["baku2_server", "--model", "/models/model.gguf"]).unwrap();
+        assert_eq!(defaults.gpu_moe_layers, None);
+        assert_eq!(defaults.cpu_threads, 0);
+        assert_eq!(defaults.engram_cache_mb, 256);
+    }
+
+    #[test]
+    fn server_args_parse_hot_expert_flags() {
+        let args = Args::try_parse_from([
+            "baku2_server",
+            "--model",
+            "/models/hy41.gguf",
+            "--hot-experts",
+            "/models/hot_experts.json",
+            "--no-hot-experts",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.hot_experts,
+            Some(PathBuf::from("/models/hot_experts.json"))
+        );
+        assert!(args.no_hot_experts);
+        let defaults =
+            Args::try_parse_from(["baku2_server", "--model", "/models/hy41.gguf"]).unwrap();
+        assert_eq!(defaults.hot_experts, None);
+        assert!(!defaults.no_hot_experts);
+    }
+
+    #[test]
+    fn server_args_parse_lm_head_bf16_flag() {
+        let args = Args::try_parse_from([
+            "baku2_server",
+            "--model",
+            "/models/hy41.gguf",
+            "--lm-head-bf16",
+        ])
+        .unwrap();
+        assert!(args.lm_head_bf16);
+        let defaults =
+            Args::try_parse_from(["baku2_server", "--model", "/models/hy41.gguf"]).unwrap();
+        assert!(!defaults.lm_head_bf16);
+    }
+
+    #[test]
+    fn server_args_parse_dfly_flags() {
+        let args = Args::try_parse_from([
+            "baku2_server",
+            "--model",
+            "/models/hy41.gguf",
+            "--dfly",
+            "/models/dfly2.1.safetensors",
+            "--no-dfly",
+            "--draft-n",
+            "4",
+            "--dfly-conf",
+            "0.55",
+            "--expert-cache-slots",
+            "70",
+            "--no-prewarm",
+        ])
+        .unwrap();
+        assert_eq!(args.dfly, Some(PathBuf::from("/models/dfly2.1.safetensors")));
+        assert!(args.no_dfly);
+        assert_eq!(args.draft_n, Some(4));
+        assert!((args.dfly_conf - 0.55).abs() < 1e-6);
+        assert_eq!(args.expert_cache_slots, Some(70));
+        assert!(args.no_prewarm);
+        let defaults =
+            Args::try_parse_from(["baku2_server", "--model", "/models/hy41.gguf"]).unwrap();
+        assert_eq!(defaults.dfly, None);
+        assert!(!defaults.no_dfly);
+        assert!((defaults.dfly_conf - 0.55).abs() < 1e-6);
+        assert_eq!(defaults.expert_cache_slots, None);
+        assert!(!defaults.no_prewarm);
+        assert_eq!(defaults.draft_n, None);
+        assert_eq!(defaults.dfly_policy, "auto");
+        assert!(!defaults.no_prompt_lookup);
+
+        let policy = Args::try_parse_from([
+            "baku2_server",
+            "--model",
+            "/models/hy41.gguf",
+            "--dfly-policy",
+            "cum",
+            "--no-prompt-lookup",
+        ])
+        .unwrap();
+        assert_eq!(policy.dfly_policy, "cum");
+        assert!(policy.no_prompt_lookup);
+    }
+
+    #[test]
+    fn server_args_parse_dualpipe_and_backbone_flags() {
+        // New opt-in flags.
+        let args = Args::try_parse_from([
+            "baku2_server",
+            "--model",
+            "/models/hy41.gguf",
+            "--dualpipe",
+            "--compress-backbone-q4k",
+            "--moe-cold-cap",
+            "2",
+        ])
+        .unwrap();
+        assert!(args.dualpipe);
+        assert!(!args.no_dualpipe);
+        assert!(args.compress_backbone_q4k);
+        assert!(!args.keep_backbone_q8);
+        assert_eq!(args.moe_cold_cap, Some(2));
+
+        // Compatibility flags still parse.
+        let compat = Args::try_parse_from([
+            "baku2_server",
+            "--model",
+            "/models/hy41.gguf",
+            "--no-dualpipe",
+            "--keep-backbone-q8",
+        ])
+        .unwrap();
+        assert!(compat.no_dualpipe);
+        assert!(compat.keep_backbone_q8);
+        assert!(!compat.dualpipe);
+        assert!(!compat.compress_backbone_q4k);
+
+        // Defaults: DualPipe off, backbone kept in Q8_0.
+        let defaults =
+            Args::try_parse_from(["baku2_server", "--model", "/models/hy41.gguf"]).unwrap();
+        assert!(!defaults.dualpipe);
+        assert!(!defaults.no_dualpipe);
+        assert!(!defaults.compress_backbone_q4k);
+        assert!(!defaults.keep_backbone_q8);
+        assert_eq!(defaults.moe_cold_cap, None);
+        assert!(!(defaults.dualpipe && !defaults.no_dualpipe));
+        assert!(defaults.keep_backbone_q8 || !defaults.compress_backbone_q4k);
+
+        // `--no-dualpipe` overrides `--dualpipe`; `--keep-backbone-q8` wins
+        // over `--compress-backbone-q4k`.
+        let both = Args::try_parse_from([
+            "baku2_server",
+            "--model",
+            "/models/hy41.gguf",
+            "--dualpipe",
+            "--no-dualpipe",
+            "--compress-backbone-q4k",
+            "--keep-backbone-q8",
+        ])
+        .unwrap();
+        assert!(!(both.dualpipe && !both.no_dualpipe));
+        assert!(both.keep_backbone_q8 || !both.compress_backbone_q4k);
+    }
+
+    #[test]
     fn server_args_parse_new_flags() {
         let args = Args::try_parse_from([
             "baku2_server",
@@ -3291,7 +4520,7 @@ mod tests {
             "low",
         ])
         .unwrap();
-        assert_eq!(args.ubatch, 512);
+        assert_eq!(args.ubatch, Some(512));
         assert_eq!(args.default_max_tokens, 2048);
         assert!((args.default_temperature - 0.6).abs() < 1e-6);
         assert_eq!(

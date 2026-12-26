@@ -22,6 +22,18 @@ enum PreTokenizer {
     Llama4O200k,
     /// Legacy GPT-2 pre-tokenizer (`tokenizer.ggml.pre = "gpt2"`).
     Gpt2,
+    /// Tencent Hy4.1-flash / DeepSeek-3 style 3-stage split
+    /// (`tokenizer.ggml.pre = "hy_v4"`, `"hunyuan-dense"`, `"joyai-llm"`):
+    /// `num3` -> `cjk_run` -> `deepseek3`.
+    HyV4,
+}
+
+fn pre_tokenizer_from_name(name: Option<&str>) -> PreTokenizer {
+    match name.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("gpt2") | Some("gpt-2") => PreTokenizer::Gpt2,
+        Some("hy_v4") | Some("hunyuan-dense") | Some("joyai-llm") => PreTokenizer::HyV4,
+        _ => PreTokenizer::Llama4O200k,
+    }
 }
 
 /// Byte-level BPE tokenizer for Muse Glimmer 1.5.
@@ -75,15 +87,10 @@ impl BpeTokenizer {
         let pad = meta_u32(gguf, &["tokenizer.ggml.pad_token_id", "muse-glimmer.pad_token_id"])
             .unwrap_or(DEFAULT_PAD);
 
-        let pre_tokenizer = match gguf
-            .get_meta("tokenizer.ggml.pre")
-            .and_then(MetadataValue::as_str)
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("gpt2") | Some("gpt-2") => PreTokenizer::Gpt2,
-            _ => PreTokenizer::Llama4O200k,
-        };
+        let pre_tokenizer = pre_tokenizer_from_name(
+            gguf.get_meta("tokenizer.ggml.pre")
+                .and_then(MetadataValue::as_str),
+        );
 
         Ok(Self::build(
             tokens,
@@ -113,6 +120,27 @@ impl BpeTokenizer {
             DEFAULT_PAD,
             None,
             PreTokenizer::Llama4O200k,
+        )
+    }
+
+    /// Construct a tokenizer with an explicit `tokenizer.ggml.pre` name (tests).
+    #[cfg(test)]
+    pub fn from_vocab_for_test_with_pre(
+        tokens: Vec<String>,
+        merges: Vec<String>,
+        bos: u32,
+        eos: u32,
+        pre: &str,
+    ) -> Self {
+        Self::build(
+            tokens,
+            merges,
+            bos,
+            eos,
+            DEFAULT_EOT,
+            DEFAULT_PAD,
+            None,
+            pre_tokenizer_from_name(Some(pre)),
         )
     }
 
@@ -269,6 +297,7 @@ impl BpeTokenizer {
         let pieces = match self.pre_tokenizer {
             PreTokenizer::Llama4O200k => pretokenize_o200k(text),
             PreTokenizer::Gpt2 => pretokenize_gpt2(text),
+            PreTokenizer::HyV4 => pretokenize_hy_v4(text),
         };
         for piece in pieces {
             let ids = self.encode_piece(piece);
@@ -455,7 +484,9 @@ impl BpeTokenizer {
 }
 
 fn is_angle_special(tok: &str) -> bool {
-    tok.len() >= 4 && tok.starts_with("<|") && tok.ends_with("|>")
+    tok.len() >= 4
+        && ((tok.starts_with("<|") && tok.ends_with("|>"))
+            || (tok.starts_with("<｜") && tok.ends_with("｜>")))
 }
 
 fn string_array(gguf: &GgufFile, key: &str) -> Result<Vec<String>> {
@@ -815,6 +846,241 @@ fn pretokenize_gpt2(text: &str) -> Vec<&str> {
     pieces
 }
 
+/// Hy4.1-flash / DeepSeek-3 pre-tokenizer (`tokenizer.ggml.pre = "hy_v4"`,
+/// `"hunyuan-dense"`, `"joyai-llm"`).
+///
+/// Exact mirror of llama.cpp's 3-stage `llama_vocab_regex_split` pipeline:
+/// 1. `\p{N}{1,3}` (`num3`, digit runs grouped in chunks of 3 from the left,
+///    other text kept as gap pieces)
+/// 2. `[\u{4E00}-\u{9FA5}\u{3040}-\u{309F}\u{30A0}-\u{30FF}]+` (`cjk_run`,
+///    runs of CJK ideographs / Hiragana / Katakana)
+/// 3. `deepseek3`:
+///    - `[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+`
+///    - `[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+`
+///    - ` ?[\p{P}\p{S}]+[\r\n]*`
+///    - `\s*[\r\n]+|\s+(?!\S)|\s+`
+fn pretokenize_hy_v4(text: &str) -> Vec<&str> {
+    let mut stage1 = Vec::new();
+    split_num3(text, &mut stage1);
+    let mut stage2 = Vec::new();
+    for piece in stage1 {
+        split_cjk_run(piece, &mut stage2);
+    }
+    let mut stage3 = Vec::new();
+    for piece in stage2 {
+        split_deepseek3(piece, &mut stage3);
+    }
+    stage3
+}
+
+/// Stage 1: split digit runs into 1-3 digit chunks from the left, keeping all
+/// other text (gaps) as separate pieces.
+fn split_num3<'a>(text: &'a str, out: &mut Vec<&'a str>) {
+    let len = text.len();
+    let mut pos = 0usize;
+    let mut gap_start = 0usize;
+    while pos < len {
+        let ch = text[pos..].chars().next().unwrap();
+        if ch.is_numeric() {
+            if gap_start < pos {
+                out.push(&text[gap_start..pos]);
+            }
+            let mut run_end = pos;
+            for c in text[pos..].chars() {
+                if c.is_numeric() {
+                    run_end += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let mut chunk_start = pos;
+            while chunk_start < run_end {
+                let mut chunk_end = chunk_start;
+                for _ in 0..3 {
+                    let Some(c) = text[chunk_end..run_end].chars().next() else {
+                        break;
+                    };
+                    chunk_end += c.len_utf8();
+                }
+                out.push(&text[chunk_start..chunk_end]);
+                chunk_start = chunk_end;
+            }
+            pos = run_end;
+            gap_start = run_end;
+        } else {
+            pos += ch.len_utf8();
+        }
+    }
+    if gap_start < len {
+        out.push(&text[gap_start..len]);
+    }
+}
+
+/// Hiragana / Katakana / CJK unified ideographs range used by `cjk_run`
+/// (`一-龥぀-ゟ゠-ヿ` in llama-vocab.cpp).
+#[inline]
+fn is_hy_cjk(c: char) -> bool {
+    let u = c as u32;
+    (0x4E00..=0x9FA5).contains(&u)
+        || (0x3040..=0x309F).contains(&u)
+        || (0x30A0..=0x30FF).contains(&u)
+}
+
+/// Stage 2: split runs of CJK/Kana characters into whole pieces.
+fn split_cjk_run<'a>(text: &'a str, out: &mut Vec<&'a str>) {
+    let len = text.len();
+    let mut pos = 0usize;
+    let mut gap_start = 0usize;
+    while pos < len {
+        let ch = text[pos..].chars().next().unwrap();
+        if is_hy_cjk(ch) {
+            if gap_start < pos {
+                out.push(&text[gap_start..pos]);
+            }
+            let mut run_end = pos;
+            for c in text[pos..].chars() {
+                if is_hy_cjk(c) {
+                    run_end += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(&text[pos..run_end]);
+            pos = run_end;
+            gap_start = run_end;
+        } else {
+            pos += ch.len_utf8();
+        }
+    }
+    if gap_start < len {
+        out.push(&text[gap_start..len]);
+    }
+}
+
+#[inline]
+fn is_hy_crlf(c: char) -> bool {
+    c == '\r' || c == '\n'
+}
+
+#[inline]
+fn is_hy_letter(c: char) -> bool {
+    c.is_alphabetic()
+}
+
+#[inline]
+fn is_hy_letter_or_mark(c: char) -> bool {
+    c.is_alphabetic() || is_unicode_mark(c)
+}
+
+/// Approximation of `\p{P}\p{S}` (Unicode punctuation or symbol).
+#[inline]
+fn is_hy_punct_or_symbol(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_punctuation()
+    } else {
+        !c.is_alphanumeric()
+            && !c.is_whitespace()
+            && !is_unicode_mark(c)
+            && !c.is_control()
+    }
+}
+
+/// Try to match the leftmost alternative of `deepseek3` at byte offset `pos`.
+fn match_deepseek3_at(text: &str, pos: usize) -> Option<usize> {
+    let rest = &text[pos..];
+    let first = rest.chars().next()?;
+    let first_len = first.len_utf8();
+
+    // 1. [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+    if first.is_ascii_punctuation() {
+        let after = pos + 1;
+        let n = take_while_from(text, after, |c| c.is_ascii_alphabetic());
+        if n > 0 {
+            return Some(after + n);
+        }
+    }
+
+    // 2. [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+    // Greedy optional prefix first, then backtrack to no-prefix.
+    if !is_hy_crlf(first) && !is_hy_letter(first) && !is_hy_punct_or_symbol(first) {
+        let after = pos + first_len;
+        let n = take_while_from(text, after, is_hy_letter_or_mark);
+        if n > 0 {
+            return Some(after + n);
+        }
+    }
+    if is_hy_letter_or_mark(first) {
+        let n = take_while_from(text, pos, is_hy_letter_or_mark);
+        if n > 0 {
+            return Some(pos + n);
+        }
+    }
+
+    // 3. ?[\p{P}\p{S}]+[\r\n]*
+    if first == ' ' {
+        let after = pos + 1;
+        let n = take_while_from(text, after, is_hy_punct_or_symbol);
+        if n > 0 {
+            let end = after + n;
+            let nl = take_while_from(text, end, is_hy_crlf);
+            return Some(end + nl);
+        }
+    }
+    if is_hy_punct_or_symbol(first) {
+        let n = take_while_from(text, pos, is_hy_punct_or_symbol);
+        let end = pos + n;
+        let nl = take_while_from(text, end, is_hy_crlf);
+        return Some(end + nl);
+    }
+
+    // 4. \s*[\r\n]+ | \s+(?!\S) | \s+
+    if first.is_whitespace() {
+        let n = take_while_from(text, pos, char::is_whitespace);
+        let ws_end = pos + n;
+        // \s*[\r\n]+ : up through the last CR/LF in this whitespace run.
+        if let Some(rel_nl) = text[pos..ws_end].rfind(is_hy_crlf) {
+            let nl_ch = text[pos + rel_nl..ws_end].chars().next().unwrap();
+            return Some(pos + rel_nl + nl_ch.len_utf8());
+        }
+        // \s+(?!\S)
+        if ws_end == text.len() {
+            return Some(ws_end);
+        }
+        let last_ch = text[pos..ws_end].chars().last().unwrap();
+        let split = ws_end - last_ch.len_utf8();
+        if split > pos {
+            return Some(split);
+        }
+        // \s+
+        return Some(ws_end);
+    }
+
+    None
+}
+
+/// Stage 3: split each piece according to the `deepseek3` alternation.
+fn split_deepseek3<'a>(text: &'a str, out: &mut Vec<&'a str>) {
+    let len = text.len();
+    let mut pos = 0usize;
+    let mut gap_start = 0usize;
+    while pos < len {
+        if let Some(end) = match_deepseek3_at(text, pos) {
+            if gap_start < pos {
+                out.push(&text[gap_start..pos]);
+            }
+            out.push(&text[pos..end]);
+            pos = end;
+            gap_start = end;
+        } else {
+            let ch = text[pos..].chars().next().unwrap();
+            pos += ch.len_utf8();
+        }
+    }
+    if gap_start < len {
+        out.push(&text[gap_start..len]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1000,5 +1266,105 @@ mod tests {
             pretokenize_o200k("日本語テスト1234\n\n  hello"),
             vec!["日本語テスト", "123", "4", "\n\n", " ", " hello"]
         );
+    }
+
+    #[test]
+    fn pretokenize_hy_v4_three_stage_split() {
+        // ASCII punctuation + letters.
+        assert_eq!(
+            pretokenize_hy_v4("@example.com"),
+            vec!["@example", ".com"]
+        );
+        assert_eq!(pretokenize_hy_v4("foo_bar"), vec!["foo", "_bar"]);
+        assert_eq!(pretokenize_hy_v4("<tag>"), vec!["<tag", ">"]);
+        assert_eq!(
+            pretokenize_hy_v4("hello, world!"),
+            vec!["hello", ",", " world", "!"]
+        );
+
+        // Digit runs are split into groups of up to 3 from the left.
+        assert_eq!(pretokenize_hy_v4("1234"), vec!["123", "4"]);
+        assert_eq!(
+            pretokenize_hy_v4("foo12345bar"),
+            vec!["foo", "123", "45", "bar"]
+        );
+        assert_eq!(pretokenize_hy_v4("a1b"), vec!["a", "1", "b"]);
+
+        // CJK ideographs, Hiragana, Katakana runs, and fullwidth punctuation.
+        assert_eq!(
+            pretokenize_hy_v4("こんにちは世界！テスト"),
+            vec!["こんにちは世界", "！", "テスト"]
+        );
+        assert_eq!(pretokenize_hy_v4("hello世界"), vec!["hello", "世界"]);
+        assert_eq!(
+            pretokenize_hy_v4("日本語テスト1234\n\n  hello"),
+            vec!["日本語テスト", "123", "4", "\n\n", " ", " hello"]
+        );
+
+        // Whitespace/newline rules.
+        assert_eq!(
+            pretokenize_hy_v4("hello   world"),
+            vec!["hello", "  ", " world"]
+        );
+        assert_eq!(pretokenize_hy_v4("a\n\nb"), vec!["a", "\n\n", "b"]);
+        assert_eq!(pretokenize_hy_v4("a \n b"), vec!["a", " \n", " b"]);
+
+        // Multi-byte characters must not be split mid-UTF-8.
+        let joined: String = pretokenize_hy_v4("こんにちは😀abc123").concat();
+        assert_eq!(joined, "こんにちは😀abc123");
+    }
+
+    fn hy_v4_test_tokenizer() -> (BpeTokenizer, u32) {
+        let mut tokens = byte_tokens();
+        let special = "<｜hy_start:opensource｜>".to_string();
+        let special_id = tokens.len() as u32;
+        tokens.push(special);
+        let bos = tokens.len() as u32;
+        tokens.push("<|begin_of_text|>".to_string());
+        let eos = tokens.len() as u32;
+        tokens.push("<|end_of_text|>".to_string());
+        let tok = BpeTokenizer::from_vocab_for_test_with_pre(
+            tokens,
+            Vec::new(),
+            bos,
+            eos,
+            "hy_v4",
+        );
+        (tok, special_id)
+    }
+
+    #[test]
+    fn hy_v4_roundtrip_and_special_token_and_no_bos() {
+        let (tok, special_id) = hy_v4_test_tokenizer();
+
+        // add_bos_token = false: encode(text, false) must not prepend BOS.
+        let pieces = pretokenize_hy_v4("hello世界1234");
+        assert_eq!(pieces, vec!["hello", "世界", "123", "4"]);
+        let encoded = tok.encode("hello世界1234", false);
+        assert!(!encoded.is_empty());
+        assert_ne!(encoded[0], tok.bos_id());
+        assert_eq!(tok.decode(&encoded), "hello世界1234");
+
+        let with_bos = tok.encode("hello世界1234", true);
+        assert_eq!(with_bos[0], tok.bos_id());
+        assert_eq!(tok.decode(&with_bos), "hello世界1234");
+
+        for text in [
+            "hello, world! 1234567",
+            "foo_bar@example.com",
+            "こんにちは世界！テスト 123",
+            "line1\nline2\n\n  indented",
+            "emoji 😀 test",
+        ] {
+            let enc = tok.encode(text, false);
+            assert_eq!(tok.decode(&enc), text, "roundtrip failed for {text:?}");
+        }
+
+        // Hy4.1 special token literal is matched as one id and skipped on decode.
+        let text = "<｜hy_start:opensource｜>hello";
+        let encoded = tok.encode(text, false);
+        assert_eq!(encoded[0], special_id);
+        assert_eq!(tok.decode(&encoded), "hello");
+        assert!(tok.is_special_token(special_id));
     }
 }

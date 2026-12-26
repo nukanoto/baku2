@@ -1,6 +1,8 @@
 # baku2
 
-`baku2` is a dedicated **Rust + SM86 CUDA** inference engine for **Meta Muse Glimmer 1.5 30B** (GGUF `Q4_K_L`, e.g. `Muse-Glimmer-1.5-30B-Heretic-Q4_K_L.gguf`) targeting **NVIDIA RTX 3090 (SM86, 24 GiB VRAM)**, with native **DFlash-2 speculative decoding**.
+`baku2` is a dedicated **Rust + SM86 CUDA + AVX-512 VNNI** inference engine targeting **NVIDIA RTX 3090 (SM86, 24 GiB VRAM)**, supporting:
+1. **Meta Muse Glimmer 1.5 30B** (GGUF `Q4_K_L`, up to 720K context, continuous batching, native **DFlash-2** speculative decoding).
+2. **Tencent Hy4.1-flash 220B / 12B-active MoE** (`hy_v4_flash` GGUF `IQ3_S` / `IQ3_XXS` / `IQ2_S` / `IQ2_XXS` / `IQ4_XS` / `Q4_K_M`, hybrid GPU+CPU+NVMe Engram, non-uniform Hot-Expert VRAM cache, native **DFly2.1** greedy & sampled speculative decoding + zero-cost Prompt Lookup).
 
 All host orchestration is Rust. Performance-critical GPU compute lives in handwritten SM86 CUDA kernels compiled by `build.rs` with `nvcc -arch=sm_86 -O3 --use_fast_math` and linked statically through a small `extern "C"` boundary (`kernels/baku2_cuda.h`, `kernels/dflash2_cuda.h`). There are no PyTorch, Candle, or ggml runtime dependencies.
 
@@ -221,4 +223,47 @@ The test suite verifies:
 7. DFlash-2 kernels: BF16 linear, dynamic 2-tap conv, QK-norm/NORM-RoPE, KV injection, non-causal SWA attention, and selector lattice greedy walk.
 8. `Q4_K` GEMV bandwidth and `Q4_K` GEMM (M=512) throughput microbenchmarks.
 
-When running tests against the real model on `gpu4u`, mount the model read-only and avoid touching the live serving containers (`muse-glimmer-1.5`, `bifrost`, `bifrost-caddy`).
+When running tests against the real model on `gpu4u`, mount the model read-only and avoid touching the live serving containers (`hy41-flash`, `muse-glimmer-1.5`, `baku2-swap`, `bifrost`, `bifrost-caddy`).
+
+---
+
+## Tencent Hy4.1-flash 220B (`hy_v4_flash`) Hybrid Engine
+
+Dedicated hybrid **RTX 3090 (24 GiB VRAM) + AVX-512 VNNI CPU + PCIe NVMe Engram** engine for split-GGUF `Hy4.1-flash` models (`IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XXS`, `IQ4_XS`, `Q4_K_M`, etc.):
+
+- **Hybrid Execution**: All attention/MLA/iHC/shared-expert/router/`lm_head` layers + dynamically allocated per-layer Hot-Expert VRAM cache (`4,500–5,500` experts) run on SM86 CUDA with full 42-layer CUDA Graphs (`pre_gpu` + `mid_gpu` + `post_gpu` + `head`, in-graph D2H/H2D) overlapped concurrently with AVX-512 VNNI CPU MoE (`kernels/cpu_moe.cpp`, `MADV_HUGEPAGE`).
+- **NVMe Engram**: Asynchronous multi-worker `pread` lookup over the 35.6 GB Part-2 `IQ4_NL` Engram shard (`POSIX_FADV_RANDOM` + sharded host cache, `< 1 ms` wait).
+- **Native DFly2.1 Speculative Decoding + Prompt Lookup**: On-load `Q4_K_REPACK` compression (`458.7 MiB`), MLA + per-slot Logit-Correction CUDA Graphs (`~2.1 ms`), empirical throughput-optimal dynamic draft length (`draft_n=7`), exact Dirac-delta Leviathan rejection sampling with GPU `topk_batch_f32` for `temperature > 0`, and zero-cost N-gram Prompt Lookup.
+- **Verify-Step-Deduplicated Hot-Expert Cache**: Calibrated via `--calibrate-hot-experts` with 3-timescale conversational adaptation (top 55% core protected + 45% adaptive slots).
+- **Opt-in Weight-Mass Cold Pruning (`--moe-cold-mass`)**: Keeps 100% of GPU-hot experts plus highest-weight CPU cold experts up to a target router weight fraction (e.g. `0.90`), with zero-DDR4-cost batch-union recovery across verify batches.
+
+### Measured `Hy4.1-flash-IQ3_S` Performance (`gpu4u` RTX 3090 + Xeon W-2295, `--cpu-threads 18`)
+
+| Preset | Quality vs Exact | Short Prompt | Rust Coding | 1024-tok Context | 1024-tok Prefill |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **`IQ3_S` Exact (16/16)** | Lossless 16/16 MoE (Xylolabs KL `0.027–0.047` vs BF16) | **32.8 tok/s** | **31.7 tok/s** | **44.3 tok/s** | 157.8 tok/s |
+| **`IQ3_S` + `--moe-cold-mass 0.90`** | Minimal pruning (`+0.043` KL, Top-5 `99.6%`) | **41.5 tok/s** | **36.9 tok/s** | **55.8 tok/s** | **183.3 tok/s** |
+| **`IQ3_S` + `--moe-cold-mass 0.85`** | Light pruning (`+0.097` KL, Top-5 `99.3%`) | **45.3 tok/s** | **41.5 tok/s** | 33.9 tok/s | **195.4 tok/s** |
+
+### Hy4.1-flash Usage
+
+```bash
+# Calibrate verify-step-deduplicated hot-expert profile once
+./target/release/baku2_cli \
+  --model /models/Hy4.1-flash-IQ3_S-00001-of-00002.gguf \
+  --cpu-threads 18 \
+  --calibrate-hot-experts /models/hot_experts_iq3s.json
+
+# Serve OpenAI (/v1/chat/completions, /v1/responses) with 128K context
+./target/release/baku2_server \
+  --model /models/Hy4.1-flash-IQ3_S-00001-of-00002.gguf \
+  --hot-experts /models/hot_experts_iq3s.json \
+  --moe-cold-mass 0.90 \
+  --cpu-threads 18 \
+  --max-ctx 131072 \
+  --ubatch 512 \
+  --default-max-tokens 16384 \
+  --default-temperature 0.7 \
+  --alias Hy4.1-flash \
+  --host 0.0.0.0 --port 8080
+```
