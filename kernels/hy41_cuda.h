@@ -590,6 +590,108 @@ int baku2_dfly_logit_add_and_conf(
     int conf_with_lc,
     void* stream);
 
+// ============================================================================
+// 6. Interleaved M-RoPE (IMROPE, LLAMA_ROPE_TYPE_IMROPE) variants
+// ============================================================================
+// Hy4.1-flash multimodal uses interleaved M-RoPE with sections [sec0, sec1,
+// sec2, 0] (e.g. [12, 10, 10, 0] for 32 pairs / qk_rope_dim = 64).
+// For rotary pair index `pair` and token M-RoPE triple (pt, py, px) read from
+// mrope_pos_dev[t * 3 + {0, 1, 2}]:
+//   if (pair % 3 == 1 && pair < 3 * sec1) pos = py
+//   else if (pair % 3 == 2 && pair < 3 * sec2) pos = px
+//   else pos = pt
+// When pt == py == px == p this is identical to standard 1D RoPE at position p.
+// All functions mirror their non-M-RoPE counterparts with the per-pair rotary
+// position above; slot / cache indexing still uses the linear position arrays.
+
+// Absorb wk_b into q_nope + IMROPE on q_pe -> q_full_f16 [n_tokens, n_head, kv_lora_rank + qk_rope_dim].
+// mrope_pos_dev: [n_tokens, 3] (int32: pt, py, px).
+int baku2_hy41_mla_q_absorb_mrope(
+    const void* q_raw_f16,
+    const void* wk_b,
+    int wk_b_dtype,
+    const int32_t* mrope_pos_dev,
+    int sec0,
+    int sec1,
+    int sec2,
+    void* q_full_f16,
+    int n_tokens,
+    int n_head,
+    int qk_nope_dim,
+    int qk_rope_dim,
+    int kv_lora_rank,
+    float rope_theta,
+    void* stream);
+
+// RMSNorm kv_cmpr[kv_lora_rank] + IMROPE on k_pe[qk_rope_dim] -> write
+// [kv_lora_rank + qk_rope_dim] FP16 to kv_cache. Cache slot is derived from
+// positions_dev (slot = pos % cache_cap if is_swa, else slot = pos);
+// rotary angles use mrope_pos_dev[t * 3 + {0, 1, 2}].
+int baku2_hy41_mla_kv_norm_mrope_write(
+    const void* kv_cmpr_pe_f16,
+    const float* kv_norm_w_f32,
+    const int32_t* positions_dev,
+    const int32_t* mrope_pos_dev,
+    int sec0,
+    int sec1,
+    int sec2,
+    void* kv_cache_f16,
+    int n_tokens,
+    int kv_lora_rank,
+    int qk_rope_dim,
+    float rms_eps,
+    float rope_theta,
+    int is_swa,
+    int cache_cap,
+    void* stream);
+
+// IndexPool step 1 with IMROPE: rotate trailing qk_rope_dim of iq_raw using
+// mrope_pos_dev[t * 3 + {0, 1, 2}] -> iq_rot_f32 [n_tokens, n_idx_head, n_idx_dim];
+// RMSNorm ik_raw -> iv, ig -> write [iv, ig] (FP16) into lid_cache[positions_dev[t]].
+int baku2_hy41_indexer_prep_mrope(
+    const void* iq_raw_f16,
+    const void* ik_raw_f16,
+    const float* k_norm_w_f32,
+    const float* comp_val_w_f32,
+    const float* comp_gate_w_f32,
+    const int32_t* positions_dev,
+    const int32_t* mrope_pos_dev,
+    int sec0,
+    int sec1,
+    int sec2,
+    float* iq_rot_f32,
+    void* lid_cache_f16,
+    int n_tokens,
+    int n_idx_head,
+    int n_idx_dim,
+    int qk_rope_dim,
+    float rms_eps,
+    float rope_theta,
+    int cache_cap,
+    void* stream);
+
+// IndexPool step 2 with IMROPE: build pooled keys for pools [pool_start .. pool_end)
+// into pool_k_cache_f16. pool_mrope_pos_dev is indexed by global pool index g:
+// pool_mrope_pos_dev[g * 3 + {0, 1, 2}] supplies the IMROPE position triple used
+// to rotate the trailing qk_rope_dim of pooled key g.
+int baku2_hy41_indexer_build_pools_mrope(
+    const void* lid_cache_f16,
+    const float* comp_ape_f32,
+    const float* comp_norm_w_f32,
+    const int32_t* pool_mrope_pos_dev,
+    int sec0,
+    int sec1,
+    int sec2,
+    void* pool_k_cache_f16,
+    int pool_start,
+    int pool_end,
+    int kpool,
+    int n_idx_dim,
+    int qk_rope_dim,
+    float rms_eps,
+    float rope_theta,
+    void* stream);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1162,6 +1162,7 @@ mod tests {
             v_head_dim: 8,
             rope_theta_dsa: 1e7,
             rope_theta_swa: 1e4,
+            rope_sections: [12, 10, 10, 0],
             swa_window: 16,
             swa_pattern: vec![false],
             indexer_layers: vec![false],

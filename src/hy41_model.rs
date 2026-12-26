@@ -27,8 +27,10 @@ use crate::cuda_ffi::{
     gate_sigmoid_mul_f16, hy41_add_ihc_post_add, hy41_bf16_linear_f32, hy41_cast_f16_to_f32,
     hy41_embd_to_streams_f32, hy41_engram_gate_add, hy41_engram_norm_rows, hy41_f32_linear_f32,
     hy41_ihc_head_norm, hy41_ihc_post_add, hy41_ihc_pre_norm, hy41_indexer_build_pools,
-    hy41_indexer_prep, hy41_indexer_select_pools, hy41_merge_routed_f32_to_f16,
-    hy41_mla_attention_f16, hy41_mla_kv_norm_rope_write, hy41_mla_q_absorb_rope,
+    hy41_indexer_build_pools_mrope, hy41_indexer_prep, hy41_indexer_prep_mrope,
+    hy41_indexer_select_pools, hy41_merge_routed_f32_to_f16,
+    hy41_mla_attention_f16, hy41_mla_kv_norm_mrope_write, hy41_mla_kv_norm_rope_write,
+    hy41_mla_q_absorb_mrope, hy41_mla_q_absorb_rope,
     hy41_mla_v_absorb, hy41_moe_experts_gpu, hy41_moe_experts_gpu_cached, hy41_moe_router,
     hy41_split_qkvg_f16, linear_quant_f16, linear_quant_f32, repack_quant_bytes,
     repack_quant_weights, rms_norm_f16, topk_batch_f32, CublasHandle, CudaEvent, CudaGraph,
@@ -62,6 +64,29 @@ pub const VERIFY_TOPK_MAX: usize = 64;
 const DFLY_VRAM_RESERVE_BYTES: usize = 680 * 1024 * 1024;
 /// Maximum number of tokens per DualPipe microbatch (`MAX_VERIFY_ROWS / 2`).
 const DUALPIPE_MAX_MB_TOKENS: usize = MAX_VERIFY_ROWS / 2;
+
+/// Sentinel token id for image-token positions in a multimodal prompt.
+///
+/// Engram's `token_map.get(token)` returns `None` for any id `>= token_map.len()`
+/// (including `u32::MAX`), which hashes as `HY_V4_FLASH_ENGRAM_DEAD` and emits
+/// `valid = 0.0` so image positions contribute no Engram memory rows.
+pub const ENGRAM_DEAD_TOKEN: u32 = u32::MAX;
+
+/// Multimodal prompt ready for [`Hy41Model::prefill_multimodal`].
+///
+/// * `tokens`: token ids; image-span positions carry [`ENGRAM_DEAD_TOKEN`].
+/// * `mrope_pos`: per-token interleaved M-RoPE `(t, y, x)` positions.
+/// * `next_rope_pos`: scalar RoPE position following the last token (used to
+///   derive `rope_delta = tokens.len() - next_rope_pos` for post-image decode).
+/// * `image_spans`: `(start_token_idx, n_tokens, embd_f16_bits)` per image,
+///   where `embd_f16_bits.len() == n_tokens * n_embd`.
+#[derive(Debug, Clone)]
+pub struct MultimodalPrompt {
+    pub tokens: Vec<u32>,
+    pub mrope_pos: Vec<[i32; 3]>,
+    pub next_rope_pos: i32,
+    pub image_spans: Vec<(usize, usize, Vec<u16>)>,
+}
 
 /// Loading options for [`Hy41Model::load`].
 #[derive(Debug, Clone)]
@@ -116,6 +141,10 @@ pub struct Hy41LoadOptions {
     /// When `false` (legacy `--dfly-policy cum`), the cumulative `--dfly-conf`
     /// cutoff is used instead.
     pub dfly_dynamic_len: bool,
+    /// Additional VRAM bytes to reserve when sizing the hot-expert cache
+    /// (e.g. `VISION_VRAM_RESERVE_BYTES` when a vision encoder will be loaded
+    /// after the language model). Default `0`.
+    pub extra_vram_reserve_bytes: usize,
 }
 
 impl Default for Hy41LoadOptions {
@@ -138,6 +167,7 @@ impl Default for Hy41LoadOptions {
             moe_cold_mass: None,
             use_prompt_lookup: true,
             dfly_dynamic_len: true,
+            extra_vram_reserve_bytes: 0,
         }
     }
 }
@@ -2321,6 +2351,10 @@ struct Hy41Workspace {
     verify_topk_vals: DeviceBuf,
     verify_topk_ids_host: PinnedHostBuf,
     verify_topk_vals_host: PinnedHostBuf,
+    /// Per-token interleaved M-RoPE `(t, y, x)` positions `[ubatch, 3]` i32.
+    mrope_pos_dev: DeviceBuf,
+    /// Per-pool M-RoPE positions indexed by global pool index `g` `[max_pools+1, 3]` i32.
+    pool_mrope_pos_dev: DeviceBuf,
     moe_slot_ids: DeviceBuf,
     moe_slot_ids_host: PinnedHostBuf,
     /// Persistent hot/cold partition scratch (`[2][ubatch * top_k]` i32) reused
@@ -2349,6 +2383,10 @@ impl Hy41Workspace {
             4,
             "verify_topk staging",
         )?;
+        let mrope_pos_bytes = mul_bytes(ubatch.max(1) * 3, 4, "mrope_pos_dev")?;
+        let max_pools_plus_one = max_pools_for(cfg).saturating_add(1);
+        let pool_mrope_pos_bytes =
+            mul_bytes(max_pools_plus_one * 3, 4, "pool_mrope_pos_dev")?;
         Ok(Self {
             token_ids: alloc_dev(s.token_ids, "token_ids")?,
             positions: alloc_dev(s.positions, "positions")?,
@@ -2431,6 +2469,8 @@ impl Hy41Workspace {
                 .context("allocating pinned verify_topk_ids host buffer")?,
             verify_topk_vals_host: PinnedHostBuf::new(verify_topk_bytes)
                 .context("allocating pinned verify_topk_vals host buffer")?,
+            mrope_pos_dev: alloc_dev(mrope_pos_bytes, "mrope_pos_dev")?,
+            pool_mrope_pos_dev: alloc_dev(pool_mrope_pos_bytes, "pool_mrope_pos_dev")?,
             moe_slot_ids: alloc_dev(s.moe_slot_ids, "moe_slot_ids")?,
             moe_slot_ids_host: PinnedHostBuf::new(s.moe_slot_ids_host)
                 .context("allocating pinned moe_slot_ids host buffer")?,
@@ -2493,6 +2533,8 @@ impl Hy41Workspace {
             + self.argmax_batch.bytes()
             + self.verify_topk_ids.bytes()
             + self.verify_topk_vals.bytes()
+            + self.mrope_pos_dev.bytes()
+            + self.pool_mrope_pos_dev.bytes()
             + self.moe_slot_ids.bytes()
     }
 }
@@ -3905,6 +3947,12 @@ pub struct Hy41Model {
 
     current_pos: usize,
     cached_tokens: Vec<u32>,
+    /// `0` for pure-text sequences; `(kv_len as i32) - next_rope_pos` after a
+    /// multimodal prefill so post-image decode uses `[kv_pos - rope_delta; 3]`.
+    rope_delta: i32,
+    /// M-RoPE `[t, y, x]` of the first token of each KV pool `g = 0, 1, ...`
+    /// (indexed by global pool index for the IndexPool M-RoPE builder).
+    pool_mrope_pos: Vec<[i32; 3]>,
 
     // Phase 2: dynamic per-layer hot-expert cache stats/state
     hot_cache_slots: usize,
@@ -4003,6 +4051,15 @@ pub struct Hy41Model {
 
     /// Lazily initialized `BAKU2_GPU_TRACE=1` event profiler (`None` when off).
     gpu_trace: Option<GpuTrace>,
+}
+
+/// Per-chunk M-RoPE metadata for `forward_chunk_impl` (multimodal prefill).
+struct MmChunk<'a> {
+    /// Per-token `(t, y, x)` positions for the chunk.
+    pos: &'a [[i32; 3]],
+    /// Optional per-chunk-token embedding overrides (`Some(row)` replaces the
+    /// token embedding lookup for that chunk-local index).
+    embd_overrides: Option<&'a [Option<&'a [u16]>]>,
 }
 
 /// Which target head outputs a forward pass should compute.
@@ -4765,6 +4822,8 @@ impl Hy41Model {
             cpu_moe_bytes: 0,
             current_pos: 0,
             cached_tokens: Vec::new(),
+            rope_delta: 0,
+            pool_mrope_pos: Vec::new(),
             hot_cache_slots: 0,
             hot_cache_min_slots: 0,
             hot_cache_total_experts: 0,
@@ -4837,7 +4896,8 @@ impl Hy41Model {
                     DFLY_VRAM_RESERVE_BYTES
                 } else {
                     0
-                };
+                }
+                .saturating_add(opts.extra_vram_reserve_bytes);
                 let fixed = base_vram + VRAM_HEADROOM_MIB * 1024 * 1024 + reserve;
                 let remaining = if std::env::var("BAKU2_VRAM_MB").is_err() {
                     match cuda_mem_info() {
@@ -5264,6 +5324,8 @@ impl Hy41Model {
     pub fn reset_cache(&mut self) -> Result<()> {
         self.current_pos = 0;
         self.cached_tokens.clear();
+        self.rope_delta = 0;
+        self.pool_mrope_pos.clear();
         self.prompt_lookup.reset();
         self.spec_rng_seed = None;
         for c in self.indexer_caches.iter_mut().flatten() {
@@ -5365,6 +5427,9 @@ impl Hy41Model {
 
     fn prefill_from(&mut self, tokens: &[u32], start: usize) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
+        // Text-only prefill always uses scalar 1D RoPE positions.
+        self.rope_delta = 0;
+        self.pool_mrope_pos.clear();
         let total = tokens.len();
         ensure!(
             start + total <= self.cfg.max_ctx,
@@ -5416,6 +5481,140 @@ impl Hy41Model {
             offset += chunk;
         }
         last_logits.ok_or_else(|| anyhow!("prefill produced no logits"))
+    }
+
+    /// Prefill a multimodal prompt (text + image embedding spans) from a clean
+    /// cache and return the last-token logits.
+    ///
+    /// Always clears the KV/IndexPool/prefix cache so text prefix caching can
+    /// never confuse image embeddings with text tokens. Sets `rope_delta` for
+    /// subsequent decode and populates per-pool M-RoPE positions for IndexPool.
+    pub fn prefill_multimodal(&mut self, mm: &MultimodalPrompt) -> Result<Vec<f32>> {
+        let total = mm.tokens.len();
+        ensure!(total > 0, "multimodal prompt must contain at least one token");
+        ensure!(
+            mm.tokens.len() == mm.mrope_pos.len(),
+            "multimodal prompt tokens.len()={} != mrope_pos.len()={}",
+            mm.tokens.len(),
+            mm.mrope_pos.len()
+        );
+        ensure!(
+            total <= self.cfg.max_ctx,
+            "multimodal prompt length {total} exceeds max_ctx {}",
+            self.cfg.max_ctx
+        );
+        let n_embd = self.cfg.n_embd;
+        let n_vocab = self.cfg.n_vocab;
+
+        // Validate image spans: in-bounds, non-overlapping, exact embedding size.
+        let mut spans: Vec<(usize, usize, &[u16])> = Vec::with_capacity(mm.image_spans.len());
+        for (span_idx, (start, len, embd)) in mm.image_spans.iter().enumerate() {
+            ensure!(*len > 0, "image span {span_idx} has zero length");
+            let expected = len
+                .checked_mul(n_embd)
+                .ok_or_else(|| anyhow!("image span {span_idx} embedding size overflow"))?;
+            ensure!(
+                embd.len() == expected,
+                "image span {span_idx} embd_f16 len {} != len {len} * n_embd {n_embd} ({expected})",
+                embd.len()
+            );
+            let end = start
+                .checked_add(*len)
+                .ok_or_else(|| anyhow!("image span {span_idx} range overflow"))?;
+            ensure!(
+                end <= total,
+                "image span {span_idx} range {start}..{end} exceeds token count {total}"
+            );
+            spans.push((*start, *len, embd.as_slice()));
+        }
+        spans.sort_by_key(|s| s.0);
+        let mut prev_end = 0usize;
+        for (i, &(start, len, _)) in spans.iter().enumerate() {
+            ensure!(
+                start >= prev_end,
+                "image span {i} at {start} overlaps previous span ending at {prev_end}"
+            );
+            prev_end = start + len;
+        }
+        // Non-image tokens must be valid vocabulary ids.
+        let mut span_cursor = 0usize;
+        for (i, &token) in mm.tokens.iter().enumerate() {
+            while span_cursor < spans.len() && i >= spans[span_cursor].0 + spans[span_cursor].1 {
+                span_cursor += 1;
+            }
+            let in_span =
+                span_cursor < spans.len() && i >= spans[span_cursor].0 && i < spans[span_cursor].0 + spans[span_cursor].1;
+            if !in_span {
+                ensure!(
+                    (token as usize) < n_vocab,
+                    "token id {token} at index {i} out of range 0..{n_vocab}"
+                );
+            }
+        }
+
+        // Clean cache: multimodal turns never reuse text prefix cache state.
+        self.reset_cache()?;
+        self.rope_delta = total as i32 - mm.next_rope_pos;
+        let kpool = self.cfg.indexer_kpool.max(1);
+        self.pool_mrope_pos.clear();
+        for idx in (0..total).step_by(kpool) {
+            self.pool_mrope_pos.push(mm.mrope_pos[idx]);
+        }
+
+        let safe_chunk = self.swa_safe_chunk();
+        let mut offset = 0usize;
+        let mut last_logits: Option<Vec<f32>> = None;
+        while offset < total {
+            let chunk = (total - offset)
+                .min(self.ubatch_max)
+                .min(safe_chunk)
+                .max(1);
+            let chunk_tokens = &mm.tokens[offset..offset + chunk];
+            let chunk_mrope = &mm.mrope_pos[offset..offset + chunk];
+
+            // Build per-chunk embedding overrides for any intersecting image spans.
+            let mut overrides: Vec<Option<&[u16]>> = vec![None; chunk];
+            for &(start, len, embd) in &spans {
+                let end = start + len;
+                if end <= offset || start >= offset + chunk {
+                    continue;
+                }
+                let lo = start.max(offset);
+                let hi = end.min(offset + chunk);
+                for abs in lo..hi {
+                    let local = abs - offset;
+                    let row_idx = abs - start;
+                    overrides[local] =
+                        Some(&embd[row_idx * n_embd..(row_idx + 1) * n_embd]);
+                }
+            }
+
+            let prev = PrevTokens::from_cached(&self.cached_tokens, self.cfg.engram_ngram_size);
+            let is_last = offset + chunk == total;
+            let mc = MmChunk {
+                pos: chunk_mrope,
+                embd_overrides: Some(&overrides),
+            };
+            self.forward_chunk_impl(
+                chunk_tokens,
+                offset,
+                prev.as_slice(),
+                if is_last {
+                    LogitsMode::LastOnly
+                } else {
+                    LogitsMode::None
+                },
+                Some(&mc),
+            )
+            .with_context(|| format!("multimodal prefill positions {offset}..{}", offset + chunk))?;
+            self.cached_tokens.extend_from_slice(chunk_tokens);
+            self.current_pos = offset + chunk;
+            if is_last {
+                last_logits = Some(self.read_logits()?);
+            }
+            offset += chunk;
+        }
+        last_logits.ok_or_else(|| anyhow!("multimodal prefill produced no logits"))
     }
 
     /// Decode one token at absolute position `pos`, returning full logits.
@@ -5872,6 +6071,13 @@ impl Hy41Model {
         }
         let prev = PrevTokens::from_cached(&self.cached_tokens, self.cfg.engram_ngram_size);
 
+        // Multimodal turns (rope_delta != 0) use shifted M-RoPE decode
+        // positions that DFly2.1's 1D-RoPE drafter does not model; fall back
+        // to exact M=1 target decoding for these turns.
+        if self.rope_delta != 0 {
+            return self.fallback_greedy_spec_step(seed_token, pos0, prev.as_slice());
+        }
+
         let (drafts, used_lookup) =
             self.propose_spec_drafts(seed_token, pos0, draft_n, conf_thresh)?;
         if drafts.is_empty() {
@@ -5953,6 +6159,28 @@ impl Hy41Model {
             self.cached_tokens.clear();
         }
         let prev = PrevTokens::from_cached(&self.cached_tokens, self.cfg.engram_ngram_size);
+
+        // Multimodal turns (rope_delta != 0) use shifted M-RoPE decode
+        // positions; fall back to exact M=1 target decoding.
+        if self.rope_delta != 0 {
+            let graphs_before = self.cuda_graph_captured_count();
+            let t_fb = std::time::Instant::now();
+            self.forward_chunk(&[seed_token], pos0, prev.as_slice(), LogitsMode::LastOnly)
+                .with_context(|| format!("sampled M-RoPE fallback at position {pos0}"))?;
+            let logits = self.read_logits()?;
+            let bonus = sampler.sample(&logits);
+            self.cached_tokens.push(seed_token);
+            self.current_pos = pos0 + 1;
+            let verify_ms = t_fb.elapsed().as_secs_f64() * 1000.0;
+            self.update_verify_ema(1, verify_ms, graphs_before);
+            self.note_decode_step(1);
+            self.maybe_adaptive_promote_and_decay()?;
+            return Ok(Hy41SpecStepResult {
+                tokens: vec![bonus],
+                n_drafted: 0,
+                n_accepted: 0,
+            });
+        }
 
         let (drafts, used_lookup) =
             self.propose_spec_drafts(seed_token, pos0, draft_n, conf_thresh)?;
@@ -7835,6 +8063,17 @@ impl Hy41Model {
         prev_tokens: &[u32],
         logits_mode: LogitsMode,
     ) -> Result<()> {
+        self.forward_chunk_impl(tokens, pos_start, prev_tokens, logits_mode, None)
+    }
+
+    fn forward_chunk_impl(
+        &mut self,
+        tokens: &[u32],
+        pos_start: usize,
+        prev_tokens: &[u32],
+        logits_mode: LogitsMode,
+        mm_chunk: Option<&MmChunk<'_>>,
+    ) -> Result<()> {
         let n_tokens = tokens.len();
         ensure!(n_tokens > 0, "empty forward batch");
         if logits_mode == LogitsMode::AllRows {
@@ -7843,7 +8082,9 @@ impl Hy41Model {
                 "verification batch of {n_tokens} rows exceeds MAX_VERIFY_ROWS {MAX_VERIFY_ROWS}"
             );
         }
+        let mrope_active = mm_chunk.is_some() || self.rope_delta != 0;
         if self.use_dualpipe
+            && !mrope_active
             && self.hot_mode
             && n_tokens >= 4
             && n_tokens <= MAX_VERIFY_ROWS
@@ -7891,6 +8132,67 @@ impl Hy41Model {
         };
         self.upload_tokens_and_positions(tokens, positions)?;
 
+        // Interleaved M-RoPE positions: supplied by multimodal prefill chunks,
+        // or derived as uniform `[kv_pos - rope_delta; 3]` for post-image decode.
+        let rope_sections = [
+            self.cfg.rope_sections[0],
+            self.cfg.rope_sections[1],
+            self.cfg.rope_sections[2],
+        ];
+        let mut mrope_pos_vec: Vec<[i32; 3]> = Vec::new();
+        if let Some(mc) = mm_chunk {
+            ensure!(
+                mc.pos.len() == n_tokens,
+                "M-RoPE position count {} != token count {n_tokens}",
+                mc.pos.len()
+            );
+            mrope_pos_vec.extend_from_slice(mc.pos);
+        } else if self.rope_delta != 0 {
+            let kpool = self.cfg.indexer_kpool.max(1);
+            let max_pools_plus_one = max_pools_for(&self.cfg).saturating_add(1);
+            for i in 0..n_tokens {
+                let kv_pos = pos_start + i;
+                let p = kv_pos as i32 - self.rope_delta;
+                if kv_pos % kpool == 0 {
+                    let g = kv_pos / kpool;
+                    if g < max_pools_plus_one {
+                        if g == self.pool_mrope_pos.len() {
+                            self.pool_mrope_pos.push([p, p, p]);
+                        } else if g < self.pool_mrope_pos.len() {
+                            self.pool_mrope_pos[g] = [p, p, p];
+                        }
+                    }
+                }
+                mrope_pos_vec.push([p, p, p]);
+            }
+        }
+        if mrope_active {
+            ensure!(
+                mrope_pos_vec.len() == n_tokens,
+                "M-RoPE positions missing for forward chunk"
+            );
+            {
+                let bytes: &[u8] = bytemuck::cast_slice(&mrope_pos_vec);
+                self.ws
+                    .mrope_pos_dev
+                    .copy_from_host_on(bytes, Some(self.stream.raw()))
+                    .context("uploading M-RoPE positions")?;
+            }
+            let max_pools_plus_one = max_pools_for(&self.cfg).saturating_add(1);
+            ensure!(
+                self.pool_mrope_pos.len() <= max_pools_plus_one,
+                "pool_mrope_pos length {} exceeds capacity {max_pools_plus_one}",
+                self.pool_mrope_pos.len()
+            );
+            if !self.pool_mrope_pos.is_empty() {
+                let pool_bytes: &[u8] = bytemuck::cast_slice(&self.pool_mrope_pos);
+                self.ws
+                    .pool_mrope_pos_dev
+                    .copy_from_host_on(pool_bytes, Some(self.stream.raw()))
+                    .context("uploading pool M-RoPE positions")?;
+            }
+        }
+
         let n_embd = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
         let max_pos = pos_start + n_tokens - 1;
@@ -7924,20 +8226,25 @@ impl Hy41Model {
                 self.ws.tok_embd_host.len() / 2
             );
             let dst_u16 = pinned_u16_mut_slice(&mut self.ws.tok_embd_host);
+            let overrides = mm_chunk.and_then(|mc| mc.embd_overrides);
             for (t, &token) in tokens.iter().enumerate() {
+                let dst_row = &mut dst_u16[t * n_embd..(t + 1) * n_embd];
+                if let Some(Some(row)) = overrides.and_then(|ov| ov.get(t)) {
+                    ensure!(
+                        row.len() == n_embd,
+                        "image embedding row at chunk index {t} has len {}, expected {n_embd}",
+                        row.len()
+                    );
+                    dst_row.copy_from_slice(row);
+                    continue;
+                }
                 let tid = token as usize;
                 ensure!(
                     tid < n_vocab,
                     "token id {tid} out of range 0..{n_vocab}"
                 );
-                dequant_embd_row_to_f16(
-                    tok_slice,
-                    tok_dtype,
-                    tid,
-                    n_embd,
-                    &mut dst_u16[t * n_embd..(t + 1) * n_embd],
-                )
-                .with_context(|| format!("dequantizing token embedding row {tid}"))?;
+                dequant_embd_row_to_f16(tok_slice, tok_dtype, tid, n_embd, dst_row)
+                    .with_context(|| format!("dequantizing token embedding row {tid}"))?;
             }
         }
         let t_embed_api = trace_on.then(std::time::Instant::now);
@@ -7978,11 +8285,13 @@ impl Hy41Model {
             let layer0_graph = l == 0
                 && dense_lead > 0
                 && self.use_cuda_graph
+                && !mrope_active
                 && n_tokens <= MAX_VERIFY_ROWS
                 && self.layers[0].ffn_dense.is_some()
                 && engram_module.is_none()
                 && (!do_indexer_prep || dense_regime);
             let graph_layer = self.use_cuda_graph
+                && !mrope_active
                 && n_tokens <= MAX_VERIFY_ROWS
                 && l >= dense_lead
                 && self.layers[l].moe.is_some()
@@ -8177,37 +8486,76 @@ impl Hy41Model {
                     &self.stream,
                 )
                 .with_context(|| format!("layer {l}: attn_q_b"))?;
-                hy41_mla_q_absorb_rope(
-                    &ws.q_raw_f16,
-                    &layer.attn_k_b.buf,
-                    layer.attn_k_b.dtype,
-                    &ws.positions,
-                    &mut ws.q_full_f16,
-                    n_tokens,
-                    n_head,
-                    self.cfg.qk_nope_head_dim,
-                    self.cfg.qk_rope_head_dim,
-                    self.cfg.kv_lora_rank,
-                    rope_theta,
-                    &self.stream,
-                )
-                .with_context(|| format!("layer {l}: mla_q_absorb_rope"))?;
+                if mrope_active {
+                    hy41_mla_q_absorb_mrope(
+                        &ws.q_raw_f16,
+                        &layer.attn_k_b.buf,
+                        layer.attn_k_b.dtype,
+                        &ws.mrope_pos_dev,
+                        rope_sections,
+                        &mut ws.q_full_f16,
+                        n_tokens,
+                        n_head,
+                        self.cfg.qk_nope_head_dim,
+                        self.cfg.qk_rope_head_dim,
+                        self.cfg.kv_lora_rank,
+                        rope_theta,
+                        &self.stream,
+                    )
+                    .with_context(|| format!("layer {l}: mla_q_absorb_mrope"))?;
+                } else {
+                    hy41_mla_q_absorb_rope(
+                        &ws.q_raw_f16,
+                        &layer.attn_k_b.buf,
+                        layer.attn_k_b.dtype,
+                        &ws.positions,
+                        &mut ws.q_full_f16,
+                        n_tokens,
+                        n_head,
+                        self.cfg.qk_nope_head_dim,
+                        self.cfg.qk_rope_head_dim,
+                        self.cfg.kv_lora_rank,
+                        rope_theta,
+                        &self.stream,
+                    )
+                    .with_context(|| format!("layer {l}: mla_q_absorb_rope"))?;
+                }
                 let cap = self.cache_caps[l];
-                hy41_mla_kv_norm_rope_write(
-                    &ws.kv_cmpr_pe_f16,
-                    &layer.attn_kv_a_norm,
-                    &ws.positions,
-                    &mut self.kv_caches[l],
-                    n_tokens,
-                    self.cfg.kv_lora_rank,
-                    self.cfg.qk_rope_head_dim,
-                    rms_eps,
-                    rope_theta,
-                    is_swa,
-                    cap,
-                    &self.stream,
-                )
-                .with_context(|| format!("layer {l}: mla_kv_norm_rope_write"))?;
+                if mrope_active {
+                    hy41_mla_kv_norm_mrope_write(
+                        &ws.kv_cmpr_pe_f16,
+                        &layer.attn_kv_a_norm,
+                        &ws.positions,
+                        &ws.mrope_pos_dev,
+                        rope_sections,
+                        &mut self.kv_caches[l],
+                        n_tokens,
+                        self.cfg.kv_lora_rank,
+                        self.cfg.qk_rope_head_dim,
+                        rms_eps,
+                        rope_theta,
+                        is_swa,
+                        cap,
+                        &self.stream,
+                    )
+                    .with_context(|| format!("layer {l}: mla_kv_norm_mrope_write"))?;
+                } else {
+                    hy41_mla_kv_norm_rope_write(
+                        &ws.kv_cmpr_pe_f16,
+                        &layer.attn_kv_a_norm,
+                        &ws.positions,
+                        &mut self.kv_caches[l],
+                        n_tokens,
+                        self.cfg.kv_lora_rank,
+                        self.cfg.qk_rope_head_dim,
+                        rms_eps,
+                        rope_theta,
+                        is_swa,
+                        cap,
+                        &self.stream,
+                    )
+                    .with_context(|| format!("layer {l}: mla_kv_norm_rope_write"))?;
+                }
             }
 
             // Optional DSA IndexPool.
@@ -8251,45 +8599,89 @@ impl Hy41Model {
                     let cache = self.indexer_caches[l]
                         .as_mut()
                         .ok_or_else(|| anyhow!("layer {l}: missing indexer cache"))?;
-                    hy41_indexer_prep(
-                        &ws.iq_raw_f16,
-                        &ws.ik_raw_f16,
-                        &layer_indexer.k_norm,
-                        &layer_indexer.comp_val,
-                        &layer_indexer.comp_gate,
-                        &ws.positions,
-                        &mut ws.iq_rot_f32,
-                        &mut cache.lid_cache,
-                        n_tokens,
-                        idx_head,
-                        idx_dim,
-                        self.cfg.qk_rope_head_dim,
-                        rms_eps,
-                        self.cfg.rope_theta_dsa,
-                        self.cfg.max_ctx,
-                        &self.stream,
-                    )
-                    .with_context(|| format!("layer {l}: indexer_prep"))?;
+                    if mrope_active {
+                        hy41_indexer_prep_mrope(
+                            &ws.iq_raw_f16,
+                            &ws.ik_raw_f16,
+                            &layer_indexer.k_norm,
+                            &layer_indexer.comp_val,
+                            &layer_indexer.comp_gate,
+                            &ws.positions,
+                            &ws.mrope_pos_dev,
+                            rope_sections,
+                            &mut ws.iq_rot_f32,
+                            &mut cache.lid_cache,
+                            n_tokens,
+                            idx_head,
+                            idx_dim,
+                            self.cfg.qk_rope_head_dim,
+                            rms_eps,
+                            self.cfg.rope_theta_dsa,
+                            self.cfg.max_ctx,
+                            &self.stream,
+                        )
+                        .with_context(|| format!("layer {l}: indexer_prep_mrope"))?;
+                    } else {
+                        hy41_indexer_prep(
+                            &ws.iq_raw_f16,
+                            &ws.ik_raw_f16,
+                            &layer_indexer.k_norm,
+                            &layer_indexer.comp_val,
+                            &layer_indexer.comp_gate,
+                            &ws.positions,
+                            &mut ws.iq_rot_f32,
+                            &mut cache.lid_cache,
+                            n_tokens,
+                            idx_head,
+                            idx_dim,
+                            self.cfg.qk_rope_head_dim,
+                            rms_eps,
+                            self.cfg.rope_theta_dsa,
+                            self.cfg.max_ctx,
+                            &self.stream,
+                        )
+                        .with_context(|| format!("layer {l}: indexer_prep"))?;
+                    }
 
                     let new_complete = (max_pos + 1) / kpool;
                     let max_pools = max_pools_for(&self.cfg);
                     let new_complete = new_complete.min(max_pools);
                     if new_complete > cache.pool_built_count {
-                        hy41_indexer_build_pools(
-                            &cache.lid_cache,
-                            &layer_indexer.comp_ape,
-                            &layer_indexer.comp_norm,
-                            &mut cache.pool_k_cache,
-                            cache.pool_built_count,
-                            new_complete,
-                            kpool,
-                            idx_dim,
-                            self.cfg.qk_rope_head_dim,
-                            rms_eps,
-                            self.cfg.rope_theta_dsa,
-                            &self.stream,
-                        )
-                        .with_context(|| format!("layer {l}: indexer_build_pools"))?;
+                        if mrope_active {
+                            hy41_indexer_build_pools_mrope(
+                                &cache.lid_cache,
+                                &layer_indexer.comp_ape,
+                                &layer_indexer.comp_norm,
+                                &ws.pool_mrope_pos_dev,
+                                rope_sections,
+                                &mut cache.pool_k_cache,
+                                cache.pool_built_count,
+                                new_complete,
+                                kpool,
+                                idx_dim,
+                                self.cfg.qk_rope_head_dim,
+                                rms_eps,
+                                self.cfg.rope_theta_dsa,
+                                &self.stream,
+                            )
+                            .with_context(|| format!("layer {l}: indexer_build_pools_mrope"))?;
+                        } else {
+                            hy41_indexer_build_pools(
+                                &cache.lid_cache,
+                                &layer_indexer.comp_ape,
+                                &layer_indexer.comp_norm,
+                                &mut cache.pool_k_cache,
+                                cache.pool_built_count,
+                                new_complete,
+                                kpool,
+                                idx_dim,
+                                self.cfg.qk_rope_head_dim,
+                                rms_eps,
+                                self.cfg.rope_theta_dsa,
+                                &self.stream,
+                            )
+                            .with_context(|| format!("layer {l}: indexer_build_pools"))?;
+                        }
                         cache.pool_built_count = new_complete;
                     }
                     if sparse_now && cache.pool_built_count > 0 {

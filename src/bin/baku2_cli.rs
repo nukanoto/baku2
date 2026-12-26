@@ -15,12 +15,15 @@ use std::sync::Arc;
 
 use baku2::dflash2::DFlash2Config;
 use baku2::gguf::{GgufFile, GgufSet, MetadataValue};
-use baku2::hy41_chat::{render_hy41_prompt, Hy41PromptOptions};
-use baku2::hy41_model::{HotExpertProfile, Hy41LoadOptions, Hy41Model};
+use baku2::hy41_chat::{
+    build_hy41_multimodal_prompt, hy41_image_placeholder, render_hy41_prompt, Hy41PromptOptions,
+};
+use baku2::hy41_model::{HotExpertProfile, Hy41LoadOptions, Hy41Model, MultimodalPrompt};
 use baku2::model::{MuseGlimmerModel, MAX_UBATCH};
 use baku2::sampler::Sampler;
 use baku2::tokenizer::BpeTokenizer;
 use baku2::types::{KvDtype, SamplingParams};
+use baku2::vision::{Hy41VisionEncoder, VISION_VRAM_RESERVE_BYTES};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -195,6 +198,59 @@ struct Args {
     /// corpus, save the profile JSON to this path, and exit.
     #[arg(long)]
     calibrate_hot_experts: Option<PathBuf>,
+
+    /// Hy4.1-flash: path to the SigLIP2 vision projector (`mmproj`) GGUF.
+    /// Required when `--image` is passed.
+    #[arg(long)]
+    mmproj: Option<PathBuf>,
+
+    /// Hy4.1-flash: maximum merged image tokens per image (default: 2116).
+    #[arg(long)]
+    image_max_tokens: Option<usize>,
+
+    /// Hy4.1-flash: image file path(s) to attach to the user prompt
+    /// (repeatable; requires `--mmproj`).
+    #[arg(long = "image")]
+    image: Vec<PathBuf>,
+}
+
+/// Insert inline image placeholders into the user prompt text. If the prompt
+/// contains `<image>` markers they are replaced in order; otherwise the
+/// placeholders are prepended.
+fn inject_image_placeholders(prompt: &str, n_images: usize) -> String {
+    if n_images == 0 {
+        return prompt.to_string();
+    }
+    if prompt.contains("<image>") {
+        let mut out = String::new();
+        let mut rest = prompt;
+        let mut idx = 0usize;
+        while let Some(pos) = rest.find("<image>") {
+            out.push_str(&rest[..pos]);
+            if idx < n_images {
+                out.push_str(&hy41_image_placeholder(idx));
+                idx += 1;
+            }
+            rest = &rest[pos + "<image>".len()..];
+        }
+        out.push_str(rest);
+        if idx < n_images {
+            let mut prefix = String::new();
+            for i in idx..n_images {
+                prefix.push_str(&hy41_image_placeholder(i));
+            }
+            prefix.push_str(&out);
+            return prefix;
+        }
+        out
+    } else {
+        let mut out = String::new();
+        for i in 0..n_images {
+            out.push_str(&hy41_image_placeholder(i));
+        }
+        out.push_str(prompt);
+        out
+    }
 }
 
 const BENCH_PREFILL_TEXT: &str = "Modern large language models rely on efficient transformer inference kernels, quantized matrix multiplication, paged attention caches, speculative decoding drafts, and careful memory bandwidth management to achieve high throughput on GPU hardware. This deterministic technical paragraph is repeated to synthesize a realistic token distribution for prefill benchmarking across long context windows.";
@@ -1090,6 +1146,9 @@ fn discover_dfly_path(args: &Args) -> Option<PathBuf> {
 }
 
 fn run_hy41_generate(args: &Args) -> Result<()> {
+    if !args.image.is_empty() && args.mmproj.is_none() {
+        bail!("--image requires --mmproj <PATH> (Hy4.1-flash SigLIP2 vision projector GGUF)");
+    }
     let gguf = Arc::new(GgufSet::open(&args.model)?);
     let tokenizer = BpeTokenizer::from_gguf(gguf.primary())?;
     let effective_max_ctx = effective_max_ctx_for(args);
@@ -1136,6 +1195,11 @@ fn run_hy41_generate(args: &Args) -> Result<()> {
         moe_cold_mass: args.moe_cold_mass,
         use_prompt_lookup: !args.no_prompt_lookup,
         dfly_dynamic_len,
+        extra_vram_reserve_bytes: if args.mmproj.is_some() {
+            VISION_VRAM_RESERVE_BYTES
+        } else {
+            0
+        },
     };
     eprintln!(
         "loading Hy4.1-flash: {} layers, embd={}, vocab={}, max_ctx={}, ubatch={}",
@@ -1185,6 +1249,23 @@ fn run_hy41_generate(args: &Args) -> Result<()> {
         eprintln!("DFly2.1 speculative decoding available: greedy + sampled (temperature > 0)");
     }
 
+    let mut vision = if let Some(mmproj) = args.mmproj.as_ref() {
+        let enc = Hy41VisionEncoder::load(mmproj, args.image_max_tokens)
+            .with_context(|| format!("failed to load vision projector {}", mmproj.display()))?;
+        eprintln!(
+            "loaded Hy4.1 vision encoder: {} (vram={:.1} MiB, max_tokens={})",
+            mmproj.display(),
+            enc.vram_bytes() as f64 / (1024.0 * 1024.0),
+            enc.max_tokens()
+        );
+        Some(enc)
+    } else {
+        None
+    };
+
+    let mut mm_prompt: Option<MultimodalPrompt> = None;
+    let mut vision_ms = 0.0f64;
+    let mut img_tokens = 0usize;
     let mut prompt_tokens = if args.bench_prefill > 0 {
         eprintln!(
             "--bench-prefill: synthesizing deterministic {}-token prompt",
@@ -1192,9 +1273,10 @@ fn run_hy41_generate(args: &Args) -> Result<()> {
         );
         build_bench_prefill_tokens(&tokenizer, args.bench_prefill)
     } else {
+        let user_text = inject_image_placeholders(&args.prompt, args.image.len());
         let msgs = vec![baku2::chat_template::ChatMessageInput {
             role: "user".to_string(),
-            content: Some(args.prompt.clone()),
+            content: Some(user_text),
             reasoning_content: None,
             name: None,
             tool_call_id: None,
@@ -1206,23 +1288,54 @@ fn run_hy41_generate(args: &Args) -> Result<()> {
             preserved_thinking: None,
         };
         let prompt = render_hy41_prompt(&msgs, &[], &prompt_opts);
-        tokenizer.encode(&prompt, false)
+        if let Some(vis) = vision.as_mut() {
+            let mut raw_images = Vec::with_capacity(args.image.len());
+            for path in &args.image {
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("reading image {}", path.display()))?;
+                raw_images.push(bytes);
+            }
+            let t_vis = Instant::now();
+            let mm = build_hy41_multimodal_prompt(&tokenizer, vis, &prompt, &raw_images)
+                .context("building multimodal prompt")?;
+            vision_ms = t_vis.elapsed().as_secs_f64() * 1000.0;
+            img_tokens = mm.image_spans.iter().map(|s| s.1).sum();
+            eprintln!(
+                "vision: encoded {} image(s) in {:.1} ms ({} image tokens)",
+                raw_images.len(),
+                vision_ms,
+                img_tokens
+            );
+            let toks = mm.tokens.clone();
+            mm_prompt = Some(mm);
+            toks
+        } else {
+            tokenizer.encode(&prompt, false)
+        }
     };
-    if prompt_tokens.is_empty() {
-        prompt_tokens.push(tokenizer.bos_id());
-    }
-    let available_ctx = effective_max_ctx.saturating_sub(1);
-    if prompt_tokens.len() > available_ctx {
-        eprintln!(
-            "warning: prompt has {} tokens, truncating to {} to fit max_ctx {}",
+    if mm_prompt.is_none() {
+        if prompt_tokens.is_empty() {
+            prompt_tokens.push(tokenizer.bos_id());
+        }
+        let available_ctx = effective_max_ctx.saturating_sub(1);
+        if prompt_tokens.len() > available_ctx {
+            eprintln!(
+                "warning: prompt has {} tokens, truncating to {} to fit max_ctx {}",
+                prompt_tokens.len(),
+                available_ctx,
+                effective_max_ctx
+            );
+            prompt_tokens.truncate(available_ctx);
+        }
+        if prompt_tokens.is_empty() {
+            bail!("prompt is empty after truncation; increase --max-ctx");
+        }
+    } else if prompt_tokens.len() >= effective_max_ctx {
+        bail!(
+            "multimodal prompt has {} tokens, exceeding max_ctx {} (increase --max-ctx)",
             prompt_tokens.len(),
-            available_ctx,
             effective_max_ctx
         );
-        prompt_tokens.truncate(available_ctx);
-    }
-    if prompt_tokens.is_empty() {
-        bail!("prompt is empty after truncation; increase --max-ctx");
     }
     let max_new = args
         .max_tokens
@@ -1232,7 +1345,13 @@ fn run_hy41_generate(args: &Args) -> Result<()> {
     }
 
     let t_prefill = Instant::now();
-    let mut logits = model.prefill(&prompt_tokens).context("prefill failed")?;
+    let mut logits = if let Some(mm) = mm_prompt.as_ref() {
+        model
+            .prefill_multimodal(mm)
+            .context("multimodal prefill failed")?
+    } else {
+        model.prefill(&prompt_tokens).context("prefill failed")?
+    };
     let prefill_secs = t_prefill.elapsed().as_secs_f64();
     let prefill_tps = if prefill_secs > 0.0 {
         prompt_tokens.len() as f64 / prefill_secs
@@ -1442,6 +1561,10 @@ fn run_hy41_generate(args: &Args) -> Result<()> {
         0.0
     };
     println!("prompt_tokens: {}", prompt_tokens.len());
+    if !args.image.is_empty() {
+        println!("vision_ms: {vision_ms:.2}");
+        println!("img_tokens: {img_tokens}");
+    }
     println!("generated_tokens: {}", generated.len());
     println!("prefill tok/s: {prefill_tps:.2}");
     println!("prefill_ms: {:.2}", prefill_secs * 1000.0);
@@ -1844,5 +1967,55 @@ mod tests {
         assert!((args.draft_p_min - 0.05).abs() < 1e-6);
         assert!(args.no_cuda_graph);
         assert!(!args.gguf_header_test);
+    }
+
+    #[test]
+    fn cli_args_parse_vision_flags() {
+        let args = Args::try_parse_from([
+            "baku2_cli",
+            "--model",
+            "/models/hy41.gguf",
+            "--mmproj",
+            "/models/mmproj.gguf",
+            "--image-max-tokens",
+            "1024",
+            "--image",
+            "/tmp/a.png",
+            "--image",
+            "/tmp/b.jpg",
+        ])
+        .unwrap();
+        assert_eq!(args.mmproj, Some(PathBuf::from("/models/mmproj.gguf")));
+        assert_eq!(args.image_max_tokens, Some(1024));
+        assert_eq!(
+            args.image,
+            vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.jpg")]
+        );
+
+        let defaults =
+            Args::try_parse_from(["baku2_cli", "--model", "/models/hy41.gguf"]).unwrap();
+        assert!(defaults.mmproj.is_none());
+        assert_eq!(defaults.image_max_tokens, None);
+        assert!(defaults.image.is_empty());
+    }
+
+    #[test]
+    fn cli_inject_image_placeholders_prepends_or_replaces_markers() {
+        use baku2::hy41_chat::hy41_image_placeholder;
+        assert_eq!(inject_image_placeholders("hi", 0), "hi");
+        let prepended = inject_image_placeholders("hi", 2);
+        assert_eq!(
+            prepended,
+            format!("{}{}hi", hy41_image_placeholder(0), hy41_image_placeholder(1))
+        );
+        let replaced = inject_image_placeholders("A<image>B<image>C", 2);
+        assert_eq!(
+            replaced,
+            format!(
+                "A{}B{}C",
+                hy41_image_placeholder(0),
+                hy41_image_placeholder(1)
+            )
+        );
     }
 }

@@ -1746,6 +1746,7 @@ mod e2e {
             v_head_dim: 32,
             rope_theta_dsa: 10_000_000.0,
             rope_theta_swa: 10_000.0,
+            rope_sections: [12, 10, 10, 0],
             swa_window: 8,
             swa_pattern: vec![false, false, true, true],
             indexer_layers: vec![true, true, false, false],
@@ -3245,6 +3246,7 @@ mod e2e {
             moe_cold_mass: None,
             use_prompt_lookup: true,
             dfly_dynamic_len: true,
+            extra_vram_reserve_bytes: 0,
         };
         let model_cfg = ref_config(cfg.clone(), max_ctx);
         let mut model =
@@ -3341,6 +3343,7 @@ mod e2e {
             moe_cold_mass: None,
             use_prompt_lookup: true,
             dfly_dynamic_len: true,
+            extra_vram_reserve_bytes: 0,
         };
         let model_cfg = ref_config(cfg.clone(), max_ctx);
         let mut model = Hy41Model::from_raw_for_test(model_cfg.clone(), parts, opts)
@@ -3614,6 +3617,7 @@ mod e2e {
             moe_cold_mass: None,
             use_prompt_lookup: true,
             dfly_dynamic_len: true,
+            extra_vram_reserve_bytes: 0,
         };
         let model_cfg = ref_config(cfg.clone(), max_ctx);
         let mut model = Hy41Model::from_raw_for_test(model_cfg.clone(), parts, opts)
@@ -3820,6 +3824,7 @@ mod e2e {
             moe_cold_mass: None,
             use_prompt_lookup: true,
             dfly_dynamic_len: true,
+            extra_vram_reserve_bytes: 0,
         };
         let model_cfg = ref_config(cfg.clone(), max_ctx);
         let mut model = Hy41Model::from_raw_for_test(model_cfg.clone(), parts, opts)
@@ -3951,6 +3956,7 @@ mod e2e {
             moe_cold_mass: None,
             use_prompt_lookup: true,
             dfly_dynamic_len: true,
+            extra_vram_reserve_bytes: 0,
         };
         let model_cfg = ref_config(tiny_config(), max_ctx);
         let Built {
@@ -4065,6 +4071,7 @@ mod e2e {
             moe_cold_mass: None,
             use_prompt_lookup: true,
             dfly_dynamic_len: true,
+            extra_vram_reserve_bytes: 0,
         };
         let model_cfg = ref_config(tiny_config(), max_ctx);
         let Built {
@@ -4219,6 +4226,7 @@ mod e2e {
             moe_cold_mass: None,
             use_prompt_lookup: true,
             dfly_dynamic_len: true,
+            extra_vram_reserve_bytes: 0,
         };
         let model_cfg = ref_config(tiny_config(), max_ctx);
         let Built {
@@ -4767,6 +4775,7 @@ mod e2e {
             moe_cold_mass: None,
             use_prompt_lookup: true,
             dfly_dynamic_len: true,
+            extra_vram_reserve_bytes: 0,
         };
         let mut model = Hy41Model::load(gguf, opts).expect("load Hy41Model");
         if Path::new(&dfly_path).exists() {
@@ -5037,5 +5046,1061 @@ mod e2e {
             }
             println!("{:<10} | {}", label, line_parts.join(" | "));
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Multimodal vision CUDA kernel parity
+    // -----------------------------------------------------------------------
+
+    fn f16_bits(v: f32) -> u16 {
+        half::f16::from_f32(v).to_bits()
+    }
+
+    fn f16_val(bits: u16) -> f32 {
+        half::f16::from_bits(bits).to_f32()
+    }
+
+    fn download_u16(buf: &DeviceBuf, n: usize) -> Vec<u16> {
+        let mut out = vec![0u16; n];
+        {
+            let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
+            buf.copy_to_host(bytes).expect("d2h u16");
+        }
+        out
+    }
+
+    fn download_f32(buf: &DeviceBuf, n: usize) -> Vec<f32> {
+        let mut out = vec![0f32; n];
+        {
+            let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
+            buf.copy_to_host(bytes).expect("d2h f32");
+        }
+        out
+    }
+
+    fn erf_ref(x: f32) -> f32 {
+        let sign = if x < 0.0 { -1.0 } else { 1.0 };
+        let ax = x.abs();
+        let t = 1.0 / (1.0 + 0.3275911 * ax);
+        let y = 1.0
+            - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736)
+                * t
+                + 0.254829592)
+                * t
+                * (-ax * ax).exp();
+        sign * y
+    }
+
+    fn imrope_pos_ref(pair: usize, pt: i32, py: i32, px: i32, sec: [i32; 3]) -> i32 {
+        if pair % 3 == 1 && (pair as i32) < 3 * sec[1] {
+            py
+        } else if pair % 3 == 2 && (pair as i32) < 3 * sec[2] {
+            px
+        } else {
+            pt
+        }
+    }
+
+    #[test]
+    fn test_vision_cuda_ops_parity() {
+        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use baku2::cuda_ffi::{
+            vision_add_f16, vision_append_newline_f16, vision_attn_f16, vision_gelu_f16,
+            vision_gemm_f16, vision_layernorm_f16, vision_rmsnorm_f16,
+            vision_spatial_merge_2x2_f16, CudaStream,
+        };
+        let stream = CudaStream::new().expect("vision test stream");
+        let mut rng = Rng::new(0x5151_0001);
+
+        // 1. FP16 GEMM (plain / bias / residual) + add_f16.
+        let (m, n, k) = (5usize, 17usize, 13usize);
+        let a_f16: Vec<u16> = (0..m * k).map(|_| f16_bits(rng.sym(0.5))).collect();
+        let b_f16: Vec<u16> = (0..n * k).map(|_| f16_bits(rng.sym(0.5))).collect();
+        let bias_f32: Vec<f32> = (0..n).map(|_| rng.sym(0.25)).collect();
+        let a_dev = upload(bytemuck::cast_slice(&a_f16));
+        let b_dev = upload(bytemuck::cast_slice(&b_f16));
+        let bias_dev = upload(bytemuck::cast_slice(&bias_f32));
+        let mut c_dev = DeviceBuf::alloc(m * n * 2).expect("alloc c");
+        let mut ref_c = vec![0f32; m * n];
+        for r in 0..m {
+            for col in 0..n {
+                let mut acc = 0f32;
+                for kk in 0..k {
+                    acc += f16_val(a_f16[r * k + kk]) * f16_val(b_f16[col * k + kk]);
+                }
+                ref_c[r * n + col] = acc;
+            }
+        }
+        vision_gemm_f16(&a_dev, &b_dev, None, &mut c_dev, m, n, k, false, &stream)
+            .expect("gemm plain");
+        stream.sync().expect("sync");
+        let c_bits = download_u16(&c_dev, m * n);
+        for i in 0..m * n {
+            assert!(
+                (f16_val(c_bits[i]) - ref_c[i]).abs() <= 5e-2,
+                "gemm plain[{i}]: got {} want {}",
+                f16_val(c_bits[i]),
+                ref_c[i]
+            );
+        }
+
+        // With bias + residual (beta = 1 keeps the existing C).
+        vision_gemm_f16(
+            &a_dev,
+            &b_dev,
+            Some(&bias_dev),
+            &mut c_dev,
+            m,
+            n,
+            k,
+            true,
+            &stream,
+        )
+        .expect("gemm bias+residual");
+        stream.sync().expect("sync");
+        let c_bits2 = download_u16(&c_dev, m * n);
+        for i in 0..m * n {
+            let col = i % n;
+            let want = f16_val(c_bits[i]) + ref_c[i] + bias_f32[col];
+            assert!(
+                (f16_val(c_bits2[i]) - want).abs() <= 8e-2,
+                "gemm bias+residual[{i}]: got {} want {want}",
+                f16_val(c_bits2[i])
+            );
+        }
+
+        // add_f16: dst += src.
+        let dst_init: Vec<u16> = (0..31).map(|_| f16_bits(rng.sym(1.0))).collect();
+        let src_init: Vec<u16> = (0..31).map(|_| f16_bits(rng.sym(1.0))).collect();
+        let mut dst_dev = upload(bytemuck::cast_slice(&dst_init));
+        let src_dev = upload(bytemuck::cast_slice(&src_init));
+        vision_add_f16(&mut dst_dev, &src_dev, 31, &stream).expect("add_f16");
+        stream.sync().expect("sync");
+        let dst_out = download_u16(&dst_dev, 31);
+        for i in 0..31 {
+            let want = f16_val(dst_init[i]) + f16_val(src_init[i]);
+            assert!(
+                (f16_val(dst_out[i]) - want).abs() <= 1e-2,
+                "add_f16[{i}]: got {} want {want}",
+                f16_val(dst_out[i])
+            );
+        }
+
+        // 2. LayerNorm (non-power-of-two dim).
+        let (ln_rows, ln_dim) = (3usize, 37usize);
+        let x_bits: Vec<u16> = (0..ln_rows * ln_dim).map(|_| f16_bits(rng.sym(1.5))).collect();
+        let ln_w: Vec<f32> = (0..ln_dim).map(|_| 1.0 + rng.sym(0.2)).collect();
+        let ln_b: Vec<f32> = (0..ln_dim).map(|_| rng.sym(0.3)).collect();
+        let x_dev = upload(bytemuck::cast_slice(&x_bits));
+        let ln_w_dev = upload(bytemuck::cast_slice(&ln_w));
+        let ln_b_dev = upload(bytemuck::cast_slice(&ln_b));
+        let mut ln_out = DeviceBuf::alloc(ln_rows * ln_dim * 2).expect("alloc ln out");
+        let eps = 1e-5f32;
+        vision_layernorm_f16(
+            &x_dev,
+            &ln_w_dev,
+            &ln_b_dev,
+            &mut ln_out,
+            ln_rows,
+            ln_dim,
+            eps,
+            &stream,
+        )
+        .expect("layernorm");
+        stream.sync().expect("sync");
+        let ln_got = download_u16(&ln_out, ln_rows * ln_dim);
+        for r in 0..ln_rows {
+            let row = &x_bits[r * ln_dim..(r + 1) * ln_dim];
+            let mean = row.iter().map(|&b| f16_val(b)).sum::<f32>() / ln_dim as f32;
+            let var = row
+                .iter()
+                .map(|&b| {
+                    let v = f16_val(b) - mean;
+                    v * v
+                })
+                .sum::<f32>()
+                / ln_dim as f32;
+            let inv_std = 1.0 / (var + eps).sqrt();
+            for d in 0..ln_dim {
+                let want = (f16_val(row[d]) - mean) * inv_std * ln_w[d] + ln_b[d];
+                let got = f16_val(ln_got[r * ln_dim + d]);
+                assert!(
+                    (got - want).abs() <= 2e-2,
+                    "layernorm[{r},{d}]: got {got} want {want}"
+                );
+            }
+        }
+
+        // 3. RMSNorm.
+        let (rn_rows, rn_dim) = (2usize, 40usize);
+        let rn_x: Vec<u16> = (0..rn_rows * rn_dim).map(|_| f16_bits(rng.sym(1.5))).collect();
+        let rn_w: Vec<f32> = (0..rn_dim).map(|_| 1.0 + rng.sym(0.2)).collect();
+        let rn_x_dev = upload(bytemuck::cast_slice(&rn_x));
+        let rn_w_dev = upload(bytemuck::cast_slice(&rn_w));
+        let mut rn_out = DeviceBuf::alloc(rn_rows * rn_dim * 2).expect("alloc rms out");
+        vision_rmsnorm_f16(
+            &rn_x_dev,
+            &rn_w_dev,
+            &mut rn_out,
+            rn_rows,
+            rn_dim,
+            eps,
+            &stream,
+        )
+        .expect("rmsnorm");
+        stream.sync().expect("sync");
+        let rn_got = download_u16(&rn_out, rn_rows * rn_dim);
+        for r in 0..rn_rows {
+            let row = &rn_x[r * rn_dim..(r + 1) * rn_dim];
+            let sq = row.iter().map(|&b| {
+                let v = f16_val(b);
+                v * v
+            }).sum::<f32>() / rn_dim as f32;
+            let inv_rms = 1.0 / (sq + eps).sqrt();
+            for d in 0..rn_dim {
+                let want = f16_val(row[d]) * inv_rms * rn_w[d];
+                let got = f16_val(rn_got[r * rn_dim + d]);
+                assert!(
+                    (got - want).abs() <= 2e-2,
+                    "rmsnorm[{r},{d}]: got {got} want {want}"
+                );
+            }
+        }
+
+        // 4. GELU: tanh approximation and exact erf.
+        let n_gelu = 65usize;
+        let gelu_in: Vec<f32> = (0..n_gelu)
+            .map(|i| -4.0 + 8.0 * i as f32 / (n_gelu - 1) as f32)
+            .collect();
+        for exact in [false, true] {
+            let bits: Vec<u16> = gelu_in.iter().map(|&v| f16_bits(v)).collect();
+            let mut g_dev = upload(bytemuck::cast_slice(&bits));
+            vision_gelu_f16(&mut g_dev, n_gelu, exact, &stream).expect("gelu");
+            stream.sync().expect("sync");
+            let got = download_u16(&g_dev, n_gelu);
+            for (i, &x_in) in gelu_in.iter().enumerate() {
+                let x = f16_val(bits[i]);
+                let want = if exact {
+                    0.5 * x * (1.0 + erf_ref(x * 0.7071067811865475))
+                } else {
+                    0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh())
+                };
+                let g = f16_val(got[i]);
+                assert!(
+                    (g - want).abs() <= 1e-2,
+                    "gelu(exact={exact})[{i}] x={x_in}: got {g} want {want}"
+                );
+            }
+        }
+
+        // 5. Bidirectional attention (head_dim = 72, n_tokens = 65 crosses BK = 32).
+        let (n_tok, n_head, head_dim) = (65usize, 3usize, 72usize);
+        let q_bits: Vec<u16> = (0..n_tok * n_head * head_dim)
+            .map(|_| f16_bits(rng.sym(0.4)))
+            .collect();
+        let k_bits: Vec<u16> = (0..n_tok * n_head * head_dim)
+            .map(|_| f16_bits(rng.sym(0.4)))
+            .collect();
+        let v_bits: Vec<u16> = (0..n_tok * n_head * head_dim)
+            .map(|_| f16_bits(rng.sym(0.4)))
+            .collect();
+        let q_dev = upload(bytemuck::cast_slice(&q_bits));
+        let k_dev = upload(bytemuck::cast_slice(&k_bits));
+        let v_dev = upload(bytemuck::cast_slice(&v_bits));
+        let mut attn_out = DeviceBuf::alloc(n_tok * n_head * head_dim * 2).expect("alloc attn");
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        vision_attn_f16(
+            &q_dev,
+            &k_dev,
+            &v_dev,
+            &mut attn_out,
+            n_tok,
+            n_head,
+            head_dim,
+            scale,
+            &stream,
+        )
+        .expect("attn");
+        stream.sync().expect("sync");
+        let attn_got = download_u16(&attn_out, n_tok * n_head * head_dim);
+        for t in 0..n_tok {
+            for h in 0..n_head {
+                let q_off = (t * n_head + h) * head_dim;
+                let mut scores = vec![0f32; n_tok];
+                for j in 0..n_tok {
+                    let k_off = (j * n_head + h) * head_dim;
+                    let mut dot = 0f32;
+                    for d in 0..head_dim {
+                        dot += f16_val(q_bits[q_off + d]) * f16_val(k_bits[k_off + d]);
+                    }
+                    scores[j] = dot * scale;
+                }
+                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut denom = 0f32;
+                for s in &mut scores {
+                    *s = (*s - mx).exp();
+                    denom += *s;
+                }
+                for d in 0..head_dim {
+                    let mut acc = 0f32;
+                    for j in 0..n_tok {
+                        let v_off = (j * n_head + h) * head_dim;
+                        acc += (scores[j] / denom) * f16_val(v_bits[v_off + d]);
+                    }
+                    let got = f16_val(attn_got[q_off + d]);
+                    assert!(
+                        (got - acc).abs() <= 2e-2,
+                        "attn[t={t},h={h},d={d}]: got {got} want {acc}"
+                    );
+                }
+            }
+        }
+
+        // 6. 2x2 spatial merge (exact bit copy) + append_newline.
+        let (ph, pw, dim) = (4usize, 6usize, 5usize);
+        let merge_in: Vec<u16> = (0..ph * pw * dim)
+            .map(|i| ((i * 131 + 17) % 60000) as u16)
+            .collect();
+        let merge_in_dev = upload(bytemuck::cast_slice(&merge_in));
+        let oh = ph / 2;
+        let ow = pw / 2;
+        let mut merge_out = DeviceBuf::alloc(oh * ow * dim * 4 * 2).expect("alloc merge");
+        vision_spatial_merge_2x2_f16(&merge_in_dev, &mut merge_out, ph, pw, dim, &stream)
+            .expect("merge");
+        stream.sync().expect("sync");
+        let merge_got = download_u16(&merge_out, oh * ow * dim * 4);
+        for oy in 0..oh {
+            for ox in 0..ow {
+                let p = oy * ow + ox;
+                for ic in 0..dim {
+                    let base = p * dim * 4 + ic * 4;
+                    let v00 = merge_in[((2 * oy) * pw + 2 * ox) * dim + ic];
+                    let v01 = merge_in[((2 * oy) * pw + 2 * ox + 1) * dim + ic];
+                    let v10 = merge_in[((2 * oy + 1) * pw + 2 * ox) * dim + ic];
+                    let v11 = merge_in[((2 * oy + 1) * pw + 2 * ox + 1) * dim + ic];
+                    assert_eq!(
+                        &merge_got[base..base + 4],
+                        &[v00, v01, v10, v11],
+                        "spatial_merge mismatch at p={p} ic={ic}"
+                    );
+                }
+            }
+        }
+
+        let (nl_oh, nl_ow, nl_dim) = (3usize, 5usize, 7usize);
+        let nl_in: Vec<u16> = (0..nl_oh * nl_ow * nl_dim)
+            .map(|i| ((i * 97 + 5) % 50000) as u16)
+            .collect();
+        let nl_newline: Vec<f32> = (0..nl_dim).map(|i| -1.5 + 0.5 * i as f32).collect();
+        let nl_in_dev = upload(bytemuck::cast_slice(&nl_in));
+        let nl_newline_dev = upload(bytemuck::cast_slice(&nl_newline));
+        let mut nl_out =
+            DeviceBuf::alloc(nl_oh * (nl_ow + 1) * nl_dim * 2).expect("alloc newline");
+        vision_append_newline_f16(
+            &nl_in_dev,
+            &nl_newline_dev,
+            &mut nl_out,
+            nl_oh,
+            nl_ow,
+            nl_dim,
+            &stream,
+        )
+        .expect("append_newline");
+        stream.sync().expect("sync");
+        let nl_got = download_u16(&nl_out, nl_oh * (nl_ow + 1) * nl_dim);
+        for oy in 0..nl_oh {
+            for ox in 0..=nl_ow {
+                let row = (oy * (nl_ow + 1) + ox) * nl_dim;
+                if ox < nl_ow {
+                    let src = (oy * nl_ow + ox) * nl_dim;
+                    assert_eq!(
+                        &nl_got[row..row + nl_dim],
+                        &nl_in[src..src + nl_dim],
+                        "append_newline copy mismatch oy={oy} ox={ox}"
+                    );
+                } else {
+                    for d in 0..nl_dim {
+                        assert_eq!(
+                            nl_got[row + d],
+                            f16_bits(nl_newline[d]),
+                            "append_newline newline mismatch oy={oy} d={d}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // IMROPE kernel parity + tiny multimodal prefill / post-image decode
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_hy41_imrope_and_multimodal_prefill_parity() {
+        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use baku2::cuda_ffi::{
+            hy41_indexer_build_pools, hy41_indexer_build_pools_mrope, hy41_indexer_prep,
+            hy41_indexer_prep_mrope, hy41_mla_kv_norm_mrope_write, hy41_mla_kv_norm_rope_write,
+            hy41_mla_q_absorb_mrope, hy41_mla_q_absorb_rope, CudaStream,
+        };
+        use baku2::hy41_model::{MultimodalPrompt, ENGRAM_DEAD_TOKEN};
+        let stream = CudaStream::new().expect("imrope test stream");
+        let mut rng = Rng::new(0x1A2B_3C4D);
+
+        let n_tokens = 6usize;
+        let n_head = 4usize;
+        let qk_nope = 32usize;
+        let qk_rope = 64usize;
+        let kv_lora = 32usize;
+        let rope_theta = 10_000_000.0f32;
+        let sections = [12i32, 10, 10];
+        let eps = 1e-5f32;
+        let positions: Vec<i32> = (0..n_tokens as i32).collect();
+        let pos_dev = upload(bytemuck::cast_slice(&positions));
+        let mrope_equal: Vec<i32> = positions.iter().flat_map(|&p| [p, p, p]).collect();
+        let mrope_equal_dev = upload(bytemuck::cast_slice(&mrope_equal));
+
+        // --- Part A: t == y == x matches 1D RoPE bit-identically ---
+        let q_raw: Vec<u16> = (0..n_tokens * n_head * (qk_nope + qk_rope))
+            .map(|_| f16_bits(rng.sym(0.5)))
+            .collect();
+        let q_raw_dev = upload(bytemuck::cast_slice(&q_raw));
+        let wk_b: Vec<f32> = (0..n_head * kv_lora * qk_nope)
+            .map(|_| rng.sym(0.4))
+            .collect();
+        let wk_b_dev = upload(bytemuck::cast_slice(&wk_b));
+        let q_full_elems = n_tokens * n_head * (kv_lora + qk_rope);
+        let mut q_full_1d = DeviceBuf::alloc(q_full_elems * 2).expect("alloc q_full 1d");
+        let mut q_full_mr = DeviceBuf::alloc(q_full_elems * 2).expect("alloc q_full mrope");
+        hy41_mla_q_absorb_rope(
+            &q_raw_dev,
+            &wk_b_dev,
+            GgmlType::F32,
+            &pos_dev,
+            &mut q_full_1d,
+            n_tokens,
+            n_head,
+            qk_nope,
+            qk_rope,
+            kv_lora,
+            rope_theta,
+            &stream,
+        )
+        .expect("q_absorb_rope");
+        hy41_mla_q_absorb_mrope(
+            &q_raw_dev,
+            &wk_b_dev,
+            GgmlType::F32,
+            &mrope_equal_dev,
+            sections,
+            &mut q_full_mr,
+            n_tokens,
+            n_head,
+            qk_nope,
+            qk_rope,
+            kv_lora,
+            rope_theta,
+            &stream,
+        )
+        .expect("q_absorb_mrope");
+        stream.sync().expect("sync");
+        let q_full_1d_bits = download_u16(&q_full_1d, q_full_elems);
+        let q_full_mr_bits = download_u16(&q_full_mr, q_full_elems);
+        assert_eq!(
+            q_full_1d_bits, q_full_mr_bits,
+            "q_absorb_mrope (t==y==x) must be bit-identical to 1D RoPE"
+        );
+
+        let kv_row = kv_lora + qk_rope;
+        let kv_cmpr: Vec<u16> = (0..n_tokens * kv_row)
+            .map(|_| f16_bits(rng.sym(0.6)))
+            .collect();
+        let kv_norm_w: Vec<f32> = (0..kv_lora).map(|_| 1.0 + rng.sym(0.1)).collect();
+        let kv_cmpr_dev = upload(bytemuck::cast_slice(&kv_cmpr));
+        let kv_norm_w_dev = upload(bytemuck::cast_slice(&kv_norm_w));
+        let mut kv_cache_1d =
+            DeviceBuf::alloc(n_tokens * kv_row * 2).expect("alloc kv 1d");
+        let mut kv_cache_mr =
+            DeviceBuf::alloc(n_tokens * kv_row * 2).expect("alloc kv mrope");
+        hy41_mla_kv_norm_rope_write(
+            &kv_cmpr_dev,
+            &kv_norm_w_dev,
+            &pos_dev,
+            &mut kv_cache_1d,
+            n_tokens,
+            kv_lora,
+            qk_rope,
+            eps,
+            rope_theta,
+            false,
+            n_tokens,
+            &stream,
+        )
+        .expect("kv_norm_rope_write");
+        hy41_mla_kv_norm_mrope_write(
+            &kv_cmpr_dev,
+            &kv_norm_w_dev,
+            &pos_dev,
+            &mrope_equal_dev,
+            sections,
+            &mut kv_cache_mr,
+            n_tokens,
+            kv_lora,
+            qk_rope,
+            eps,
+            rope_theta,
+            false,
+            n_tokens,
+            &stream,
+        )
+        .expect("kv_norm_mrope_write");
+        stream.sync().expect("sync");
+        assert_eq!(
+            download_u16(&kv_cache_1d, n_tokens * kv_row),
+            download_u16(&kv_cache_mr, n_tokens * kv_row),
+            "kv_norm_mrope_write (t==y==x) must be bit-identical to 1D RoPE"
+        );
+
+        let n_idx_head = 4usize;
+        let n_idx_dim = 128usize;
+        let iq_raw: Vec<u16> = (0..n_tokens * n_idx_head * n_idx_dim)
+            .map(|_| f16_bits(rng.sym(0.5)))
+            .collect();
+        let ik_raw: Vec<u16> = (0..n_tokens * n_idx_dim)
+            .map(|_| f16_bits(rng.sym(0.5)))
+            .collect();
+        let k_norm_w: Vec<f32> = (0..n_idx_dim).map(|_| 1.0 + rng.sym(0.1)).collect();
+        let comp_val_w: Vec<f32> = (0..n_idx_dim * n_idx_dim)
+            .map(|_| rng.sym(0.1))
+            .collect();
+        let comp_gate_w: Vec<f32> = (0..n_idx_dim * n_idx_dim)
+            .map(|_| rng.sym(0.1))
+            .collect();
+        let iq_raw_dev = upload(bytemuck::cast_slice(&iq_raw));
+        let ik_raw_dev = upload(bytemuck::cast_slice(&ik_raw));
+        let k_norm_dev = upload(bytemuck::cast_slice(&k_norm_w));
+        let comp_val_dev = upload(bytemuck::cast_slice(&comp_val_w));
+        let comp_gate_dev = upload(bytemuck::cast_slice(&comp_gate_w));
+        let iq_rot_elems = n_tokens * n_idx_head * n_idx_dim;
+        let mut iq_rot_1d = DeviceBuf::alloc(iq_rot_elems * 4).expect("alloc iq_rot 1d");
+        let mut iq_rot_mr = DeviceBuf::alloc(iq_rot_elems * 4).expect("alloc iq_rot mr");
+        let lid_elems = n_tokens * 2 * n_idx_dim;
+        let mut lid_1d = DeviceBuf::alloc(lid_elems * 2).expect("alloc lid 1d");
+        let mut lid_mr = DeviceBuf::alloc(lid_elems * 2).expect("alloc lid mr");
+        hy41_indexer_prep(
+            &iq_raw_dev,
+            &ik_raw_dev,
+            &k_norm_dev,
+            &comp_val_dev,
+            &comp_gate_dev,
+            &pos_dev,
+            &mut iq_rot_1d,
+            &mut lid_1d,
+            n_tokens,
+            n_idx_head,
+            n_idx_dim,
+            qk_rope,
+            eps,
+            rope_theta,
+            n_tokens,
+            &stream,
+        )
+        .expect("indexer_prep");
+        hy41_indexer_prep_mrope(
+            &iq_raw_dev,
+            &ik_raw_dev,
+            &k_norm_dev,
+            &comp_val_dev,
+            &comp_gate_dev,
+            &pos_dev,
+            &mrope_equal_dev,
+            sections,
+            &mut iq_rot_mr,
+            &mut lid_mr,
+            n_tokens,
+            n_idx_head,
+            n_idx_dim,
+            qk_rope,
+            eps,
+            rope_theta,
+            n_tokens,
+            &stream,
+        )
+        .expect("indexer_prep_mrope");
+        stream.sync().expect("sync");
+        assert_eq!(
+            download_f32(&iq_rot_1d, iq_rot_elems),
+            download_f32(&iq_rot_mr, iq_rot_elems),
+            "indexer_prep_mrope (t==y==x) iq_rot must be bit-identical"
+        );
+        assert_eq!(
+            download_u16(&lid_1d, lid_elems),
+            download_u16(&lid_mr, lid_elems),
+            "indexer_prep_mrope (t==y==x) lid_cache must be bit-identical"
+        );
+
+        let kpool = 4usize;
+        let n_pools = 2usize;
+        let lid_pool_elems = n_pools * kpool * 2 * n_idx_dim;
+        let lid_pool: Vec<u16> = (0..lid_pool_elems)
+            .map(|_| f16_bits(rng.sym(0.5)))
+            .collect();
+        let lid_pool_dev = upload(bytemuck::cast_slice(&lid_pool));
+        let comp_ape: Vec<f32> = (0..kpool * n_idx_dim).map(|_| rng.sym(0.2)).collect();
+        let comp_norm: Vec<f32> = (0..n_idx_dim).map(|_| 1.0 + rng.sym(0.1)).collect();
+        let comp_ape_dev = upload(bytemuck::cast_slice(&comp_ape));
+        let comp_norm_dev = upload(bytemuck::cast_slice(&comp_norm));
+        let pool_mrope_equal: Vec<i32> = (0..n_pools)
+            .flat_map(|g| {
+                let p = (g * kpool) as i32;
+                [p, p, p]
+            })
+            .collect();
+        let pool_mrope_equal_dev = upload(bytemuck::cast_slice(&pool_mrope_equal));
+        let mut pool_1d =
+            DeviceBuf::alloc(n_pools * n_idx_dim * 2).expect("alloc pool 1d");
+        let mut pool_mr =
+            DeviceBuf::alloc(n_pools * n_idx_dim * 2).expect("alloc pool mr");
+        hy41_indexer_build_pools(
+            &lid_pool_dev,
+            &comp_ape_dev,
+            &comp_norm_dev,
+            &mut pool_1d,
+            0,
+            n_pools,
+            kpool,
+            n_idx_dim,
+            qk_rope,
+            eps,
+            rope_theta,
+            &stream,
+        )
+        .expect("indexer_build_pools");
+        hy41_indexer_build_pools_mrope(
+            &lid_pool_dev,
+            &comp_ape_dev,
+            &comp_norm_dev,
+            &pool_mrope_equal_dev,
+            sections,
+            &mut pool_mr,
+            0,
+            n_pools,
+            kpool,
+            n_idx_dim,
+            qk_rope,
+            eps,
+            rope_theta,
+            &stream,
+        )
+        .expect("indexer_build_pools_mrope");
+        stream.sync().expect("sync");
+        assert_eq!(
+            download_u16(&pool_1d, n_pools * n_idx_dim),
+            download_u16(&pool_mr, n_pools * n_idx_dim),
+            "indexer_build_pools_mrope (t==y==x) must be bit-identical"
+        );
+
+        // --- Part B: distinct (t, y, x) matches exact FP32 CPU IMROPE reference ---
+        let mrope_distinct: Vec<[i32; 3]> = (0..n_tokens as i32)
+            .map(|t| [t + 3, t + 17, t + 41])
+            .collect();
+        let mrope_distinct_flat: Vec<i32> =
+            mrope_distinct.iter().flat_map(|p| *p).collect();
+        let mrope_distinct_dev = upload(bytemuck::cast_slice(&mrope_distinct_flat));
+
+        let mut q_full_dist = DeviceBuf::alloc(q_full_elems * 2).expect("alloc q_full dist");
+        hy41_mla_q_absorb_mrope(
+            &q_raw_dev,
+            &wk_b_dev,
+            GgmlType::F32,
+            &mrope_distinct_dev,
+            sections,
+            &mut q_full_dist,
+            n_tokens,
+            n_head,
+            qk_nope,
+            qk_rope,
+            kv_lora,
+            rope_theta,
+            &stream,
+        )
+        .expect("q_absorb_mrope distinct");
+        stream.sync().expect("sync");
+        let q_full_dist_bits = download_u16(&q_full_dist, q_full_elems);
+        for t in 0..n_tokens {
+            let [pt, py, px] = mrope_distinct[t];
+            for h in 0..n_head {
+                let raw_base = (t * n_head + h) * (qk_nope + qk_rope) + qk_nope;
+                let out_base = (t * n_head + h) * (kv_lora + qk_rope) + kv_lora;
+                // Absorbed (nope) portion is independent of RoPE positions.
+                let nope_base = (t * n_head + h) * (kv_lora + qk_rope);
+                for d in 0..kv_lora {
+                    assert_eq!(
+                        q_full_dist_bits[nope_base + d],
+                        q_full_1d_bits[nope_base + d],
+                        "q_absorb nope portion changed at t={t} h={h} d={d}"
+                    );
+                }
+                for pair in 0..qk_rope / 2 {
+                    let rpos = imrope_pos_ref(pair, pt, py, px, sections);
+                    let freq = rope_theta.powf(-2.0 * pair as f32 / qk_rope as f32);
+                    let angle = rpos as f32 * freq;
+                    let (c, s) = (angle.cos(), angle.sin());
+                    let x0 = f16_val(q_raw[raw_base + 2 * pair]);
+                    let x1 = f16_val(q_raw[raw_base + 2 * pair + 1]);
+                    let want0 = x0 * c - x1 * s;
+                    let want1 = x0 * s + x1 * c;
+                    let got0 = f16_val(q_full_dist_bits[out_base + 2 * pair]);
+                    let got1 = f16_val(q_full_dist_bits[out_base + 2 * pair + 1]);
+                    assert!(
+                        (got0 - want0).abs() <= 1e-2 && (got1 - want1).abs() <= 1e-2,
+                        "q IMROPE mismatch t={t} h={h} pair={pair}: got ({got0},{got1}) want ({want0},{want1})"
+                    );
+                }
+            }
+        }
+
+        let mut kv_cache_dist =
+            DeviceBuf::alloc(n_tokens * kv_row * 2).expect("alloc kv dist");
+        hy41_mla_kv_norm_mrope_write(
+            &kv_cmpr_dev,
+            &kv_norm_w_dev,
+            &pos_dev,
+            &mrope_distinct_dev,
+            sections,
+            &mut kv_cache_dist,
+            n_tokens,
+            kv_lora,
+            qk_rope,
+            eps,
+            rope_theta,
+            false,
+            n_tokens,
+            &stream,
+        )
+        .expect("kv_norm_mrope_write distinct");
+        stream.sync().expect("sync");
+        let kv_dist_bits = download_u16(&kv_cache_dist, n_tokens * kv_row);
+        for t in 0..n_tokens {
+            let [pt, py, px] = mrope_distinct[t];
+            let src = &kv_cmpr[t * kv_row..(t + 1) * kv_row];
+            let sq: f32 = src[..kv_lora].iter().map(|&b| {
+                let v = f16_val(b);
+                v * v
+            }).sum::<f32>() / kv_lora as f32;
+            let scale = 1.0 / (sq + eps).sqrt();
+            for d in 0..kv_lora {
+                let want = f16_val(src[d]) * scale * kv_norm_w[d];
+                let got = f16_val(kv_dist_bits[t * kv_row + d]);
+                assert!(
+                    (got - want).abs() <= 2e-2,
+                    "kv_norm IMROPE norm mismatch t={t} d={d}: got {got} want {want}"
+                );
+            }
+            for pair in 0..qk_rope / 2 {
+                let rpos = imrope_pos_ref(pair, pt, py, px, sections);
+                let freq = rope_theta.powf(-2.0 * pair as f32 / qk_rope as f32);
+                let angle = rpos as f32 * freq;
+                let (c, s) = (angle.cos(), angle.sin());
+                let x0 = f16_val(src[kv_lora + 2 * pair]);
+                let x1 = f16_val(src[kv_lora + 2 * pair + 1]);
+                let want0 = x0 * c - x1 * s;
+                let want1 = x0 * s + x1 * c;
+                let got0 = f16_val(kv_dist_bits[t * kv_row + kv_lora + 2 * pair]);
+                let got1 = f16_val(kv_dist_bits[t * kv_row + kv_lora + 2 * pair + 1]);
+                assert!(
+                    (got0 - want0).abs() <= 1e-2 && (got1 - want1).abs() <= 1e-2,
+                    "kv IMROPE mismatch t={t} pair={pair}: got ({got0},{got1}) want ({want0},{want1})"
+                );
+            }
+        }
+
+        let mut iq_rot_dist = DeviceBuf::alloc(iq_rot_elems * 4).expect("alloc iq_rot dist");
+        let mut lid_dist = DeviceBuf::alloc(lid_elems * 2).expect("alloc lid dist");
+        hy41_indexer_prep_mrope(
+            &iq_raw_dev,
+            &ik_raw_dev,
+            &k_norm_dev,
+            &comp_val_dev,
+            &comp_gate_dev,
+            &pos_dev,
+            &mrope_distinct_dev,
+            sections,
+            &mut iq_rot_dist,
+            &mut lid_dist,
+            n_tokens,
+            n_idx_head,
+            n_idx_dim,
+            qk_rope,
+            eps,
+            rope_theta,
+            n_tokens,
+            &stream,
+        )
+        .expect("indexer_prep_mrope distinct");
+        stream.sync().expect("sync");
+        let iq_rot_dist_f32 = download_f32(&iq_rot_dist, iq_rot_elems);
+        let lid_dist_bits = download_u16(&lid_dist, lid_elems);
+        let prefix = n_idx_dim - qk_rope;
+        for t in 0..n_tokens {
+            let [pt, py, px] = mrope_distinct[t];
+            for h in 0..n_idx_head {
+                let raw_base = (t * n_idx_head + h) * n_idx_dim;
+                for d in 0..prefix {
+                    let want = f16_val(iq_raw[raw_base + d]);
+                    assert!(
+                        (iq_rot_dist_f32[raw_base + d] - want).abs() <= 1e-5,
+                        "indexer prefix mismatch t={t} h={h} d={d}"
+                    );
+                }
+                for pair in 0..qk_rope / 2 {
+                    let rpos = imrope_pos_ref(pair, pt, py, px, sections);
+                    let freq = rope_theta.powf(-2.0 * pair as f32 / qk_rope as f32);
+                    let angle = rpos as f32 * freq;
+                    let (c, s) = (angle.cos(), angle.sin());
+                    let x0 = f16_val(iq_raw[raw_base + prefix + 2 * pair]);
+                    let x1 = f16_val(iq_raw[raw_base + prefix + 2 * pair + 1]);
+                    let want0 = x0 * c - x1 * s;
+                    let want1 = x0 * s + x1 * c;
+                    let got0 = iq_rot_dist_f32[raw_base + prefix + 2 * pair];
+                    let got1 = iq_rot_dist_f32[raw_base + prefix + 2 * pair + 1];
+                    assert!(
+                        (got0 - want0).abs() <= 1e-4 && (got1 - want1).abs() <= 1e-4,
+                        "indexer IMROPE mismatch t={t} h={h} pair={pair}: got ({got0},{got1}) want ({want0},{want1})"
+                    );
+                }
+            }
+            // lid_cache norm + comp_val/comp_gate projection reference.
+            let ik = &ik_raw[t * n_idx_dim..(t + 1) * n_idx_dim];
+            let sq: f32 = ik.iter().map(|&b| {
+                let v = f16_val(b);
+                v * v
+            }).sum::<f32>() / n_idx_dim as f32;
+            let scale = 1.0 / (sq + eps).sqrt();
+            let ik_norm: Vec<f32> = (0..n_idx_dim)
+                .map(|i| f16_val(ik[i]) * scale * k_norm_w[i])
+                .collect();
+            let lid_row = t * 2 * n_idx_dim;
+            for row in 0..n_idx_dim {
+                let vrow = &comp_val_w[row * n_idx_dim..(row + 1) * n_idx_dim];
+                let grow = &comp_gate_w[row * n_idx_dim..(row + 1) * n_idx_dim];
+                let av: f32 = vrow.iter().zip(&ik_norm).map(|(w, x)| w * x).sum();
+                let ag: f32 = grow.iter().zip(&ik_norm).map(|(w, x)| w * x).sum();
+                let got_v = f16_val(lid_dist_bits[lid_row + row]);
+                let got_g = f16_val(lid_dist_bits[lid_row + n_idx_dim + row]);
+                assert!(
+                    (got_v - av).abs() <= 5e-2 && (got_g - ag).abs() <= 5e-2,
+                    "indexer lid_cache mismatch t={t} row={row}: got ({got_v},{got_g}) want ({av},{ag})"
+                );
+            }
+        }
+
+        // build_pools_mrope with distinct per-pool positions and pool_start = 1
+        // verifies global pool-index addressing (`pool_mrope_pos_dev[g]`, not g-start).
+        let n_pools_dist = 4usize;
+        let lid_pool_d_elems = n_pools_dist * kpool * 2 * n_idx_dim;
+        let lid_pool_d: Vec<u16> = (0..lid_pool_d_elems)
+            .map(|_| f16_bits(rng.sym(0.5)))
+            .collect();
+        let lid_pool_d_dev = upload(bytemuck::cast_slice(&lid_pool_d));
+        let pool_mrope_dist: Vec<i32> = (0..n_pools_dist)
+            .flat_map(|g| {
+                let g = g as i32;
+                [g * 100 + 1, g * 100 + 2, g * 100 + 3]
+            })
+            .collect();
+        let pool_mrope_dist_dev = upload(bytemuck::cast_slice(&pool_mrope_dist));
+        let mut pool_d = DeviceBuf::alloc(n_pools_dist * n_idx_dim * 2)
+            .expect("alloc pool dist");
+        hy41_indexer_build_pools_mrope(
+            &lid_pool_d_dev,
+            &comp_ape_dev,
+            &comp_norm_dev,
+            &pool_mrope_dist_dev,
+            sections,
+            &mut pool_d,
+            1,
+            3,
+            kpool,
+            n_idx_dim,
+            qk_rope,
+            eps,
+            rope_theta,
+            &stream,
+        )
+        .expect("indexer_build_pools_mrope distinct");
+        stream.sync().expect("sync");
+        let pool_d_bits = download_u16(&pool_d, n_pools_dist * n_idx_dim);
+        for g in 1..3usize {
+            let [pt, py, px] = [
+                pool_mrope_dist[g * 3],
+                pool_mrope_dist[g * 3 + 1],
+                pool_mrope_dist[g * 3 + 2],
+            ];
+            let base_pos = g * kpool;
+            let mut pooled = vec![0f32; n_idx_dim];
+            for d in 0..n_idx_dim {
+                let mut logits = vec![0f32; kpool];
+                let mut mx = f32::NEG_INFINITY;
+                for m in 0..kpool {
+                    let pos = base_pos + m;
+                    let lid_row = pos * 2 * n_idx_dim;
+                    let lg = f16_val(lid_pool_d[lid_row + n_idx_dim + d])
+                        + comp_ape[m * n_idx_dim + d];
+                    logits[m] = lg;
+                    mx = mx.max(lg);
+                }
+                let denom: f32 = logits.iter().map(|&lg| (lg - mx).exp()).sum();
+                let mut num = 0f32;
+                for m in 0..kpool {
+                    let pos = base_pos + m;
+                    let lid_row = pos * 2 * n_idx_dim;
+                    let prob = (logits[m] - mx).exp() / denom;
+                    num += prob * f16_val(lid_pool_d[lid_row + d]);
+                }
+                pooled[d] = num;
+            }
+            let sq: f32 = pooled.iter().map(|&v| v * v).sum::<f32>() / n_idx_dim as f32;
+            let rms = 1.0 / (sq + eps).sqrt();
+            for d in 0..n_idx_dim {
+                pooled[d] = pooled[d] * rms * comp_norm[d];
+            }
+            let out_base = g * n_idx_dim;
+            for d in 0..prefix {
+                let got = f16_val(pool_d_bits[out_base + d]);
+                assert!(
+                    (got - pooled[d]).abs() <= 5e-2,
+                    "pool_mrope prefix mismatch g={g} d={d}: got {got} want {}",
+                    pooled[d]
+                );
+            }
+            for pair in 0..qk_rope / 2 {
+                let rpos = imrope_pos_ref(pair, pt, py, px, sections);
+                let freq = rope_theta.powf(-2.0 * pair as f32 / qk_rope as f32);
+                let angle = rpos as f32 * freq;
+                let (c, s) = (angle.cos(), angle.sin());
+                let x0 = pooled[prefix + 2 * pair];
+                let x1 = pooled[prefix + 2 * pair + 1];
+                let want0 = x0 * c - x1 * s;
+                let want1 = x0 * s + x1 * c;
+                let got0 = f16_val(pool_d_bits[out_base + prefix + 2 * pair]);
+                let got1 = f16_val(pool_d_bits[out_base + prefix + 2 * pair + 1]);
+                assert!(
+                    (got0 - want0).abs() <= 5e-2 && (got1 - want1).abs() <= 5e-2,
+                    "pool_mrope rope mismatch g={g} pair={pair}: got ({got0},{got1}) want ({want0},{want1})"
+                );
+            }
+        }
+
+        // --- Part C: tiny synthetic prefill_multimodal + post-image decode ---
+        let Built {
+            parts,
+            ref_w: _,
+            cfg,
+        } = build_tiny_model();
+        let max_ctx = 64usize;
+        let ubatch = 32usize;
+        let opts = Hy41LoadOptions {
+            max_ctx,
+            ubatch_max: ubatch,
+            gpu_moe_layers: Some(1),
+            expert_cache_slots: None,
+            cpu_threads: 2,
+            engram_cache_mb: 1,
+            reserve_dfly_vram: false,
+            no_prewarm: true,
+            use_cuda_graph: true,
+            hot_experts: None,
+            keep_lm_head_bf16: false,
+            use_dualpipe: false,
+            keep_backbone_q8: true,
+            moe_cold_cap: None,
+            moe_cold_mass: None,
+            use_prompt_lookup: true,
+            dfly_dynamic_len: true,
+            extra_vram_reserve_bytes: 0,
+        };
+        let model_cfg = ref_config(cfg.clone(), max_ctx);
+        let n_embd = model_cfg.n_embd;
+        let n_vocab = model_cfg.n_vocab;
+        let mut model =
+            Hy41Model::from_raw_for_test(model_cfg, parts, opts).expect("build tiny model");
+        model.reset_cache().expect("reset cache");
+
+        // 2 text tokens + 6 image tokens (3x2 grid) + 2 text tokens.
+        let mut tokens = vec![7u32, 19u32];
+        let mut mrope = vec![[0i32, 0, 0], [1, 1, 1]];
+        let mut rope_pos = 2i32;
+        for i in 0..6i32 {
+            tokens.push(ENGRAM_DEAD_TOKEN);
+            mrope.push([rope_pos, rope_pos + i / 3, rope_pos + i % 3]);
+        }
+        rope_pos += 3; // max(grid_nx=3, grid_ny=2)
+        for &tok in &[23u32, 31u32] {
+            tokens.push(tok);
+            mrope.push([rope_pos, rope_pos, rope_pos]);
+            rope_pos += 1;
+        }
+        let next_rope_pos = rope_pos; // 7; tokens.len() = 10 -> rope_delta = 3
+        assert_eq!(tokens.len(), 10);
+        assert_eq!(next_rope_pos, 7);
+        let image_embd: Vec<u16> = (0..6 * n_embd)
+            .map(|_| f16_bits(rng.sym(0.6)))
+            .collect();
+        let mm = MultimodalPrompt {
+            tokens: tokens.clone(),
+            mrope_pos: mrope.clone(),
+            next_rope_pos,
+            image_spans: vec![(2, 6, image_embd)],
+        };
+
+        // Validation errors.
+        let mut bad_len = mm.clone();
+        bad_len.image_spans[0].2.truncate(6 * n_embd - 1);
+        assert!(model.prefill_multimodal(&bad_len).is_err());
+        let mut bad_overlap = mm.clone();
+        bad_overlap
+            .image_spans
+            .push((5, 2, vec![0u16; 2 * n_embd]));
+        assert!(model.prefill_multimodal(&bad_overlap).is_err());
+        let mut bad_mismatch = mm.clone();
+        bad_mismatch.mrope_pos.pop();
+        assert!(model.prefill_multimodal(&bad_mismatch).is_err());
+
+        // Prefill multimodal twice (reset in between) -> finite, deterministic logits.
+        let logits_a = model.prefill_multimodal(&mm).expect("prefill_multimodal a");
+        assert_eq!(logits_a.len(), n_vocab);
+        assert!(logits_a.iter().all(|v| v.is_finite()), "non-finite logits");
+        model.reset_cache().expect("reset cache");
+        let logits_b = model.prefill_multimodal(&mm).expect("prefill_multimodal b");
+        assert_eq!(logits_a.len(), logits_b.len());
+        assert!(
+            max_abs_diff(&logits_a, &logits_b) <= 1e-5,
+            "multimodal prefill logits not deterministic: diff={}",
+            max_abs_diff(&logits_a, &logits_b)
+        );
+
+        // Post-image decode (rope_delta = 3 > 0): finite, deterministic logits.
+        let dec_a = model.decode_token(101, tokens.len()).expect("decode a");
+        assert_eq!(dec_a.len(), n_vocab);
+        assert!(dec_a.iter().all(|v| v.is_finite()));
+        model.reset_cache().expect("reset cache");
+        model.prefill_multimodal(&mm).expect("prefill_multimodal c");
+        let dec_b = model.decode_token(101, tokens.len()).expect("decode b");
+        assert!(
+            max_abs_diff(&dec_a, &dec_b) <= 1e-5,
+            "post-image decode logits not deterministic: diff={}",
+            max_abs_diff(&dec_a, &dec_b)
+        );
+
+        // Speculative path falls back to exact M=1 decode after multimodal prefill.
+        model.reset_cache().expect("reset cache");
+        model.prefill_multimodal(&mm).expect("prefill_multimodal d");
+        let spec = model
+            .decode_speculative_step(101, tokens.len(), 4, 0.0)
+            .expect("spec fallback after multimodal prefill");
+        assert_eq!(spec.n_drafted, 0);
+        assert_eq!(spec.n_accepted, 0);
+        assert_eq!(spec.tokens.len(), 1);
     }
 }

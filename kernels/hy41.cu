@@ -5887,6 +5887,308 @@ int hy41_launch_absorb(
     }
 }
 
+// ===========================================================================
+// Interleaved M-RoPE (IMROPE, LLAMA_ROPE_TYPE_IMROPE)
+// ===========================================================================
+
+__device__ __forceinline__ int hy41_imrope_pos(
+    int pair, int pt, int py, int px, int sec0, int sec1, int sec2) {
+    if ((pair % 3) == 1 && pair < 3 * sec1) return py;
+    if ((pair % 3) == 2 && pair < 3 * sec2) return px;
+    (void)sec0;
+    return pt;
+}
+
+__global__ void hy41_mla_rope_q_pe_mrope_kernel(
+    const uint16_t* __restrict__ q_raw_f16,
+    const int32_t* __restrict__ mrope_pos_dev,
+    uint16_t* __restrict__ q_full_f16,
+    int n_tokens,
+    int n_head,
+    int qk_nope_dim,
+    int qk_rope_dim,
+    int kv_lora_rank,
+    float rope_theta,
+    int sec0,
+    int sec1,
+    int sec2) {
+    const int t = blockIdx.y;
+    if (t >= n_tokens) return;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = blockIdx.x * 4 + warp_in_block;
+    if (h >= n_head) return;
+    const int rope_pairs = qk_rope_dim >> 1;
+    if (rope_pairs <= 0) return;
+    const int pt = mrope_pos_dev[t * 3 + 0];
+    const int py = mrope_pos_dev[t * 3 + 1];
+    const int px = mrope_pos_dev[t * 3 + 2];
+    const uint16_t* src =
+        q_raw_f16 + (static_cast<size_t>(t) * n_head + h) * (qk_nope_dim + qk_rope_dim) + qk_nope_dim;
+    uint16_t* dst =
+        q_full_f16 + (static_cast<size_t>(t) * n_head + h) * (kv_lora_rank + qk_rope_dim) + kv_lora_rank;
+    for (int pair = lane; pair < rope_pairs; pair += 32) {
+        const int pos = hy41_imrope_pos(pair, pt, py, px, sec0, sec1, sec2);
+        const float freq = powf(rope_theta, -2.0f * static_cast<float>(pair) / static_cast<float>(qk_rope_dim));
+        const float angle = static_cast<float>(pos) * freq;
+        const float c = cosf(angle);
+        const float s = sinf(angle);
+        const float x0 = baku2_half_bits_to_float(src[2 * pair]);
+        const float x1 = baku2_half_bits_to_float(src[2 * pair + 1]);
+        dst[2 * pair] = baku2_float_to_half_bits(x0 * c - x1 * s);
+        dst[2 * pair + 1] = baku2_float_to_half_bits(x0 * s + x1 * c);
+    }
+}
+
+__global__ void hy41_mla_kv_norm_rope_write_mrope_kernel(
+    const uint16_t* __restrict__ kv_cmpr_pe_f16,
+    const float* __restrict__ kv_norm_w_f32,
+    const int32_t* __restrict__ positions_dev,
+    const int32_t* __restrict__ mrope_pos_dev,
+    uint16_t* __restrict__ kv_cache_f16,
+    int n_tokens,
+    int kv_lora_rank,
+    int qk_rope_dim,
+    float rms_eps,
+    float rope_theta,
+    int is_swa,
+    int cache_cap,
+    int sec0,
+    int sec1,
+    int sec2) {
+    const int t = blockIdx.x;
+    if (t >= n_tokens) return;
+    const int tid = threadIdx.x;
+    __shared__ float sh[32];
+    const int row_stride = kv_lora_rank + qk_rope_dim;
+    const uint16_t* src = kv_cmpr_pe_f16 + static_cast<size_t>(t) * row_stride;
+
+    float sum = 0.0f;
+    for (int i = tid; i < kv_lora_rank; i += blockDim.x) {
+        const float v = baku2_half_bits_to_float(src[i]);
+        sum = fmaf(v, v, sum);
+    }
+    const float total = hy41_block_reduce_sum<128>(sum, sh);
+    const float scale = rsqrtf(total / static_cast<float>(kv_lora_rank) + rms_eps);
+
+    const int pos = positions_dev[t];
+    int slot;
+    bool write_ok = true;
+    if (is_swa != 0) {
+        if (cache_cap <= 0) {
+            write_ok = false;
+            slot = 0;
+        } else {
+            slot = pos % cache_cap;
+        }
+    } else {
+        slot = pos;
+    }
+    if (slot < 0 || slot >= cache_cap) write_ok = false;
+    if (!write_ok) return;
+
+    uint16_t* dst = kv_cache_f16 + static_cast<size_t>(slot) * row_stride;
+    for (int i = tid; i < kv_lora_rank; i += blockDim.x) {
+        const float v = baku2_half_bits_to_float(src[i]) * scale * kv_norm_w_f32[i];
+        dst[i] = baku2_float_to_half_bits(v);
+    }
+    const int pt = mrope_pos_dev[t * 3 + 0];
+    const int py = mrope_pos_dev[t * 3 + 1];
+    const int px = mrope_pos_dev[t * 3 + 2];
+    const int rope_pairs = qk_rope_dim >> 1;
+    for (int pair = tid; pair < rope_pairs; pair += blockDim.x) {
+        const int rpos = hy41_imrope_pos(pair, pt, py, px, sec0, sec1, sec2);
+        const float freq = powf(rope_theta, -2.0f * static_cast<float>(pair) / static_cast<float>(qk_rope_dim));
+        const float angle = static_cast<float>(rpos) * freq;
+        const float c = cosf(angle);
+        const float s = sinf(angle);
+        const int b = kv_lora_rank + 2 * pair;
+        const float x0 = baku2_half_bits_to_float(src[b]);
+        const float x1 = baku2_half_bits_to_float(src[b + 1]);
+        dst[b] = baku2_float_to_half_bits(x0 * c - x1 * s);
+        dst[b + 1] = baku2_float_to_half_bits(x0 * s + x1 * c);
+    }
+}
+
+__global__ void hy41_indexer_prep_mrope_kernel(
+    const uint16_t* __restrict__ iq_raw_f16,
+    const uint16_t* __restrict__ ik_raw_f16,
+    const float* __restrict__ k_norm_w_f32,
+    const float* __restrict__ comp_val_w_f32,
+    const float* __restrict__ comp_gate_w_f32,
+    const int32_t* __restrict__ positions_dev,
+    const int32_t* __restrict__ mrope_pos_dev,
+    float* __restrict__ iq_rot_f32,
+    uint16_t* __restrict__ lid_cache_f16,
+    int n_tokens,
+    int n_idx_head,
+    int n_idx_dim,
+    int qk_rope_dim,
+    float rms_eps,
+    float rope_theta,
+    int cache_cap,
+    int sec0,
+    int sec1,
+    int sec2) {
+    const int t = blockIdx.x;
+    if (t >= n_tokens) return;
+    const int tid = threadIdx.x;
+    extern __shared__ float s_ik[];
+    __shared__ float red[32];
+    __shared__ float norm_scale_sh;
+
+    float sum = 0.0f;
+    for (int i = tid; i < n_idx_dim; i += blockDim.x) {
+        const float v = baku2_half_bits_to_float(ik_raw_f16[static_cast<size_t>(t) * n_idx_dim + i]);
+        s_ik[i] = v;
+        sum = fmaf(v, v, sum);
+    }
+    const float total = hy41_block_reduce_sum<128>(sum, red);
+    if (tid == 0) {
+        norm_scale_sh = rsqrtf(total / static_cast<float>(n_idx_dim) + rms_eps);
+    }
+    __syncthreads();
+    const float scale = norm_scale_sh;
+    for (int i = tid; i < n_idx_dim; i += blockDim.x) {
+        s_ik[i] = s_ik[i] * scale * k_norm_w_f32[i];
+    }
+    __syncthreads();
+
+    const int pos = positions_dev[t];
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    for (int row = wid; row < n_idx_dim; row += 4) {
+        const float* vrow = comp_val_w_f32 + static_cast<size_t>(row) * n_idx_dim;
+        const float* grow = comp_gate_w_f32 + static_cast<size_t>(row) * n_idx_dim;
+        float av = 0.0f;
+        float ag = 0.0f;
+        for (int i = lane; i < n_idx_dim; i += 32) {
+            const float ik = s_ik[i];
+            av = fmaf(vrow[i], ik, av);
+            ag = fmaf(grow[i], ik, ag);
+        }
+        av = hy41_warp_reduce_sum(av);
+        ag = hy41_warp_reduce_sum(ag);
+        if (lane == 0 && lid_cache_f16 != nullptr && pos >= 0 && pos < cache_cap) {
+            uint16_t* lrow = lid_cache_f16 + static_cast<size_t>(pos) * (2 * n_idx_dim);
+            lrow[row] = baku2_float_to_half_bits(av);
+            lrow[n_idx_dim + row] = baku2_float_to_half_bits(ag);
+        }
+    }
+
+    const int pt = mrope_pos_dev[t * 3 + 0];
+    const int py = mrope_pos_dev[t * 3 + 1];
+    const int px = mrope_pos_dev[t * 3 + 2];
+    const int prefix = n_idx_dim - qk_rope_dim;
+    const int rope_pairs = qk_rope_dim >> 1;
+    for (int h = 0; h < n_idx_head; ++h) {
+        const uint16_t* src = iq_raw_f16 + (static_cast<size_t>(t) * n_idx_head + h) * n_idx_dim;
+        float* dst = iq_rot_f32 + (static_cast<size_t>(t) * n_idx_head + h) * n_idx_dim;
+        for (int d = tid; d < prefix; d += blockDim.x) {
+            dst[d] = baku2_half_bits_to_float(src[d]);
+        }
+        for (int pair = tid; pair < rope_pairs; pair += blockDim.x) {
+            const int rpos = hy41_imrope_pos(pair, pt, py, px, sec0, sec1, sec2);
+            const int base = prefix + 2 * pair;
+            const float freq =
+                powf(rope_theta, -2.0f * static_cast<float>(pair) / static_cast<float>(qk_rope_dim));
+            const float angle = static_cast<float>(rpos) * freq;
+            const float c = cosf(angle);
+            const float s = sinf(angle);
+            const float x0 = baku2_half_bits_to_float(src[base]);
+            const float x1 = baku2_half_bits_to_float(src[base + 1]);
+            dst[base] = x0 * c - x1 * s;
+            dst[base + 1] = x0 * s + x1 * c;
+        }
+    }
+}
+
+__global__ void hy41_indexer_build_pools_mrope_kernel(
+    const uint16_t* __restrict__ lid_cache_f16,
+    const float* __restrict__ comp_ape_f32,
+    const float* __restrict__ comp_norm_w_f32,
+    const int32_t* __restrict__ pool_mrope_pos_dev,
+    uint16_t* __restrict__ pool_k_cache_f16,
+    int pool_start,
+    int pool_end,
+    int kpool,
+    int n_idx_dim,
+    int qk_rope_dim,
+    float rms_eps,
+    float rope_theta,
+    int sec0,
+    int sec1,
+    int sec2) {
+    const int g = pool_start + static_cast<int>(blockIdx.x);
+    if (g >= pool_end) return;
+    const int tid = threadIdx.x;
+    extern __shared__ float s_p[];
+    __shared__ float red[32];
+    const int64_t base_pos = static_cast<int64_t>(g) * kpool;
+
+    float local_sq = 0.0f;
+    for (int d = tid; d < n_idx_dim; d += blockDim.x) {
+        float mx = -INFINITY;
+        for (int m = 0; m < kpool; ++m) {
+            const int64_t pos = base_pos + m;
+            const uint16_t* lrow = lid_cache_f16 + static_cast<size_t>(pos) * (2 * n_idx_dim);
+            const float ig = baku2_half_bits_to_float(lrow[n_idx_dim + d]);
+            const float lg = ig + comp_ape_f32[static_cast<size_t>(m) * n_idx_dim + d];
+            mx = fmaxf(mx, lg);
+        }
+        float denom = 0.0f;
+        for (int m = 0; m < kpool; ++m) {
+            const int64_t pos = base_pos + m;
+            const uint16_t* lrow = lid_cache_f16 + static_cast<size_t>(pos) * (2 * n_idx_dim);
+            const float ig = baku2_half_bits_to_float(lrow[n_idx_dim + d]);
+            const float lg = ig + comp_ape_f32[static_cast<size_t>(m) * n_idx_dim + d];
+            denom += expf(lg - mx);
+        }
+        const float inv_denom = 1.0f / denom;
+        float num = 0.0f;
+        for (int m = 0; m < kpool; ++m) {
+            const int64_t pos = base_pos + m;
+            const uint16_t* lrow = lid_cache_f16 + static_cast<size_t>(pos) * (2 * n_idx_dim);
+            const float iv = baku2_half_bits_to_float(lrow[d]);
+            const float ig = baku2_half_bits_to_float(lrow[n_idx_dim + d]);
+            const float lg = ig + comp_ape_f32[static_cast<size_t>(m) * n_idx_dim + d];
+            const float prob = expf(lg - mx) * inv_denom;
+            num = fmaf(prob, iv, num);
+        }
+        s_p[d] = num;
+        local_sq = fmaf(num, num, local_sq);
+    }
+    const float total = hy41_block_reduce_sum<128>(local_sq, red);
+    const float rms = rsqrtf(total / static_cast<float>(n_idx_dim) + rms_eps);
+    for (int d = tid; d < n_idx_dim; d += blockDim.x) {
+        s_p[d] = s_p[d] * rms * comp_norm_w_f32[d];
+    }
+    __syncthreads();
+
+    const int pt = pool_mrope_pos_dev[g * 3 + 0];
+    const int py = pool_mrope_pos_dev[g * 3 + 1];
+    const int px = pool_mrope_pos_dev[g * 3 + 2];
+    const int prefix = n_idx_dim - qk_rope_dim;
+    const int rope_pairs = qk_rope_dim >> 1;
+    uint16_t* out = pool_k_cache_f16 + static_cast<size_t>(g) * n_idx_dim;
+    for (int d = tid; d < prefix; d += blockDim.x) {
+        out[d] = baku2_float_to_half_bits(s_p[d]);
+    }
+    for (int pair = tid; pair < rope_pairs; pair += blockDim.x) {
+        const int rpos = hy41_imrope_pos(pair, pt, py, px, sec0, sec1, sec2);
+        const int b = prefix + 2 * pair;
+        const float freq =
+            powf(rope_theta, -2.0f * static_cast<float>(pair) / static_cast<float>(qk_rope_dim));
+        const float angle = static_cast<float>(rpos) * freq;
+        const float c = cosf(angle);
+        const float s = sinf(angle);
+        const float x0 = s_p[b];
+        const float x1 = s_p[b + 1];
+        out[b] = baku2_float_to_half_bits(x0 * c - x1 * s);
+        out[b + 1] = baku2_float_to_half_bits(x0 * s + x1 * c);
+    }
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -7451,6 +7753,174 @@ int baku2_dfly_logit_add_and_conf(
         err = static_cast<int>(cudaGetLastError());
     }
     return err;
+}
+
+// ===========================================================================
+// Interleaved M-RoPE (IMROPE) entry points
+// ===========================================================================
+
+int baku2_hy41_mla_q_absorb_mrope(
+    const void* q_raw_f16,
+    const void* wk_b,
+    int wk_b_dtype,
+    const int32_t* mrope_pos_dev,
+    int sec0,
+    int sec1,
+    int sec2,
+    void* q_full_f16,
+    int n_tokens,
+    int n_head,
+    int qk_nope_dim,
+    int qk_rope_dim,
+    int kv_lora_rank,
+    float rope_theta,
+    void* stream) {
+    if (n_tokens <= 0) return 0;
+    if (n_head <= 0 || qk_nope_dim <= 0 || kv_lora_rank <= 0 || qk_rope_dim < 0 ||
+        (qk_rope_dim & 1) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (q_raw_f16 == nullptr || wk_b == nullptr || q_full_f16 == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (qk_rope_dim > 0 && mrope_pos_dev == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int d = wk_b_dtype;
+    if (d != DT_F32 && d != DT_F16 && d != DT_BF16 && d != DT_Q8_0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (d == DT_Q8_0 && (qk_nope_dim % 32) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    int err = hy41_launch_absorb(
+        d, reinterpret_cast<const uint16_t*>(q_raw_f16), wk_b,
+        reinterpret_cast<uint16_t*>(q_full_f16), n_tokens, n_head, qk_nope_dim,
+        qk_nope_dim + qk_rope_dim, kv_lora_rank, kv_lora_rank + qk_rope_dim, 0, s);
+    if (err != 0) return err;
+    if (qk_rope_dim > 0) {
+        const int n_head_warps = (n_head + 3) / 4;
+        dim3 grid(n_head_warps, n_tokens, 1);
+        hy41_mla_rope_q_pe_mrope_kernel<<<grid, 128, 0, s>>>(
+            reinterpret_cast<const uint16_t*>(q_raw_f16), mrope_pos_dev,
+            reinterpret_cast<uint16_t*>(q_full_f16), n_tokens, n_head, qk_nope_dim, qk_rope_dim,
+            kv_lora_rank, rope_theta, sec0, sec1, sec2);
+        err = static_cast<int>(cudaGetLastError());
+    }
+    return err;
+}
+
+int baku2_hy41_mla_kv_norm_mrope_write(
+    const void* kv_cmpr_pe_f16,
+    const float* kv_norm_w_f32,
+    const int32_t* positions_dev,
+    const int32_t* mrope_pos_dev,
+    int sec0,
+    int sec1,
+    int sec2,
+    void* kv_cache_f16,
+    int n_tokens,
+    int kv_lora_rank,
+    int qk_rope_dim,
+    float rms_eps,
+    float rope_theta,
+    int is_swa,
+    int cache_cap,
+    void* stream) {
+    if (n_tokens <= 0) return 0;
+    if (kv_lora_rank <= 0 || qk_rope_dim < 0 || (qk_rope_dim & 1) != 0 || cache_cap <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (kv_cmpr_pe_f16 == nullptr || kv_norm_w_f32 == nullptr || positions_dev == nullptr ||
+        mrope_pos_dev == nullptr || kv_cache_f16 == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    hy41_mla_kv_norm_rope_write_mrope_kernel<<<n_tokens, 128, 0,
+                                                reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const uint16_t*>(kv_cmpr_pe_f16), kv_norm_w_f32, positions_dev,
+        mrope_pos_dev, reinterpret_cast<uint16_t*>(kv_cache_f16), n_tokens, kv_lora_rank,
+        qk_rope_dim, rms_eps, rope_theta, is_swa, cache_cap, sec0, sec1, sec2);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int baku2_hy41_indexer_prep_mrope(
+    const void* iq_raw_f16,
+    const void* ik_raw_f16,
+    const float* k_norm_w_f32,
+    const float* comp_val_w_f32,
+    const float* comp_gate_w_f32,
+    const int32_t* positions_dev,
+    const int32_t* mrope_pos_dev,
+    int sec0,
+    int sec1,
+    int sec2,
+    float* iq_rot_f32,
+    void* lid_cache_f16,
+    int n_tokens,
+    int n_idx_head,
+    int n_idx_dim,
+    int qk_rope_dim,
+    float rms_eps,
+    float rope_theta,
+    int cache_cap,
+    void* stream) {
+    if (n_tokens <= 0) return 0;
+    if (n_idx_head <= 0 || n_idx_dim <= 0 || qk_rope_dim < 0 || qk_rope_dim > n_idx_dim ||
+        (qk_rope_dim & 1) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (iq_raw_f16 == nullptr || ik_raw_f16 == nullptr || k_norm_w_f32 == nullptr ||
+        comp_val_w_f32 == nullptr || comp_gate_w_f32 == nullptr || positions_dev == nullptr ||
+        mrope_pos_dev == nullptr || iq_rot_f32 == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const size_t smem = static_cast<size_t>(n_idx_dim) * sizeof(float);
+    if (smem > 48 * 1024) return static_cast<int>(cudaErrorInvalidValue);
+    hy41_indexer_prep_mrope_kernel<<<n_tokens, 128, smem, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const uint16_t*>(iq_raw_f16),
+        reinterpret_cast<const uint16_t*>(ik_raw_f16), k_norm_w_f32, comp_val_w_f32,
+        comp_gate_w_f32, positions_dev, mrope_pos_dev, iq_rot_f32,
+        reinterpret_cast<uint16_t*>(lid_cache_f16), n_tokens, n_idx_head, n_idx_dim, qk_rope_dim,
+        rms_eps, rope_theta, cache_cap, sec0, sec1, sec2);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int baku2_hy41_indexer_build_pools_mrope(
+    const void* lid_cache_f16,
+    const float* comp_ape_f32,
+    const float* comp_norm_w_f32,
+    const int32_t* pool_mrope_pos_dev,
+    int sec0,
+    int sec1,
+    int sec2,
+    void* pool_k_cache_f16,
+    int pool_start,
+    int pool_end,
+    int kpool,
+    int n_idx_dim,
+    int qk_rope_dim,
+    float rms_eps,
+    float rope_theta,
+    void* stream) {
+    if (pool_end <= pool_start) return 0;
+    if (kpool <= 0 || n_idx_dim <= 0 || qk_rope_dim < 0 || qk_rope_dim > n_idx_dim ||
+        (qk_rope_dim & 1) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (lid_cache_f16 == nullptr || comp_ape_f32 == nullptr || comp_norm_w_f32 == nullptr ||
+        pool_mrope_pos_dev == nullptr || pool_k_cache_f16 == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const size_t smem = static_cast<size_t>(n_idx_dim) * sizeof(float);
+    if (smem > 48 * 1024) return static_cast<int>(cudaErrorInvalidValue);
+    const int blocks = pool_end - pool_start;
+    hy41_indexer_build_pools_mrope_kernel<<<blocks, 128, smem,
+                                            reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const uint16_t*>(lid_cache_f16), comp_ape_f32, comp_norm_w_f32,
+        pool_mrope_pos_dev, reinterpret_cast<uint16_t*>(pool_k_cache_f16), pool_start, pool_end,
+        kpool, n_idx_dim, qk_rope_dim, rms_eps, rope_theta, sec0, sec1, sec2);
+    return static_cast<int>(cudaGetLastError());
 }
 
 }  // extern "C"

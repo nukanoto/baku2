@@ -216,6 +216,9 @@ pub struct Hy41Config {
     pub v_head_dim: usize,
     pub rope_theta_dsa: f32,
     pub rope_theta_swa: f32,
+    /// Interleaved M-RoPE dimension sections `[sec0, sec1, sec2, 0]` parsed from
+    /// `hy_v4_flash.rope.dimension_sections` (default `[12, 10, 10, 0]`).
+    pub rope_sections: [i32; 4],
     pub swa_window: usize,
     pub swa_pattern: Vec<bool>,
 

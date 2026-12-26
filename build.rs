@@ -127,6 +127,7 @@ fn main() {
         "kernels/baku2_cuda.h",
         "kernels/dflash2_cuda.h",
         "kernels/hy41_cuda.h",
+        "kernels/vision_cuda.h",
         "kernels/iq_tables.h",
         "kernels/ggml_quants.cuh",
         "kernels/runtime.cu",
@@ -136,6 +137,7 @@ fn main() {
         "kernels/attention.cu",
         "kernels/dflash2.cu",
         "kernels/hy41.cu",
+        "kernels/vision.cu",
     ];
     for f in kernel_files {
         println!("cargo:rerun-if-changed={f}");
@@ -160,6 +162,7 @@ fn main() {
         "attention",
         "dflash2",
         "hy41",
+        "vision",
     ];
     let mut objects = Vec::new();
 

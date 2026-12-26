@@ -1257,6 +1257,18 @@ impl GgufSet {
             meta_f32(md, "hy_v4_flash.rope.freq_base").unwrap_or(10_000_000.0);
         let rope_theta_swa =
             meta_f32(md, "hy_v4_flash.rope.freq_base_swa").unwrap_or(10_000.0);
+        // Interleaved M-RoPE dimension sections, e.g. [12, 10, 10, 0].
+        let mut rope_sections = [12i32, 10, 10, 0];
+        if let Some(arr) = md
+            .get("hy_v4_flash.rope.dimension_sections")
+            .and_then(MetadataValue::as_array)
+        {
+            for (dst, v) in rope_sections.iter_mut().zip(arr.iter()) {
+                if let Some(x) = as_i64_flex(v) {
+                    *dst = i32::try_from(x).unwrap_or(*dst);
+                }
+            }
+        }
         let swa_window = meta_usize(md, "hy_v4_flash.attention.sliding_window").unwrap_or(512);
         let swa_pattern = scalar_or_repeat_bool(
             md,
@@ -1369,6 +1381,7 @@ impl GgufSet {
             v_head_dim,
             rope_theta_dsa,
             rope_theta_swa,
+            rope_sections,
             swa_window,
             swa_pattern,
             indexer_layers,
@@ -2288,6 +2301,15 @@ mod tests {
             .kv("hy_v4_flash.rope.dimension_count", MetadataValue::U32(64))
             .kv("hy_v4_flash.rope.freq_base", MetadataValue::F32(10000000.0))
             .kv("hy_v4_flash.rope.freq_base_swa", MetadataValue::F32(10000.0))
+            .kv(
+                "hy_v4_flash.rope.dimension_sections",
+                MetadataValue::Array(vec![
+                    MetadataValue::I32(16),
+                    MetadataValue::I32(8),
+                    MetadataValue::I32(8),
+                    MetadataValue::I32(0),
+                ]),
+            )
             .kv("hy_v4_flash.attention.sliding_window", MetadataValue::U32(512))
             .kv(
                 "hy_v4_flash.attention.sliding_window_pattern",
@@ -2396,6 +2418,7 @@ mod tests {
         assert_eq!(cfg.v_head_dim, 256);
         assert_eq!(cfg.rope_theta_dsa, 10_000_000.0);
         assert_eq!(cfg.rope_theta_swa, 10_000.0);
+        assert_eq!(cfg.rope_sections, [16, 8, 8, 0]);
         assert_eq!(cfg.swa_window, 512);
         assert_eq!(cfg.swa_pattern, vec![false, true, true, true]);
         assert_eq!(cfg.indexer_layers, vec![true, false, false, false]);
@@ -2447,7 +2470,25 @@ mod tests {
         assert_eq!(cfg2.swiglu_clamp_exp, vec![7.5, 7.5, 7.5]);
         assert_eq!(cfg2.swa_pattern, vec![true, true, true]);
         assert_eq!(cfg2.n_embd, 3072);
+        assert_eq!(cfg2.rope_sections, [12, 10, 10, 0]);
         assert_eq!(cfg2.max_ctx, 128);
+
+        // U64-typed section array is also accepted.
+        let u64_bytes = GgufBuilder::new()
+            .kv(
+                "hy_v4_flash.rope.dimension_sections",
+                MetadataValue::Array(vec![
+                    MetadataValue::U64(4),
+                    MetadataValue::U64(6),
+                    MetadataValue::U64(6),
+                    MetadataValue::U64(0),
+                ]),
+            )
+            .build();
+        let p3 = dir.join("hy41-sections-u64.gguf");
+        std::fs::write(&p3, &u64_bytes).unwrap();
+        let set3 = GgufSet::open(&p3).unwrap();
+        assert_eq!(set3.hy41_config(128).unwrap().rope_sections, [4, 6, 6, 0]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

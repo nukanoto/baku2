@@ -13,3 +13,4 @@ pub mod prompt_lookup;
 pub mod sampler;
 pub mod tokenizer;
 pub mod types;
+pub mod vision;

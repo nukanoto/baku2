@@ -792,6 +792,169 @@ mod raw {
             conf_with_lc: i32,
             stream: *mut c_void,
         ) -> i32;
+
+        // ------------------------------------------------------------------
+        // Hy4.1-flash IMROPE (interleaved M-RoPE) MLA / IndexPool kernels
+        // ------------------------------------------------------------------
+        pub fn baku2_hy41_mla_q_absorb_mrope(
+            q_raw_f16: *const c_void,
+            wk_b: *const c_void,
+            wk_b_dtype: i32,
+            mrope_pos_dev: *const i32,
+            sec0: i32,
+            sec1: i32,
+            sec2: i32,
+            q_full_f16: *mut c_void,
+            n_tokens: i32,
+            n_head: i32,
+            qk_nope_dim: i32,
+            qk_rope_dim: i32,
+            kv_lora_rank: i32,
+            rope_theta: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_hy41_mla_kv_norm_mrope_write(
+            kv_cmpr_pe_f16: *const c_void,
+            kv_norm_w_f32: *const f32,
+            positions_dev: *const i32,
+            mrope_pos_dev: *const i32,
+            sec0: i32,
+            sec1: i32,
+            sec2: i32,
+            kv_cache_f16: *mut c_void,
+            n_tokens: i32,
+            kv_lora_rank: i32,
+            qk_rope_dim: i32,
+            rms_eps: f32,
+            rope_theta: f32,
+            is_swa: i32,
+            cache_cap: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_hy41_indexer_prep_mrope(
+            iq_raw_f16: *const c_void,
+            ik_raw_f16: *const c_void,
+            k_norm_w_f32: *const f32,
+            comp_val_w_f32: *const f32,
+            comp_gate_w_f32: *const f32,
+            positions_dev: *const i32,
+            mrope_pos_dev: *const i32,
+            sec0: i32,
+            sec1: i32,
+            sec2: i32,
+            iq_rot_f32: *mut f32,
+            lid_cache_f16: *mut c_void,
+            n_tokens: i32,
+            n_idx_head: i32,
+            n_idx_dim: i32,
+            qk_rope_dim: i32,
+            rms_eps: f32,
+            rope_theta: f32,
+            cache_cap: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_hy41_indexer_build_pools_mrope(
+            lid_cache_f16: *const c_void,
+            comp_ape_f32: *const f32,
+            comp_norm_w_f32: *const f32,
+            pool_mrope_pos_dev: *const i32,
+            sec0: i32,
+            sec1: i32,
+            sec2: i32,
+            pool_k_cache_f16: *mut c_void,
+            pool_start: i32,
+            pool_end: i32,
+            kpool: i32,
+            n_idx_dim: i32,
+            qk_rope_dim: i32,
+            rms_eps: f32,
+            rope_theta: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        // ------------------------------------------------------------------
+        // Hy4.1-flash SigLIP2 vision encoder kernels
+        // ------------------------------------------------------------------
+        pub fn baku2_vision_gemm_f16(
+            a_f16: *const c_void,
+            b_f16: *const c_void,
+            bias_f32: *const f32,
+            c_f16: *mut c_void,
+            m: i32,
+            n: i32,
+            k: i32,
+            add_residual: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_vision_add_f16(
+            dst_f16: *mut c_void,
+            src_f16: *const c_void,
+            n_elems: i64,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_vision_layernorm_f16(
+            x_f16: *const c_void,
+            w_f32: *const f32,
+            b_f32: *const f32,
+            out_f16: *mut c_void,
+            n_rows: i32,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_vision_rmsnorm_f16(
+            x_f16: *const c_void,
+            w_f32: *const f32,
+            out_f16: *mut c_void,
+            n_rows: i32,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_vision_gelu_f16(
+            x_f16: *mut c_void,
+            n_elems: i64,
+            exact_erf: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_vision_attn_f16(
+            q_f16: *const c_void,
+            k_f16: *const c_void,
+            v_f16: *const c_void,
+            out_f16: *mut c_void,
+            n_tokens: i32,
+            n_head: i32,
+            head_dim: i32,
+            scale: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_vision_spatial_merge_2x2_f16(
+            in_f16: *const c_void,
+            out_f16: *mut c_void,
+            ph: i32,
+            pw: i32,
+            dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_vision_append_newline_f16(
+            in_f16: *const c_void,
+            newline_f32: *const f32,
+            out_f16: *mut c_void,
+            oh: i32,
+            ow: i32,
+            out_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
     }
 
     #[cfg(not(has_cuda))]
@@ -1728,6 +1891,187 @@ mod raw {
             n_embd: i32,
             rank: i32,
             conf_with_lc: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_hy41_mla_q_absorb_mrope(
+            q_raw_f16: *const c_void,
+            wk_b: *const c_void,
+            wk_b_dtype: i32,
+            mrope_pos_dev: *const i32,
+            sec0: i32,
+            sec1: i32,
+            sec2: i32,
+            q_full_f16: *mut c_void,
+            n_tokens: i32,
+            n_head: i32,
+            qk_nope_dim: i32,
+            qk_rope_dim: i32,
+            kv_lora_rank: i32,
+            rope_theta: f32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_hy41_mla_kv_norm_mrope_write(
+            kv_cmpr_pe_f16: *const c_void,
+            kv_norm_w_f32: *const f32,
+            positions_dev: *const i32,
+            mrope_pos_dev: *const i32,
+            sec0: i32,
+            sec1: i32,
+            sec2: i32,
+            kv_cache_f16: *mut c_void,
+            n_tokens: i32,
+            kv_lora_rank: i32,
+            qk_rope_dim: i32,
+            rms_eps: f32,
+            rope_theta: f32,
+            is_swa: i32,
+            cache_cap: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_hy41_indexer_prep_mrope(
+            iq_raw_f16: *const c_void,
+            ik_raw_f16: *const c_void,
+            k_norm_w_f32: *const f32,
+            comp_val_w_f32: *const f32,
+            comp_gate_w_f32: *const f32,
+            positions_dev: *const i32,
+            mrope_pos_dev: *const i32,
+            sec0: i32,
+            sec1: i32,
+            sec2: i32,
+            iq_rot_f32: *mut f32,
+            lid_cache_f16: *mut c_void,
+            n_tokens: i32,
+            n_idx_head: i32,
+            n_idx_dim: i32,
+            qk_rope_dim: i32,
+            rms_eps: f32,
+            rope_theta: f32,
+            cache_cap: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_hy41_indexer_build_pools_mrope(
+            lid_cache_f16: *const c_void,
+            comp_ape_f32: *const f32,
+            comp_norm_w_f32: *const f32,
+            pool_mrope_pos_dev: *const i32,
+            sec0: i32,
+            sec1: i32,
+            sec2: i32,
+            pool_k_cache_f16: *mut c_void,
+            pool_start: i32,
+            pool_end: i32,
+            kpool: i32,
+            n_idx_dim: i32,
+            qk_rope_dim: i32,
+            rms_eps: f32,
+            rope_theta: f32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_vision_gemm_f16(
+            a_f16: *const c_void,
+            b_f16: *const c_void,
+            bias_f32: *const f32,
+            c_f16: *mut c_void,
+            m: i32,
+            n: i32,
+            k: i32,
+            add_residual: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_vision_add_f16(
+            dst_f16: *mut c_void,
+            src_f16: *const c_void,
+            n_elems: i64,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_vision_layernorm_f16(
+            x_f16: *const c_void,
+            w_f32: *const f32,
+            b_f32: *const f32,
+            out_f16: *mut c_void,
+            n_rows: i32,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_vision_rmsnorm_f16(
+            x_f16: *const c_void,
+            w_f32: *const f32,
+            out_f16: *mut c_void,
+            n_rows: i32,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_vision_gelu_f16(
+            x_f16: *mut c_void,
+            n_elems: i64,
+            exact_erf: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_vision_attn_f16(
+            q_f16: *const c_void,
+            k_f16: *const c_void,
+            v_f16: *const c_void,
+            out_f16: *mut c_void,
+            n_tokens: i32,
+            n_head: i32,
+            head_dim: i32,
+            scale: f32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_vision_spatial_merge_2x2_f16(
+            in_f16: *const c_void,
+            out_f16: *mut c_void,
+            ph: i32,
+            pw: i32,
+            dim: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_vision_append_newline_f16(
+            in_f16: *const c_void,
+            newline_f32: *const f32,
+            out_f16: *mut c_void,
+            oh: i32,
+            ow: i32,
+            out_dim: i32,
             stream: *mut c_void,
         ) -> i32 {
             NO_CUDA
@@ -3937,6 +4281,406 @@ pub fn hy41_indexer_build_pools(
             rope_i,
             rms_eps,
             rope_theta,
+            stream.raw(),
+        )
+    })
+}
+
+/// Absorb `wk_b` into `q_nope` + interleaved M-RoPE on `q_pe`.
+///
+/// `mrope_pos_dev` is `[n_tokens, 3]` int32 `(pt, py, px)`; `sections` is
+/// `[sec0, sec1, sec2]` from `Hy41Config::rope_sections[..3]`.
+#[allow(clippy::too_many_arguments)]
+pub fn hy41_mla_q_absorb_mrope(
+    q_raw_f16: &DeviceBuf,
+    wk_b: &DeviceBuf,
+    wk_b_dtype: GgmlType,
+    mrope_pos_dev: &DeviceBuf,
+    sections: [i32; 3],
+    q_full_f16: &mut DeviceBuf,
+    n_tokens: usize,
+    n_head: usize,
+    qk_nope_dim: usize,
+    qk_rope_dim: usize,
+    kv_lora_rank: usize,
+    rope_theta: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_tokens_i = as_i32(n_tokens, "n_tokens")?;
+    let n_head_i = as_i32(n_head, "n_head")?;
+    let nope_i = as_i32(qk_nope_dim, "qk_nope_dim")?;
+    let rope_i = as_i32(qk_rope_dim, "qk_rope_dim")?;
+    let kv_i = as_i32(kv_lora_rank, "kv_lora_rank")?;
+    check(unsafe {
+        raw::baku2_hy41_mla_q_absorb_mrope(
+            q_raw_f16.as_ptr(),
+            wk_b.as_ptr(),
+            wk_b_dtype as i32,
+            mrope_pos_dev.as_ptr() as *const i32,
+            sections[0],
+            sections[1],
+            sections[2],
+            q_full_f16.as_mut_ptr(),
+            n_tokens_i,
+            n_head_i,
+            nope_i,
+            rope_i,
+            kv_i,
+            rope_theta,
+            stream.raw(),
+        )
+    })
+}
+
+/// RMSNorm `kv_cmpr` + interleaved M-RoPE on `k_pe` + write into KV cache.
+///
+/// Cache slot indexing uses `kv_positions_dev`; rotary angles use
+/// `mrope_pos_dev` (`[n_tokens, 3]`).
+#[allow(clippy::too_many_arguments)]
+pub fn hy41_mla_kv_norm_mrope_write(
+    kv_cmpr_pe_f16: &DeviceBuf,
+    kv_norm_w_f32: &DeviceBuf,
+    kv_positions_dev: &DeviceBuf,
+    mrope_pos_dev: &DeviceBuf,
+    sections: [i32; 3],
+    kv_cache_f16: &mut DeviceBuf,
+    n_tokens: usize,
+    kv_lora_rank: usize,
+    qk_rope_dim: usize,
+    rms_eps: f32,
+    rope_theta: f32,
+    is_swa: bool,
+    cache_cap: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_tokens_i = as_i32(n_tokens, "n_tokens")?;
+    let kv_i = as_i32(kv_lora_rank, "kv_lora_rank")?;
+    let rope_i = as_i32(qk_rope_dim, "qk_rope_dim")?;
+    let cap_i = as_i32(cache_cap, "cache_cap")?;
+    check(unsafe {
+        raw::baku2_hy41_mla_kv_norm_mrope_write(
+            kv_cmpr_pe_f16.as_ptr(),
+            kv_norm_w_f32.as_ptr() as *const f32,
+            kv_positions_dev.as_ptr() as *const i32,
+            mrope_pos_dev.as_ptr() as *const i32,
+            sections[0],
+            sections[1],
+            sections[2],
+            kv_cache_f16.as_mut_ptr(),
+            n_tokens_i,
+            kv_i,
+            rope_i,
+            rms_eps,
+            rope_theta,
+            if is_swa { 1 } else { 0 },
+            cap_i,
+            stream.raw(),
+        )
+    })
+}
+
+/// IndexPool step 1 with interleaved M-RoPE: indexer prep + lid cache write.
+#[allow(clippy::too_many_arguments)]
+pub fn hy41_indexer_prep_mrope(
+    iq_raw_f16: &DeviceBuf,
+    ik_raw_f16: &DeviceBuf,
+    k_norm_w_f32: &DeviceBuf,
+    comp_val_w_f32: &DeviceBuf,
+    comp_gate_w_f32: &DeviceBuf,
+    kv_positions_dev: &DeviceBuf,
+    mrope_pos_dev: &DeviceBuf,
+    sections: [i32; 3],
+    iq_rot_f32: &mut DeviceBuf,
+    lid_cache_f16: &mut DeviceBuf,
+    n_tokens: usize,
+    n_idx_head: usize,
+    n_idx_dim: usize,
+    qk_rope_dim: usize,
+    rms_eps: f32,
+    rope_theta: f32,
+    cache_cap: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_tokens_i = as_i32(n_tokens, "n_tokens")?;
+    let n_head_i = as_i32(n_idx_head, "n_idx_head")?;
+    let dim_i = as_i32(n_idx_dim, "n_idx_dim")?;
+    let rope_i = as_i32(qk_rope_dim, "qk_rope_dim")?;
+    let cap_i = as_i32(cache_cap, "cache_cap")?;
+    check(unsafe {
+        raw::baku2_hy41_indexer_prep_mrope(
+            iq_raw_f16.as_ptr(),
+            ik_raw_f16.as_ptr(),
+            k_norm_w_f32.as_ptr() as *const f32,
+            comp_val_w_f32.as_ptr() as *const f32,
+            comp_gate_w_f32.as_ptr() as *const f32,
+            kv_positions_dev.as_ptr() as *const i32,
+            mrope_pos_dev.as_ptr() as *const i32,
+            sections[0],
+            sections[1],
+            sections[2],
+            iq_rot_f32.as_mut_ptr() as *mut f32,
+            lid_cache_f16.as_mut_ptr(),
+            n_tokens_i,
+            n_head_i,
+            dim_i,
+            rope_i,
+            rms_eps,
+            rope_theta,
+            cap_i,
+            stream.raw(),
+        )
+    })
+}
+
+/// IndexPool step 2 with interleaved M-RoPE: build pooled keys for pools
+/// `[pool_start, pool_end)`.
+///
+/// `pool_mrope_pos_dev` is indexed by global pool index `g` (`[g*3 + {0,1,2}]`).
+#[allow(clippy::too_many_arguments)]
+pub fn hy41_indexer_build_pools_mrope(
+    lid_cache_f16: &DeviceBuf,
+    comp_ape_f32: &DeviceBuf,
+    comp_norm_w_f32: &DeviceBuf,
+    pool_mrope_pos_dev: &DeviceBuf,
+    sections: [i32; 3],
+    pool_k_cache_f16: &mut DeviceBuf,
+    pool_start: usize,
+    pool_end: usize,
+    kpool: usize,
+    n_idx_dim: usize,
+    qk_rope_dim: usize,
+    rms_eps: f32,
+    rope_theta: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let start_i = as_i32(pool_start, "pool_start")?;
+    let end_i = as_i32(pool_end, "pool_end")?;
+    let kpool_i = as_i32(kpool, "kpool")?;
+    let dim_i = as_i32(n_idx_dim, "n_idx_dim")?;
+    let rope_i = as_i32(qk_rope_dim, "qk_rope_dim")?;
+    check(unsafe {
+        raw::baku2_hy41_indexer_build_pools_mrope(
+            lid_cache_f16.as_ptr(),
+            comp_ape_f32.as_ptr() as *const f32,
+            comp_norm_w_f32.as_ptr() as *const f32,
+            pool_mrope_pos_dev.as_ptr() as *const i32,
+            sections[0],
+            sections[1],
+            sections[2],
+            pool_k_cache_f16.as_mut_ptr(),
+            start_i,
+            end_i,
+            kpool_i,
+            dim_i,
+            rope_i,
+            rms_eps,
+            rope_theta,
+            stream.raw(),
+        )
+    })
+}
+
+/// Row-major FP16 GEMM: `C[m, n] = (add_residual ? C : 0) + A[m, k] @ B[n, k]^T + bias`.
+#[allow(clippy::too_many_arguments)]
+pub fn vision_gemm_f16(
+    a_f16: &DeviceBuf,
+    b_f16: &DeviceBuf,
+    bias_f32: Option<&DeviceBuf>,
+    c_f16: &mut DeviceBuf,
+    m: usize,
+    n: usize,
+    k: usize,
+    add_residual: bool,
+    stream: &CudaStream,
+) -> Result<()> {
+    let m_i = as_i32(m, "m")?;
+    let n_i = as_i32(n, "n")?;
+    let k_i = as_i32(k, "k")?;
+    let bias_ptr = bias_f32
+        .map(|b| b.as_ptr() as *const f32)
+        .unwrap_or(null());
+    check(unsafe {
+        raw::baku2_vision_gemm_f16(
+            a_f16.as_ptr(),
+            b_f16.as_ptr(),
+            bias_ptr,
+            c_f16.as_mut_ptr(),
+            m_i,
+            n_i,
+            k_i,
+            if add_residual { 1 } else { 0 },
+            stream.raw(),
+        )
+    })
+}
+
+/// In-place FP16 elementwise add: `dst += src`.
+pub fn vision_add_f16(
+    dst_f16: &mut DeviceBuf,
+    src_f16: &DeviceBuf,
+    n_elems: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n = as_i64(n_elems, "n_elems")?;
+    check(unsafe {
+        raw::baku2_vision_add_f16(
+            dst_f16.as_mut_ptr(),
+            src_f16.as_ptr(),
+            n,
+            stream.raw(),
+        )
+    })
+}
+
+/// Row-wise FP16 LayerNorm with FP32 weight/bias.
+#[allow(clippy::too_many_arguments)]
+pub fn vision_layernorm_f16(
+    x_f16: &DeviceBuf,
+    w_f32: &DeviceBuf,
+    b_f32: &DeviceBuf,
+    out_f16: &mut DeviceBuf,
+    n_rows: usize,
+    dim: usize,
+    eps: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let rows_i = as_i32(n_rows, "n_rows")?;
+    let dim_i = as_i32(dim, "dim")?;
+    check(unsafe {
+        raw::baku2_vision_layernorm_f16(
+            x_f16.as_ptr(),
+            w_f32.as_ptr() as *const f32,
+            b_f32.as_ptr() as *const f32,
+            out_f16.as_mut_ptr(),
+            rows_i,
+            dim_i,
+            eps,
+            stream.raw(),
+        )
+    })
+}
+
+/// Row-wise FP16 RMSNorm with FP32 weight.
+#[allow(clippy::too_many_arguments)]
+pub fn vision_rmsnorm_f16(
+    x_f16: &DeviceBuf,
+    w_f32: &DeviceBuf,
+    out_f16: &mut DeviceBuf,
+    n_rows: usize,
+    dim: usize,
+    eps: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let rows_i = as_i32(n_rows, "n_rows")?;
+    let dim_i = as_i32(dim, "dim")?;
+    check(unsafe {
+        raw::baku2_vision_rmsnorm_f16(
+            x_f16.as_ptr(),
+            w_f32.as_ptr() as *const f32,
+            out_f16.as_mut_ptr(),
+            rows_i,
+            dim_i,
+            eps,
+            stream.raw(),
+        )
+    })
+}
+
+/// In-place FP16 GELU (`exact_erf = false` -> tanh approximation).
+pub fn vision_gelu_f16(
+    x_f16: &mut DeviceBuf,
+    n_elems: usize,
+    exact_erf: bool,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n = as_i64(n_elems, "n_elems")?;
+    check(unsafe {
+        raw::baku2_vision_gelu_f16(
+            x_f16.as_mut_ptr(),
+            n,
+            if exact_erf { 1 } else { 0 },
+            stream.raw(),
+        )
+    })
+}
+
+/// Bidirectional multi-head attention over `[n_tokens, n_head * head_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn vision_attn_f16(
+    q_f16: &DeviceBuf,
+    k_f16: &DeviceBuf,
+    v_f16: &DeviceBuf,
+    out_f16: &mut DeviceBuf,
+    n_tokens: usize,
+    n_head: usize,
+    head_dim: usize,
+    scale: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_tokens_i = as_i32(n_tokens, "n_tokens")?;
+    let n_head_i = as_i32(n_head, "n_head")?;
+    let head_dim_i = as_i32(head_dim, "head_dim")?;
+    check(unsafe {
+        raw::baku2_vision_attn_f16(
+            q_f16.as_ptr(),
+            k_f16.as_ptr(),
+            v_f16.as_ptr(),
+            out_f16.as_mut_ptr(),
+            n_tokens_i,
+            n_head_i,
+            head_dim_i,
+            scale,
+            stream.raw(),
+        )
+    })
+}
+
+/// 2x2 spatial merge: `[ph*pw, dim]` -> `[oh*ow, dim*4]`.
+pub fn vision_spatial_merge_2x2_f16(
+    in_f16: &DeviceBuf,
+    out_f16: &mut DeviceBuf,
+    ph: usize,
+    pw: usize,
+    dim: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ph_i = as_i32(ph, "ph")?;
+    let pw_i = as_i32(pw, "pw")?;
+    let dim_i = as_i32(dim, "dim")?;
+    check(unsafe {
+        raw::baku2_vision_spatial_merge_2x2_f16(
+            in_f16.as_ptr(),
+            out_f16.as_mut_ptr(),
+            ph_i,
+            pw_i,
+            dim_i,
+            stream.raw(),
+        )
+    })
+}
+
+/// Append a per-row `newline` token: `[oh, ow, out_dim]` -> `[oh, ow + 1, out_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn vision_append_newline_f16(
+    in_f16: &DeviceBuf,
+    newline_f32: &DeviceBuf,
+    out_f16: &mut DeviceBuf,
+    oh: usize,
+    ow: usize,
+    out_dim: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let oh_i = as_i32(oh, "oh")?;
+    let ow_i = as_i32(ow, "ow")?;
+    let out_dim_i = as_i32(out_dim, "out_dim")?;
+    check(unsafe {
+        raw::baku2_vision_append_newline_f16(
+            in_f16.as_ptr(),
+            newline_f32.as_ptr() as *const f32,
+            out_f16.as_mut_ptr(),
+            oh_i,
+            ow_i,
+            out_dim_i,
             stream.raw(),
         )
     })

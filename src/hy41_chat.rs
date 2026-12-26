@@ -14,11 +14,144 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use anyhow::{ensure, Result};
 use serde_json::{Map, Number, Value};
 
 use crate::chat_template::{
     ChatMessageInput, ParsedDelta, ParsedToolCall, ToolCallInput, ToolDefinition,
 };
+use crate::hy41_model::{MultimodalPrompt, ENGRAM_DEAD_TOKEN};
+use crate::tokenizer::BpeTokenizer;
+use crate::vision::{EncodedImage, Hy41VisionEncoder};
+
+/// `<｜hy_image▁start:opensource｜>` token id.
+pub const HY41_IMAGE_START_ID: u32 = 120118;
+/// `<｜hy_image▁end:opensource｜>` token id.
+pub const HY41_IMAGE_END_ID: u32 = 120119;
+/// Private-use marker prefix inserted into rendered prompts for each image.
+pub const HY41_IMAGE_PLACEHOLDER_PREFIX: &str = "\u{E000}BAKU2_IMG_";
+/// Private-use marker suffix closing an image placeholder.
+pub const HY41_IMAGE_PLACEHOLDER_SUFFIX: &str = "\u{E001}";
+
+/// Build the inline image placeholder string for image index `idx`.
+pub fn hy41_image_placeholder(idx: usize) -> String {
+    format!("{HY41_IMAGE_PLACEHOLDER_PREFIX}{idx}{HY41_IMAGE_PLACEHOLDER_SUFFIX}")
+}
+
+/// Build a [`MultimodalPrompt`] from a rendered Hy4.1 chat prompt containing
+/// inline [`hy41_image_placeholder`] markers and the raw image bytes.
+///
+/// Text segments are tokenized and assigned scalar M-RoPE positions
+/// `[rope_pos, rope_pos, rope_pos]`. Each image placeholder is replaced by
+/// `HY41_IMAGE_START_ID`, the encoded image token grid (tokens carry
+/// [`ENGRAM_DEAD_TOKEN`] and 2D `(t, y, x)` M-RoPE positions), and
+/// `HY41_IMAGE_END_ID`.
+pub fn build_hy41_multimodal_prompt(
+    tokenizer: &BpeTokenizer,
+    vision: &mut Hy41VisionEncoder,
+    rendered_prompt: &str,
+    raw_images: &[Vec<u8>],
+) -> Result<MultimodalPrompt> {
+    build_hy41_multimodal_prompt_with(tokenizer, rendered_prompt, raw_images.len(), |idx| {
+        vision.encode_image_bytes(&raw_images[idx])
+    })
+}
+
+/// Core multimodal prompt builder parameterized by an image encoder closure
+/// (kept separate from [`Hy41VisionEncoder`] so it can be unit-tested on hosts
+/// without CUDA).
+fn build_hy41_multimodal_prompt_with<F>(
+    tokenizer: &BpeTokenizer,
+    rendered_prompt: &str,
+    n_images: usize,
+    mut encode_image: F,
+) -> Result<MultimodalPrompt>
+where
+    F: FnMut(usize) -> Result<EncodedImage>,
+{
+    let mut tokens: Vec<u32> = Vec::new();
+    let mut mrope_pos: Vec<[i32; 3]> = Vec::new();
+    let mut image_spans: Vec<(usize, usize, Vec<u16>)> = Vec::new();
+    let mut rope_pos: i32 = 0;
+    let mut rest = rendered_prompt;
+
+    loop {
+        let Some(start) = rest.find(HY41_IMAGE_PLACEHOLDER_PREFIX) else {
+            break;
+        };
+        let prefix_end = start + HY41_IMAGE_PLACEHOLDER_PREFIX.len();
+        let after_prefix = &rest[prefix_end..];
+        let Some(suffix_rel) = after_prefix.find(HY41_IMAGE_PLACEHOLDER_SUFFIX) else {
+            break;
+        };
+        let digits = &after_prefix[..suffix_rel];
+        let Ok(idx) = digits.parse::<usize>() else {
+            break;
+        };
+
+        let text_seg = &rest[..start];
+        if !text_seg.is_empty() {
+            for t in tokenizer.encode(text_seg, false) {
+                tokens.push(t);
+                mrope_pos.push([rope_pos, rope_pos, rope_pos]);
+                rope_pos += 1;
+            }
+        }
+
+        ensure!(
+            idx < n_images,
+            "image placeholder index {idx} out of range for {n_images} provided image(s)"
+        );
+        tokens.push(HY41_IMAGE_START_ID);
+        mrope_pos.push([rope_pos, rope_pos, rope_pos]);
+        rope_pos += 1;
+
+        let enc = encode_image(idx)?;
+        let grid_nx = enc.grid_nx;
+        let grid_ny = enc.grid_ny;
+        ensure!(
+            grid_nx > 0 && grid_ny > 0,
+            "vision encoder returned empty token grid {grid_nx}x{grid_ny}"
+        );
+        ensure!(
+            enc.n_tokens == grid_nx * grid_ny,
+            "vision encoder n_tokens {} != grid_nx {grid_nx} * grid_ny {grid_ny}",
+            enc.n_tokens
+        );
+        let start_idx = tokens.len();
+        let n_tokens = enc.n_tokens;
+        image_spans.push((start_idx, n_tokens, enc.embd_f16));
+        for i in 0..n_tokens {
+            tokens.push(ENGRAM_DEAD_TOKEN);
+            let y = (i / grid_nx) as i32;
+            let x = (i % grid_nx) as i32;
+            mrope_pos.push([rope_pos, rope_pos + y, rope_pos + x]);
+        }
+        rope_pos += grid_nx.max(grid_ny) as i32;
+
+        tokens.push(HY41_IMAGE_END_ID);
+        mrope_pos.push([rope_pos, rope_pos, rope_pos]);
+        rope_pos += 1;
+
+        let consumed = prefix_end + suffix_rel + HY41_IMAGE_PLACEHOLDER_SUFFIX.len();
+        rest = &rest[consumed..];
+    }
+
+    if !rest.is_empty() {
+        for t in tokenizer.encode(rest, false) {
+            tokens.push(t);
+            mrope_pos.push([rope_pos, rope_pos, rope_pos]);
+            rope_pos += 1;
+        }
+    }
+
+    Ok(MultimodalPrompt {
+        tokens,
+        mrope_pos,
+        next_rope_pos: rope_pos,
+        image_spans,
+    })
+}
 
 const HY_START: &str = "<｜hy_start:opensource｜>";
 const HY_MIDDLE: &str = "<｜hy_middle:opensource｜>";
@@ -1387,5 +1520,142 @@ mod tests {
         let d = parser.push_token(1, "still reasoning", b"still reasoning", false);
         assert_eq!(d.reasoning, "still reasoning");
         assert_eq!(d.content, "");
+    }
+
+    fn multimodal_test_tokenizer() -> BpeTokenizer {
+        // All 256 GPT-2 byte tokens in byte order (token id == raw byte value),
+        // matching the byte encoder used by `BpeTokenizer`.
+        let mut printable: Vec<u8> = Vec::with_capacity(256);
+        printable.extend(b'!'..=b'~');
+        printable.extend(0xA1..=0xAC);
+        printable.extend(0xAE..=0xFF);
+        let mut tokens = Vec::with_capacity(258);
+        let mut next_char = 256u32;
+        for b in 0..=255u8 {
+            let ch = if printable.contains(&b) {
+                char::from_u32(b as u32).unwrap()
+            } else {
+                let c = char::from_u32(next_char).unwrap();
+                next_char += 1;
+                c
+            };
+            tokens.push(ch.to_string());
+        }
+        let bos = tokens.len() as u32;
+        tokens.push("<|begin_of_text|>".to_string());
+        let eos = tokens.len() as u32;
+        tokens.push("<|end_of_text|>".to_string());
+        BpeTokenizer::from_vocab_for_test(tokens, Vec::new(), bos, eos)
+    }
+
+    fn synthetic_encoded_image(
+        grid_nx: usize,
+        grid_ny: usize,
+        out_dim: usize,
+        fill: u16,
+    ) -> EncodedImage {
+        let n_tokens = grid_nx * grid_ny;
+        EncodedImage {
+            nx: grid_nx * 32,
+            ny: grid_ny * 32,
+            grid_nx,
+            grid_ny,
+            n_tokens,
+            out_dim,
+            embd_f16: vec![fill; n_tokens * out_dim],
+        }
+    }
+
+    #[test]
+    fn multimodal_prompt_layout_and_mrope_math() {
+        let tok = multimodal_test_tokenizer();
+        let rendered = format!(
+            "A{}B{}C",
+            hy41_image_placeholder(0),
+            hy41_image_placeholder(1)
+        );
+        let mut calls = Vec::new();
+        let mm = build_hy41_multimodal_prompt_with(&tok, &rendered, 2, |idx| {
+            calls.push(idx);
+            Ok(match idx {
+                0 => synthetic_encoded_image(3, 2, 4, 0x3C00),
+                1 => synthetic_encoded_image(2, 2, 4, 0x4000),
+                other => panic!("unexpected image index {other}"),
+            })
+        })
+        .expect("build multimodal prompt");
+        assert_eq!(calls, vec![0, 1]);
+
+        // Exact token layout: A, <img_start>, 6 dead image tokens, <img_end>,
+        // B, <img_start>, 4 dead image tokens, <img_end>, C.
+        let mut expected_tokens = vec![b'A' as u32, HY41_IMAGE_START_ID];
+        expected_tokens.extend(std::iter::repeat(ENGRAM_DEAD_TOKEN).take(6));
+        expected_tokens.push(HY41_IMAGE_END_ID);
+        expected_tokens.push(b'B' as u32);
+        expected_tokens.push(HY41_IMAGE_START_ID);
+        expected_tokens.extend(std::iter::repeat(ENGRAM_DEAD_TOKEN).take(4));
+        expected_tokens.push(HY41_IMAGE_END_ID);
+        expected_tokens.push(b'C' as u32);
+        assert_eq!(mm.tokens, expected_tokens);
+        assert_eq!(mm.mrope_pos.len(), mm.tokens.len());
+
+        // Exact M-RoPE (t, y, x) layout and next_rope_pos = rope_pos0 + max(grid_nx, grid_ny).
+        let mut expected_pos = vec![[0, 0, 0], [1, 1, 1]];
+        for i in 0..6i32 {
+            expected_pos.push([2, 2 + i / 3, 2 + i % 3]);
+        }
+        expected_pos.push([5, 5, 5]); // end of image 0
+        expected_pos.push([6, 6, 6]); // B
+        expected_pos.push([7, 7, 7]); // start of image 1
+        for i in 0..4i32 {
+            expected_pos.push([8, 8 + i / 2, 8 + i % 2]);
+        }
+        expected_pos.push([10, 10, 10]); // end of image 1
+        expected_pos.push([11, 11, 11]); // C
+        assert_eq!(mm.mrope_pos, expected_pos);
+        assert_eq!(mm.next_rope_pos, 12);
+
+        // Image spans point at the dead-token ranges and carry exact embd rows.
+        assert_eq!(mm.image_spans.len(), 2);
+        assert_eq!(mm.image_spans[0].0, 2);
+        assert_eq!(mm.image_spans[0].1, 6);
+        assert_eq!(mm.image_spans[0].2.len(), 6 * 4);
+        assert!(mm.image_spans[0].2.iter().all(|&b| b == 0x3C00));
+        assert_eq!(mm.image_spans[1].0, 11);
+        assert_eq!(mm.image_spans[1].1, 4);
+        assert_eq!(mm.image_spans[1].2.len(), 4 * 4);
+        assert!(mm.image_spans[1].2.iter().all(|&b| b == 0x4000));
+        for &(start, len, _) in &mm.image_spans {
+            for t in &mm.tokens[start..start + len] {
+                assert_eq!(*t, ENGRAM_DEAD_TOKEN);
+            }
+        }
+    }
+
+    #[test]
+    fn multimodal_prompt_rejects_out_of_range_image_index() {
+        let tok = multimodal_test_tokenizer();
+        let rendered = format!("X{}", hy41_image_placeholder(1));
+        let err = build_hy41_multimodal_prompt_with(&tok, &rendered, 1, |_| {
+            Ok(synthetic_encoded_image(2, 2, 4, 0x3C00))
+        })
+        .expect_err("index 1 with only 1 image must fail");
+        assert!(
+            format!("{err:#}").contains("out of range"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn multimodal_prompt_without_placeholders_is_pure_text() {
+        let tok = multimodal_test_tokenizer();
+        let mm = build_hy41_multimodal_prompt_with(&tok, "hi", 0, |_| {
+            panic!("no image should be encoded")
+        })
+        .expect("pure text");
+        assert_eq!(mm.tokens, vec![b'h' as u32, b'i' as u32]);
+        assert_eq!(mm.mrope_pos, vec![[0, 0, 0], [1, 1, 1]]);
+        assert_eq!(mm.next_rope_pos, 2);
+        assert!(mm.image_spans.is_empty());
     }
 }

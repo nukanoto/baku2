@@ -18,7 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -36,12 +36,19 @@ use baku2::chat_template::{
     PromptOptions, ToolCallInput, ToolDefinition,
 };
 use baku2::gguf::{GgufFile, GgufSet};
-use baku2::hy41_chat::{render_hy41_prompt, Hy41Parser, Hy41PromptOptions};
-use baku2::hy41_model::{HotExpertProfile, Hy41LoadOptions, Hy41Model};
+use baku2::hy41_chat::{
+    build_hy41_multimodal_prompt, hy41_image_placeholder, render_hy41_prompt, Hy41Parser,
+    Hy41PromptOptions,
+};
+use baku2::hy41_model::{HotExpertProfile, Hy41LoadOptions, Hy41Model, MultimodalPrompt};
 use baku2::model::{MuseGlimmerModel, SpecStepResult, MAX_UBATCH};
 use baku2::sampler::Sampler;
 use baku2::tokenizer::BpeTokenizer;
 use baku2::types::{KvDtype, SamplingParams};
+use baku2::vision::{
+    decode_image_url_to_bytes, Hy41VisionEncoder, DEFAULT_IMAGE_MAX_TOKENS,
+    VISION_VRAM_RESERVE_BYTES,
+};
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -225,6 +232,16 @@ struct Args {
     /// quantizing to Q8_0 on load (higher quality, ~347 MiB more VRAM).
     #[arg(long)]
     lm_head_bf16: bool,
+
+    /// Hy4.1-flash: path to the SigLIP2 vision projector (`mmproj`) GGUF.
+    /// Enables image inputs on `/v1/chat/completions` and `/v1/responses`.
+    #[arg(long)]
+    mmproj: Option<PathBuf>,
+
+    /// Hy4.1-flash: maximum merged image tokens per image
+    /// (default: 2116).
+    #[arg(long)]
+    image_max_tokens: Option<usize>,
 }
 
 struct AppState {
@@ -335,21 +352,184 @@ enum MessageContent {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ImageUrlField {
+    Url(String),
+    Object { url: String },
+}
+
+#[derive(Debug, Deserialize)]
+struct ImageSource {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    media_type: Option<String>,
+    #[serde(default)]
+    data: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ContentPart {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    image_url: Option<ImageUrlField>,
+    #[serde(default)]
+    source: Option<ImageSource>,
+}
+
+fn decode_base64_image_data(data: &str, media_type: &str) -> Result<Vec<u8>, String> {
+    let media_type = if media_type.is_empty() {
+        "image/png"
+    } else {
+        media_type
+    };
+    let url = format!("data:{media_type};base64,{data}");
+    decode_image_url_to_bytes(&url).map_err(|e| format!("{e:#}"))
+}
+
+fn decode_image_url_field(field: &ImageUrlField) -> Result<Vec<u8>, String> {
+    let url = match field {
+        ImageUrlField::Url(s) => s.as_str(),
+        ImageUrlField::Object { url } => url.as_str(),
+    };
+    decode_image_url_to_bytes(url).map_err(|e| format!("{e:#}"))
+}
+
+fn decode_image_source(src: &ImageSource) -> Result<Vec<u8>, String> {
+    if let Some(kind) = src.kind.as_deref() {
+        if !kind.eq_ignore_ascii_case("base64") {
+            return Err(format!(
+                "unsupported image source type '{kind}' (expected 'base64')"
+            ));
+        }
+    }
+    let data = src
+        .data
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "image source is missing base64 'data'".to_string())?;
+    decode_base64_image_data(data, src.media_type.as_deref().unwrap_or(""))
+}
+
+fn parse_image_url_value(v: &Value) -> Result<Vec<u8>, String> {
+    let url = match v {
+        Value::String(s) => s.as_str(),
+        Value::Object(o) => o
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "image_url object is missing 'url'".to_string())?,
+        _ => return Err("image_url must be a string or an object with 'url'".to_string()),
+    };
+    decode_image_url_to_bytes(url).map_err(|e| format!("{e:#}"))
+}
+
+fn parse_image_source_value(v: &Value) -> Result<Vec<u8>, String> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| "image source must be an object".to_string())?;
+    let kind = o.get("type").and_then(Value::as_str).unwrap_or("base64");
+    if !kind.eq_ignore_ascii_case("base64") {
+        return Err(format!(
+            "unsupported image source type '{kind}' (expected 'base64')"
+        ));
+    }
+    let data = o
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "image source is missing base64 'data'".to_string())?;
+    let media_type = o
+        .get("media_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    decode_base64_image_data(data, media_type)
+}
+
+/// Return `Some(Result<bytes>)` when a Responses-API content part is an image
+/// (`input_image` / `image` / `image_url`), supporting string/object
+/// `image_url`, Anthropic-style `source`, or flat `data`/`media_type`.
+fn image_from_responses_part(part: &Value) -> Option<Result<Vec<u8>, String>> {
+    let obj = part.as_object()?;
+    let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let is_image_type = matches!(ty, "input_image" | "image" | "image_url");
+    if !is_image_type && ty != "" {
+        return None;
+    }
+    if let Some(url_val) = obj.get("image_url") {
+        return Some(parse_image_url_value(url_val));
+    }
+    if is_image_type {
+        if let Some(src) = obj.get("source") {
+            return Some(parse_image_source_value(src));
+        }
+        if let Some(url_val) = obj.get("url") {
+            return Some(parse_image_url_value(url_val));
+        }
+        if let Some(data_val) = obj.get("data") {
+            let media = obj
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            return Some(decode_base64_image_data(
+                data_val.as_str().unwrap_or(""),
+                media,
+            ));
+        }
+        return Some(Err(format!(
+            "unsupported {ty} content part: missing image_url/source"
+        )));
+    }
+    None
+}
+
+fn content_parts_into_text_and_images(
+    parts: Vec<ContentPart>,
+) -> Result<(String, Vec<Vec<u8>>), String> {
+    let mut out = String::new();
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    let mut last_was_text = false;
+    for part in parts {
+        if let Some(url) = part.image_url.as_ref() {
+            let bytes = decode_image_url_field(url)?;
+            let idx = images.len();
+            images.push(bytes);
+            out.push_str(&hy41_image_placeholder(idx));
+            last_was_text = false;
+        } else if let Some(src) = part.source.as_ref() {
+            let bytes = decode_image_source(src)?;
+            let idx = images.len();
+            images.push(bytes);
+            out.push_str(&hy41_image_placeholder(idx));
+            last_was_text = false;
+        } else if let Some(text) = part.text {
+            if last_was_text && !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&text);
+            last_was_text = true;
+        } else {
+            let _ = part.kind;
+        }
+    }
+    Ok((out, images))
 }
 
 impl MessageContent {
-    fn into_text(self) -> String {
+    fn into_text_and_images(self) -> Result<(String, Vec<Vec<u8>>), String> {
         match self {
-            MessageContent::Text(s) => s,
-            MessageContent::Parts(parts) => parts
-                .into_iter()
-                .filter_map(|p| p.text)
-                .collect::<Vec<_>>()
-                .join("\n"),
+            MessageContent::Text(s) => Ok((s, Vec::new())),
+            MessageContent::Parts(parts) => content_parts_into_text_and_images(parts),
         }
+    }
+
+    #[cfg(test)]
+    fn into_text(self) -> String {
+        self.into_text_and_images()
+            .expect("text-only content")
+            .0
     }
 }
 
@@ -595,23 +775,49 @@ fn incoming_tool_call_to_input(tc: IncomingToolCall) -> Option<ToolCallInput> {
     Some(ToolCallInput { id, name, arguments })
 }
 
-fn chat_message_to_input(msg: ChatMessage) -> ChatMessageInput {
-    let content = msg.content.map(MessageContent::into_text);
+fn chat_message_to_input(
+    msg: ChatMessage,
+) -> Result<(ChatMessageInput, Vec<Vec<u8>>), String> {
+    let (content, images) = match msg.content {
+        Some(c) => {
+            let (text, images) = c.into_text_and_images()?;
+            (Some(text), images)
+        }
+        None => (None, Vec::new()),
+    };
     let tool_calls = msg
         .tool_calls
         .unwrap_or_default()
         .into_iter()
         .filter_map(incoming_tool_call_to_input)
         .collect();
-    ChatMessageInput {
-        role: msg.role,
-        content,
-        reasoning_content: msg.reasoning_content.or(msg.reasoning),
-        name: msg.name,
-        tool_call_id: msg.tool_call_id,
-        tool_calls,
-    }
+    Ok((
+        ChatMessageInput {
+            role: msg.role,
+            content,
+            reasoning_content: msg.reasoning_content.or(msg.reasoning),
+            name: msg.name,
+            tool_call_id: msg.tool_call_id,
+            tool_calls,
+        },
+        images,
+    ))
 }
+
+fn chat_messages_to_inputs(
+    messages: Vec<ChatMessage>,
+) -> Result<(Vec<ChatMessageInput>, Vec<Vec<u8>>), String> {
+    let mut inputs = Vec::with_capacity(messages.len());
+    let mut images = Vec::new();
+    for msg in messages {
+        let (input, imgs) = chat_message_to_input(msg)?;
+        inputs.push(input);
+        images.extend(imgs);
+    }
+    Ok((inputs, images))
+}
+
+const VISION_NOT_LOADED_ERROR: &str = "image inputs require the Hy4.1-flash vision projector: start baku2_server with --mmproj <PATH> (vision is not available on Muse Glimmer or without --mmproj)";
 
 fn bos_token_string(tokenizer: &BpeTokenizer) -> String {
     let bos = tokenizer.bos_id();
@@ -740,6 +946,53 @@ fn responses_content_text(v: Option<&Value>) -> String {
     }
 }
 
+/// Extract text + inline images from a Responses-API `content` value,
+/// inserting [`hy41_image_placeholder`] at each image's exact inline position.
+fn responses_content_text_and_images(
+    v: Option<&Value>,
+    images: &mut Vec<Vec<u8>>,
+) -> Result<String, String> {
+    match v {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Array(parts)) => {
+            let mut out = String::new();
+            let mut last_was_text = false;
+            for part in parts {
+                if let Some(img_res) = image_from_responses_part(part) {
+                    let bytes = img_res?;
+                    let idx = images.len();
+                    images.push(bytes);
+                    out.push_str(&hy41_image_placeholder(idx));
+                    last_was_text = false;
+                } else {
+                    let t = response_part_text(part);
+                    if !t.is_empty() {
+                        if last_was_text && !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(&t);
+                        last_was_text = true;
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(Value::Object(_)) => {
+            let value = v.unwrap();
+            if let Some(img_res) = image_from_responses_part(value) {
+                let bytes = img_res?;
+                let idx = images.len();
+                images.push(bytes);
+                Ok(hy41_image_placeholder(idx))
+            } else {
+                Ok(response_part_text(value))
+            }
+        }
+        Some(Value::Null) | None => Ok(String::new()),
+        Some(other) => Ok(other.to_string()),
+    }
+}
+
 fn responses_reasoning_text(obj: &serde_json::Map<String, Value>) -> String {
     for key in ["summary", "content"] {
         if let Some(arr) = obj.get(key).and_then(Value::as_array) {
@@ -826,7 +1079,11 @@ fn append_assistant_tool_call(msgs: &mut Vec<ChatMessageInput>, tc: ToolCallInpu
     });
 }
 
-fn push_responses_item(msgs: &mut Vec<ChatMessageInput>, item: &Value) {
+fn push_responses_item(
+    msgs: &mut Vec<ChatMessageInput>,
+    item: &Value,
+    images: &mut Vec<Vec<u8>>,
+) -> Result<(), String> {
     match item {
         Value::String(s) => {
             msgs.push(ChatMessageInput {
@@ -897,7 +1154,8 @@ fn push_responses_item(msgs: &mut Vec<ChatMessageInput>, item: &Value) {
                             .and_then(Value::as_str)
                             .unwrap_or("user")
                             .to_string();
-                        let content = responses_content_text(obj.get("content"));
+                        let content =
+                            responses_content_text_and_images(obj.get("content"), images)?;
                         if role == "assistant" {
                             append_assistant_content(msgs, content);
                         } else {
@@ -916,13 +1174,15 @@ fn push_responses_item(msgs: &mut Vec<ChatMessageInput>, item: &Value) {
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn parse_responses_messages(
     instructions: Option<&str>,
     input: Option<&Value>,
-) -> Vec<ChatMessageInput> {
+) -> Result<(Vec<ChatMessageInput>, Vec<Vec<u8>>), String> {
     let mut msgs = Vec::new();
+    let mut images = Vec::new();
     if let Some(instr) = instructions {
         msgs.push(ChatMessageInput {
             role: "system".to_string(),
@@ -946,13 +1206,13 @@ fn parse_responses_messages(
         }
         Some(Value::Array(items)) => {
             for item in items {
-                push_responses_item(&mut msgs, item);
+                push_responses_item(&mut msgs, item, &mut images)?;
             }
         }
-        Some(v @ Value::Object(_)) => push_responses_item(&mut msgs, v),
+        Some(v @ Value::Object(_)) => push_responses_item(&mut msgs, v, &mut images)?,
         _ => {}
     }
-    msgs
+    Ok((msgs, images))
 }
 
 fn parse_responses_text_schema(text: Option<&Value>) -> Option<Value> {
@@ -2619,10 +2879,11 @@ async fn chat_completions(
         add_generation_prompt: true,
         current_date: None,
     };
-    let chat_msgs: Vec<ChatMessageInput> = messages
-        .into_iter()
-        .map(chat_message_to_input)
-        .collect();
+    let (chat_msgs, raw_images) =
+        chat_messages_to_inputs(messages).map_err(ApiError::bad_request)?;
+    if !raw_images.is_empty() {
+        return Err(ApiError::bad_request(VISION_NOT_LOADED_ERROR));
+    }
     let bos = bos_token_string(&state.tokenizer);
     let prompt = render_muse_glimmer_prompt(&bos, &chat_msgs, &tool_defs, &prompt_opts);
     let prompt_tokens = state.tokenizer.encode(&prompt, false);
@@ -2804,9 +3065,14 @@ async fn responses_handler(
         text,
     } = req;
 
-    let chat_msgs = parse_responses_messages(instructions.as_deref(), input.as_ref());
+    let (chat_msgs, raw_images) =
+        parse_responses_messages(instructions.as_deref(), input.as_ref())
+            .map_err(ApiError::bad_request)?;
     if chat_msgs.is_empty() {
         return Err(ApiError::bad_request("input must not be empty"));
+    }
+    if !raw_images.is_empty() {
+        return Err(ApiError::bad_request(VISION_NOT_LOADED_ERROR));
     }
     let tool_defs = parse_tool_definitions(tools.as_ref(), tool_choice.as_ref());
     let response_format_schema = parse_responses_text_schema(text.as_ref());
@@ -2939,6 +3205,7 @@ async fn responses_handler(
 struct Hy41AppState {
     model: Arc<StdMutex<Hy41Model>>,
     tokenizer: Arc<BpeTokenizer>,
+    vision: Option<Arc<StdMutex<Hy41VisionEncoder>>>,
     max_ctx: usize,
     alias: String,
     default_max_tokens: usize,
@@ -2951,6 +3218,66 @@ struct Hy41AppState {
     has_dfly: bool,
     draft_n: usize,
     dfly_conf: f32,
+}
+
+async fn prepare_hy41_prompt_tokens(
+    state: &Arc<Hy41AppState>,
+    prompt: &str,
+    raw_images: Vec<Vec<u8>>,
+) -> Result<(Vec<u32>, Option<MultimodalPrompt>), ApiError> {
+    if raw_images.is_empty() {
+        let prompt_tokens = state.tokenizer.encode(prompt, false);
+        if prompt_tokens.is_empty() {
+            return Err(ApiError::bad_request("encoded prompt is empty"));
+        }
+        if prompt_tokens.len() >= state.max_ctx {
+            return Err(ApiError::bad_request(format!(
+                "prompt ({} tokens) exceeds maximum context length {}",
+                prompt_tokens.len(),
+                state.max_ctx
+            )));
+        }
+        return Ok((prompt_tokens, None));
+    }
+    let vision = state
+        .vision
+        .as_ref()
+        .ok_or_else(|| ApiError::bad_request(VISION_NOT_LOADED_ERROR))?
+        .clone();
+    let tokenizer = Arc::clone(&state.tokenizer);
+    let prompt_owned = prompt.to_string();
+    let n_images = raw_images.len();
+    let t0 = Instant::now();
+    let mm = tokio::task::spawn_blocking(move || -> Result<MultimodalPrompt> {
+        let mut v = vision
+            .lock()
+            .map_err(|_| anyhow!("Hy4.1 vision encoder mutex poisoned"))?;
+        build_hy41_multimodal_prompt(&tokenizer, &mut v, &prompt_owned, &raw_images)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("vision blocking task failed: {e}")))?
+    .map_err(|e| ApiError::bad_request(format!("image processing failed: {e:#}")))?;
+    let vision_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let img_tokens: usize = mm.image_spans.iter().map(|s| s.1).sum();
+    tracing::info!(
+        vision_ms,
+        img_tokens,
+        n_images,
+        prompt_tokens = mm.tokens.len(),
+        "Hy4.1 multimodal prompt encoded"
+    );
+    if mm.tokens.is_empty() {
+        return Err(ApiError::bad_request("encoded prompt is empty"));
+    }
+    if mm.tokens.len() >= state.max_ctx {
+        return Err(ApiError::bad_request(format!(
+            "prompt ({} tokens) exceeds maximum context length {}",
+            mm.tokens.len(),
+            state.max_ctx
+        )));
+    }
+    let tokens = mm.tokens.clone();
+    Ok((tokens, Some(mm)))
 }
 
 #[derive(Clone)]
@@ -2976,6 +3303,7 @@ fn hy41_parser_push(
 fn run_hy41_generation(
     state: &Hy41AppState,
     prompt_tokens: &[u32],
+    mm_prompt: Option<&MultimodalPrompt>,
     opts: &Hy41GenOptions,
     stream: Option<StreamCtx>,
 ) -> Result<GenOutcome> {
@@ -3006,7 +3334,12 @@ fn run_hy41_generation(
             return Err(err);
         }
     };
-    let (mut logits, cached) = match model.prefill_with_prefix_cache(prompt_tokens) {
+    let prefill_res = if let Some(mm) = mm_prompt {
+        model.prefill_multimodal(mm).map(|logits| (logits, 0usize))
+    } else {
+        model.prefill_with_prefix_cache(prompt_tokens)
+    };
+    let (mut logits, cached) = match prefill_res {
         Ok(v) => v,
         Err(e) => {
             drop(model);
@@ -3320,6 +3653,7 @@ async fn hy41_health(State(state): State<Arc<Hy41AppState>>) -> Json<Value> {
         "gpu_moe_layers": state.gpu_moe_layers,
         "expert_cache_slots": state.expert_cache_slots,
         "has_dfly21": state.has_dfly,
+        "vision": state.vision.is_some(),
         "draft_n": state.draft_n,
         "vram_mib": (state.vram_bytes as f64) / (1024.0 * 1024.0),
         "cpu_moe_mib": (state.cpu_moe_bytes as f64) / (1024.0 * 1024.0),
@@ -3387,22 +3721,12 @@ async fn hy41_chat_completions(
         })?,
         None => state.default_reasoning_effort.clone(),
     };
-    let chat_msgs: Vec<ChatMessageInput> = messages
-        .into_iter()
-        .map(chat_message_to_input)
-        .collect();
+    let (chat_msgs, raw_images) =
+        chat_messages_to_inputs(messages).map_err(ApiError::bad_request)?;
     let prompt = hy41_prompt_for_chat(&chat_msgs, &tool_defs, &effort);
-    let prompt_tokens = state.tokenizer.encode(&prompt, false);
-    if prompt_tokens.is_empty() {
-        return Err(ApiError::bad_request("encoded prompt is empty"));
-    }
-    if prompt_tokens.len() >= state.max_ctx {
-        return Err(ApiError::bad_request(format!(
-            "prompt ({} tokens) exceeds maximum context length {}",
-            prompt_tokens.len(),
-            state.max_ctx
-        )));
-    }
+    let (prompt_tokens, mm_prompt) =
+        prepare_hy41_prompt_tokens(&state, &prompt, raw_images).await?;
+    let mm_prompt = mm_prompt.map(Arc::new);
     let available = state.max_ctx - prompt_tokens.len();
     let requested_max = max_tokens
         .or(max_completion_tokens)
@@ -3447,10 +3771,12 @@ async fn hy41_chat_completions(
         let state_clone = Arc::clone(&state);
         let opts_clone = gen_opts.clone();
         let prompt_clone = prompt_tokens.clone();
+        let mm_clone = mm_prompt.clone();
         tokio::task::spawn_blocking(move || {
             if let Err(e) = run_hy41_generation(
                 &state_clone,
                 &prompt_clone,
+                mm_clone.as_deref(),
                 &opts_clone,
                 Some(stream_ctx),
             ) {
@@ -3475,7 +3801,13 @@ async fn hy41_chat_completions(
     } else {
         let state_clone = Arc::clone(&state);
         let outcome = tokio::task::spawn_blocking(move || {
-            run_hy41_generation(&state_clone, &prompt_tokens, &gen_opts, None)
+            run_hy41_generation(
+                &state_clone,
+                &prompt_tokens,
+                mm_prompt.as_deref(),
+                &gen_opts,
+                None,
+            )
         })
         .await
         .map_err(|e| ApiError::internal(format!("blocking task failed: {e}")))?
@@ -3551,7 +3883,9 @@ async fn hy41_responses_handler(
         reasoning,
         text: _,
     } = req;
-    let chat_msgs = parse_responses_messages(instructions.as_deref(), input.as_ref());
+    let (chat_msgs, raw_images) =
+        parse_responses_messages(instructions.as_deref(), input.as_ref())
+            .map_err(ApiError::bad_request)?;
     if chat_msgs.is_empty() {
         return Err(ApiError::bad_request("input must not be empty"));
     }
@@ -3569,17 +3903,9 @@ async fn hy41_responses_handler(
         None => state.default_reasoning_effort.clone(),
     };
     let prompt = hy41_prompt_for_chat(&chat_msgs, &tool_defs, &effort);
-    let prompt_tokens = state.tokenizer.encode(&prompt, false);
-    if prompt_tokens.is_empty() {
-        return Err(ApiError::bad_request("encoded prompt is empty"));
-    }
-    if prompt_tokens.len() >= state.max_ctx {
-        return Err(ApiError::bad_request(format!(
-            "prompt ({} tokens) exceeds maximum context length {}",
-            prompt_tokens.len(),
-            state.max_ctx
-        )));
-    }
+    let (prompt_tokens, mm_prompt) =
+        prepare_hy41_prompt_tokens(&state, &prompt, raw_images).await?;
+    let mm_prompt = mm_prompt.map(Arc::new);
     let available = state.max_ctx - prompt_tokens.len();
     let requested_max = max_output_tokens
         .or(max_tokens)
@@ -3621,10 +3947,12 @@ async fn hy41_responses_handler(
         let state_clone = Arc::clone(&state);
         let opts_clone = gen_opts.clone();
         let prompt_clone = prompt_tokens.clone();
+        let mm_clone = mm_prompt.clone();
         tokio::task::spawn_blocking(move || {
             if let Err(e) = run_hy41_generation(
                 &state_clone,
                 &prompt_clone,
+                mm_clone.as_deref(),
                 &opts_clone,
                 Some(stream_ctx),
             ) {
@@ -3649,7 +3977,13 @@ async fn hy41_responses_handler(
     } else {
         let state_clone = Arc::clone(&state);
         let outcome = tokio::task::spawn_blocking(move || {
-            run_hy41_generation(&state_clone, &prompt_tokens, &gen_opts, None)
+            run_hy41_generation(
+                &state_clone,
+                &prompt_tokens,
+                mm_prompt.as_deref(),
+                &gen_opts,
+                None,
+            )
         })
         .await
         .map_err(|e| ApiError::internal(format!("blocking task failed: {e}")))?
@@ -3665,6 +3999,7 @@ fn build_hy41_router(state: Arc<Hy41AppState>) -> Router {
         .route("/v1/models", get(hy41_list_models))
         .route("/v1/chat/completions", post(hy41_chat_completions))
         .route("/v1/responses", post(hy41_responses_handler))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -3795,6 +4130,11 @@ async fn run_hy41_server(args: Args, default_reasoning_effort: String) -> Result
         moe_cold_mass: args.moe_cold_mass,
         use_prompt_lookup: !args.no_prompt_lookup,
         dfly_dynamic_len,
+        extra_vram_reserve_bytes: if args.mmproj.is_some() {
+            VISION_VRAM_RESERVE_BYTES
+        } else {
+            0
+        },
     };
     let mut model =
         Hy41Model::load(Arc::clone(&gguf), opts).context("failed to load Hy4.1-flash model")?;
@@ -3835,6 +4175,29 @@ async fn run_hy41_server(args: Args, default_reasoning_effort: String) -> Result
             }
         }
     }
+    let vision = if let Some(mmproj_path) = args.mmproj.as_ref() {
+        let enc = Hy41VisionEncoder::load(mmproj_path, args.image_max_tokens)
+            .with_context(|| {
+                format!(
+                    "failed to load Hy4.1-flash vision projector {}",
+                    mmproj_path.display()
+                )
+            })?;
+        let vision_vram_mib = enc.vram_bytes() as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            path = %mmproj_path.display(),
+            vision_vram_mib,
+            max_image_tokens = enc.max_tokens(),
+            requested_max_tokens = args.image_max_tokens.unwrap_or(DEFAULT_IMAGE_MAX_TOKENS),
+            "loaded Hy4.1-flash vision encoder (mmproj): {:.1} MiB VRAM, max_tokens={}",
+            vision_vram_mib,
+            enc.max_tokens()
+        );
+        Some(Arc::new(StdMutex::new(enc)))
+    } else {
+        None
+    };
+    let has_vision = vision.is_some();
     let gpu_moe_layers = model.gpu_moe_layers();
     let expert_cache_slots = model.expert_cache_slots_per_layer();
     let has_dfly = model.has_dfly21();
@@ -3852,6 +4215,7 @@ async fn run_hy41_server(args: Args, default_reasoning_effort: String) -> Result
     let state = Arc::new(Hy41AppState {
         model: Arc::new(StdMutex::new(model)),
         tokenizer,
+        vision,
         max_ctx: args.max_ctx,
         alias: args.alias.clone(),
         default_max_tokens: args.default_max_tokens,
@@ -3871,11 +4235,12 @@ async fn run_hy41_server(args: Args, default_reasoning_effort: String) -> Result
         .await
         .with_context(|| format!("failed to bind {addr}"))?;
     tracing::info!(
-        "baku2_server (Hy4.1-flash) listening on http://{addr} (alias={}, gpu_moe_layers={}, expert_cache_slots={}, has_dfly21={})",
+        "baku2_server (Hy4.1-flash) listening on http://{addr} (alias={}, gpu_moe_layers={}, expert_cache_slots={}, has_dfly21={}, vision={})",
         args.alias,
         gpu_moe_layers,
         expert_cache_slots,
-        has_dfly
+        has_dfly,
+        has_vision
     );
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -3898,6 +4263,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/responses", post(responses_handler))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -4139,7 +4505,9 @@ mod tests {
         .unwrap();
         assert_eq!(req.messages.len(), 4);
         assert!(req.messages[2].content.is_none());
-        let input = chat_message_to_input(req.messages.into_iter().nth(2).unwrap());
+        let (input, images) =
+            chat_message_to_input(req.messages.into_iter().nth(2).unwrap()).unwrap();
+        assert!(images.is_empty());
         assert_eq!(input.role, "assistant");
         assert!(input.content.is_none());
         assert_eq!(input.tool_calls.len(), 1);
@@ -4572,7 +4940,9 @@ mod tests {
                 .and_then(Value::as_str),
             Some("medium")
         );
-        let msgs = parse_responses_messages(req.instructions.as_deref(), req.input.as_ref());
+        let (msgs, images) =
+            parse_responses_messages(req.instructions.as_deref(), req.input.as_ref()).unwrap();
+        assert!(images.is_empty());
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "system");
         assert_eq!(msgs[0].content.as_deref(), Some("Be concise"));
@@ -4632,7 +5002,9 @@ mod tests {
             ]
         }))
         .unwrap();
-        let msgs = parse_responses_messages(req.instructions.as_deref(), req.input.as_ref());
+        let (msgs, images) =
+            parse_responses_messages(req.instructions.as_deref(), req.input.as_ref()).unwrap();
+        assert!(images.is_empty());
         assert_eq!(msgs.len(), 5);
         assert_eq!(msgs[0].role, "system");
         assert_eq!(msgs[0].content.as_deref(), Some("System rule"));
@@ -4729,4 +5101,99 @@ mod tests {
         assert_eq!(obj2["usage"]["total_tokens"], 5);
     }
 
+    #[test]
+    fn parse_mmproj_and_image_max_tokens_args() {
+        let args = Args::try_parse_from([
+            "baku2_server",
+            "--model",
+            "/models/hy41.gguf",
+            "--mmproj",
+            "/models/mmproj.gguf",
+            "--image-max-tokens",
+            "1024",
+        ])
+        .unwrap();
+        assert_eq!(args.mmproj.as_deref(), Some(Path::new("/models/mmproj.gguf")));
+        assert_eq!(args.image_max_tokens, Some(1024));
+
+        let defaults =
+            Args::try_parse_from(["baku2_server", "--model", "/models/hy41.gguf"]).unwrap();
+        assert!(defaults.mmproj.is_none());
+        assert_eq!(defaults.image_max_tokens, None);
+    }
+
+    #[test]
+    fn parse_openai_image_url_parts_preserves_inline_order() {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+                    {"type": "text", "text": "please"},
+                    {"type": "image_url", "image_url": "data:image/jpeg;base64,d29ybGQ="}
+                ]
+            }]
+        }))
+        .unwrap();
+        let (msgs, images) = chat_messages_to_inputs(req.messages).unwrap();
+        assert_eq!(msgs.len(), 1);
+        let expected = format!(
+            "Describe{}please{}",
+            hy41_image_placeholder(0),
+            hy41_image_placeholder(1)
+        );
+        assert_eq!(msgs[0].content.as_deref(), Some(expected.as_str()));
+        assert_eq!(images, vec![b"hello".to_vec(), b"world".to_vec()]);
+    }
+
+    #[test]
+    fn parse_anthropic_image_source_parts_preserves_inline_order() {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "before"},
+                    {"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "aGVsbG8="
+                    }},
+                    {"type": "text", "text": "after"}
+                ]
+            }]
+        }))
+        .unwrap();
+        let (msgs, images) = chat_messages_to_inputs(req.messages).unwrap();
+        let expected = format!("before{}after", hy41_image_placeholder(0));
+        assert_eq!(msgs[0].content.as_deref(), Some(expected.as_str()));
+        assert_eq!(images, vec![b"hello".to_vec()]);
+    }
+
+    #[test]
+    fn parse_responses_input_image_preserves_inline_order() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Look"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
+                    {"type": "input_image", "image_url": {"url": "data:image/png;base64,d29ybGQ="}},
+                    {"type": "input_text", "text": "done"}
+                ]
+            }]
+        }))
+        .unwrap();
+        let (msgs, images) =
+            parse_responses_messages(req.instructions.as_deref(), req.input.as_ref()).unwrap();
+        assert_eq!(msgs.len(), 1);
+        let expected = format!(
+            "Look{}{}done",
+            hy41_image_placeholder(0),
+            hy41_image_placeholder(1)
+        );
+        assert_eq!(msgs[0].content.as_deref(), Some(expected.as_str()));
+        assert_eq!(images, vec![b"hello".to_vec(), b"world".to_vec()]);
+    }
 }

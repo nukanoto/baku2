@@ -19,10 +19,12 @@ path = "src/bin/baku2_server.rs"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22"
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 half = { version = "2", features = ["bytemuck"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 memmap2 = "0.9"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
