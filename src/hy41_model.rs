@@ -1334,6 +1334,34 @@ pub struct HotExpertLayerCache {
     pub state: HotExpertSlotState,
 }
 
+/// Collect the byte slices of `experts` from a contiguous stacked CPU expert
+/// tensor, validating each `[expert * expert_bytes, (expert+1) * expert_bytes)`
+/// range.
+fn expert_slices<'a>(
+    tensor: &'a CpuTensor,
+    experts: &[usize],
+    expert_bytes: usize,
+    what: &str,
+) -> Result<Vec<&'a [u8]>> {
+    let bytes = tensor.as_slice()?;
+    let mut out = Vec::with_capacity(experts.len());
+    for &expert in experts {
+        let off = expert
+            .checked_mul(expert_bytes)
+            .ok_or_else(|| anyhow!("{what}: expert offset overflow"))?;
+        let end = off
+            .checked_add(expert_bytes)
+            .ok_or_else(|| anyhow!("{what}: expert end overflow"))?;
+        ensure!(
+            end <= bytes.len(),
+            "{what}: expert {expert} range {off}..{end} exceeds tensor bytes {}",
+            bytes.len()
+        );
+        out.push(&bytes[off..end]);
+    }
+    Ok(out)
+}
+
 impl HotExpertLayerCache {
     pub fn new_from_cpu(
         n_expert: usize,
@@ -1370,6 +1398,39 @@ impl HotExpertLayerCache {
         n_ff_exp: usize,
         stream: &CudaStream,
     ) -> Result<Self> {
+        let mut uploader = PinnedUploader::with_default_chunk()
+            .context("allocating pinned upload staging for hot expert cache")?;
+        let cache = Self::new_from_cpu_with_experts_pinned(
+            n_expert,
+            n_slots,
+            initial_experts,
+            hits,
+            cpu,
+            n_latent,
+            n_ff_exp,
+            &mut uploader,
+            stream,
+        )?;
+        uploader.finish(stream)?;
+        Ok(cache)
+    }
+
+    /// Same as [`Self::new_from_cpu_with_experts`] but reuses a caller-owned
+    /// double-buffered [`PinnedUploader`] so multiple layers share one pinned
+    /// staging allocation and pack several experts into each contiguous 32 MiB
+    /// DMA instead of issuing one pageable copy per expert.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_from_cpu_with_experts_pinned(
+        n_expert: usize,
+        n_slots: usize,
+        initial_experts: &[usize],
+        hits: &[u64],
+        cpu: &Hy41CpuExperts,
+        n_latent: usize,
+        n_ff_exp: usize,
+        uploader: &mut PinnedUploader,
+        stream: &CudaStream,
+    ) -> Result<Self> {
         ensure!(
             initial_experts.len() == n_slots,
             "initial hot-expert map length {} != n_slots {n_slots}",
@@ -1401,11 +1462,22 @@ impl HotExpertLayerCache {
             down_expert_bytes,
             state,
         };
-        for (slot, &expert) in initial_experts.iter().enumerate() {
-            cache
-                .upload_expert(cpu, expert, slot, stream)
-                .with_context(|| format!("uploading hot expert {expert} -> slot {slot}"))?;
-        }
+        // Slot `i` maps to contiguous device offsets starting at 0, so each
+        // tensor's initial experts can be streamed as one packed H2D upload.
+        let gate_segs =
+            expert_slices(&cpu.gate, initial_experts, gate_expert_bytes, "hot gate")?;
+        uploader
+            .upload_segments(&mut cache.gate, 0, gate_segs, stream)
+            .with_context(|| "uploading hot gate experts")?;
+        let up_segs = expert_slices(&cpu.up, initial_experts, up_expert_bytes, "hot up")?;
+        uploader
+            .upload_segments(&mut cache.up, 0, up_segs, stream)
+            .with_context(|| "uploading hot up experts")?;
+        let down_segs =
+            expert_slices(&cpu.down, initial_experts, down_expert_bytes, "hot down")?;
+        uploader
+            .upload_segments(&mut cache.down, 0, down_segs, stream)
+            .with_context(|| "uploading hot down experts")?;
         Ok(cache)
     }
 
@@ -2470,10 +2542,227 @@ fn detect_dtype(
     )
 }
 
+/// Double-buffered pinned host staging uploader (2 x 32 MiB [`PinnedHostBuf`]
+/// + 2 [`CudaEvent`]s) that streams large host slices to GPU memory at full
+/// PCIe DMA bandwidth by overlapping CPU `memcpy` with device DMA.
+///
+/// Each flush records a [`CudaEvent`] on the stream right after enqueuing the
+/// H2D copy; before the CPU reuses that staging buffer for a later chunk it
+/// waits only for that event, so one buffer is being filled by the CPU while
+/// the other is being drained by the GPU.
+pub struct PinnedUploader {
+    bufs: [PinnedHostBuf; 2],
+    events: [CudaEvent; 2],
+    pending: [bool; 2],
+    cur: usize,
+}
+
+impl PinnedUploader {
+    /// Default staging chunk size per buffer (32 MiB; 64 MiB total).
+    pub const DEFAULT_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+    /// Slices at or below this size use the direct pageable copy path.
+    pub const DIRECT_COPY_MAX_BYTES: usize = 256 * 1024;
+
+    /// Allocate a double-buffered uploader with `chunk_bytes` per buffer.
+    pub fn new(chunk_bytes: usize) -> Result<Self> {
+        let chunk_bytes = chunk_bytes.max(1);
+        let a = PinnedHostBuf::new(chunk_bytes).context("allocating pinned upload buffer 0")?;
+        let b = PinnedHostBuf::new(chunk_bytes).context("allocating pinned upload buffer 1")?;
+        Ok(Self {
+            bufs: [a, b],
+            events: [
+                CudaEvent::new().context("creating pinned upload event 0")?,
+                CudaEvent::new().context("creating pinned upload event 1")?,
+            ],
+            pending: [false, false],
+            cur: 0,
+        })
+    }
+
+    /// Allocate an uploader with the default 2 x 32 MiB staging buffers.
+    pub fn with_default_chunk() -> Result<Self> {
+        Self::new(Self::DEFAULT_CHUNK_BYTES)
+    }
+
+    /// Wait for every H2D copy enqueued by this uploader to complete on
+    /// `stream`. Must be called before the uploader (and its pinned staging
+    /// memory) is dropped so no in-flight DMA reads freed host memory.
+    pub fn finish(&self, stream: &CudaStream) -> Result<()> {
+        stream.sync()
+    }
+
+    /// Enqueue an H2D copy of `src` into `dst` at byte offset `dst_off` using
+    /// the double-buffered pinned staging pipeline.
+    pub fn upload_slice(
+        &mut self,
+        dst: &mut DeviceBuf,
+        dst_off: usize,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> Result<()> {
+        self.upload_segments(dst, dst_off, std::iter::once(src), stream)
+    }
+
+    /// Enqueue an H2D copy of the concatenation of `segments` into `dst` at
+    /// `dst_off`, packing multiple small source slices (e.g. hot experts) into
+    /// contiguous 32 MiB DMAs.
+    pub fn upload_segments<'a, I>(
+        &mut self,
+        dst: &mut DeviceBuf,
+        dst_off: usize,
+        segments: I,
+        stream: &CudaStream,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+    {
+        let cap = self.bufs[0].len();
+        let mut pos = 0usize;
+        let mut staged = 0usize;
+        let mut chunk_dst_off = dst_off;
+        for seg in segments {
+            let mut off = 0usize;
+            while off < seg.len() {
+                if staged == cap {
+                    self.flush(dst, chunk_dst_off, staged, stream)?;
+                    staged = 0;
+                }
+                if staged == 0 {
+                    chunk_dst_off = dst_off
+                        .checked_add(pos)
+                        .ok_or_else(|| anyhow!("pinned upload destination offset overflow"))?;
+                    if self.pending[self.cur] {
+                        self.events[self.cur].synchronize()?;
+                        self.pending[self.cur] = false;
+                    }
+                }
+                let n = (cap - staged).min(seg.len() - off);
+                self.bufs[self.cur].as_mut_slice()[staged..staged + n]
+                    .copy_from_slice(&seg[off..off + n]);
+                staged += n;
+                off += n;
+                pos += n;
+            }
+        }
+        if staged > 0 {
+            self.flush(dst, chunk_dst_off, staged, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Upload a tensor: slices up to 256 KiB use the direct pageable copy path
+    /// (avoids pinned staging overhead for tiny norm/bias tensors); larger
+    /// slices use the double-buffered pinned pipeline.
+    pub fn upload_tensor(
+        &mut self,
+        dst: &mut DeviceBuf,
+        dst_off: usize,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if src.len() <= Self::DIRECT_COPY_MAX_BYTES {
+            dst.copy_from_host_at_on(dst_off, src, stream.raw())
+        } else {
+            self.upload_slice(dst, dst_off, src, stream)
+        }
+    }
+
+    fn flush(
+        &mut self,
+        dst: &mut DeviceBuf,
+        dst_off: usize,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        self.bufs[self.cur]
+            .copy_to_device_range_on(dst, dst_off, 0, bytes, stream)
+            .context("pinned H2D upload chunk")?;
+        self.events[self.cur].record(stream)?;
+        self.pending[self.cur] = true;
+        self.cur = 1 - self.cur;
+        Ok(())
+    }
+}
+
+impl Drop for PinnedUploader {
+    fn drop(&mut self) {
+        // Ensure no in-flight H2D DMA is still reading from our pinned buffers
+        // even if the caller returns early via `?` before calling `finish()`.
+        for i in 0..2 {
+            if self.pending[i] {
+                let _ = self.events[i].synchronize();
+                self.pending[i] = false;
+            }
+        }
+    }
+}
+
+/// Total host RAM reported by `/proc/meminfo` (`MemTotal`) on Linux;
+/// `usize::MAX` when unavailable (non-Linux or unreadable).
+fn host_mem_total_bytes() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kib) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        return usize::try_from(kib.saturating_mul(1024)).unwrap_or(usize::MAX);
+                    }
+                }
+            }
+        }
+        usize::MAX
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        usize::MAX
+    }
+}
+
+/// Total byte size of the **mmapped** GGUF shard files backing `gguf`.
+///
+/// Lazy NVMe-only shards (such as the `per_layer_token_embd.weight` Engram
+/// shard, which is never mmapped and manages its own `POSIX_FADV_DONTNEED`)
+/// are excluded so host RAM budgeting reflects actual page-cache residency.
+fn gguf_mmapped_bytes(gguf: &GgufSet) -> usize {
+    let engram_shard = gguf
+        .tensor_file_location("per_layer_token_embd.weight")
+        .map(|(path, _, _)| path.to_path_buf());
+    gguf.shard_paths()
+        .iter()
+        .filter(|p| engram_shard.as_deref() != Some(p.as_path()))
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Decide whether GPU-uploaded GGUF pages should be evicted from the host
+/// page cache (`MADV_DONTNEED` / `POSIX_FADV_DONTNEED`).
+///
+/// Eviction is only needed when the mmapped model shards occupy more than 78%
+/// of host RAM (e.g. a 92 GiB `Q4_K_M` on 98 GiB RAM); otherwise the mmapped
+/// backbone and hot experts stay warm in host RAM so subsequent model swaps
+/// skip disk reads entirely.
+fn should_evict_pages(gguf: &GgufSet) -> bool {
+    let mem_total = host_mem_total_bytes();
+    if mem_total == usize::MAX {
+        return false;
+    }
+    let model_bytes = gguf_mmapped_bytes(gguf);
+    (model_bytes as u128) * 100 > (mem_total as u128) * 78
+}
+
 fn load_gpu_f32(
     gguf: &GgufSet,
     name: &str,
     n_elems: usize,
+    uploader: &mut PinnedUploader,
+    stream: &CudaStream,
+    evict_pages: bool,
 ) -> Result<DeviceBuf> {
     let bytes = gguf
         .tensor_bytes(name)
@@ -2486,16 +2775,30 @@ fn load_gpu_f32(
         "tensor {name}: expected {expected} F32 bytes for {n_elems} elements, got {}",
         bytes.len()
     );
-    let buf = DeviceBuf::from_slice(bytes)?;
-    gguf.advise_dontneed_tensor(name);
+    let mut buf = DeviceBuf::alloc(bytes.len())
+        .with_context(|| format!("allocating GPU buffer for {name}"))?;
+    uploader
+        .upload_tensor(&mut buf, 0, bytes, stream)
+        .with_context(|| format!("uploading {name}"))?;
+    if evict_pages {
+        gguf.advise_dontneed_tensor(name);
+    }
     Ok(buf)
 }
 
-fn load_gpu_f32_opt(gguf: &GgufSet, name: &str, n_elems: usize) -> Result<Option<DeviceBuf>> {
+#[allow(clippy::too_many_arguments)]
+fn load_gpu_f32_opt(
+    gguf: &GgufSet,
+    name: &str,
+    n_elems: usize,
+    uploader: &mut PinnedUploader,
+    stream: &CudaStream,
+    evict_pages: bool,
+) -> Result<Option<DeviceBuf>> {
     if gguf.tensor_info(name).is_none() {
         return Ok(None);
     }
-    load_gpu_f32(gguf, name, n_elems).map(Some)
+    load_gpu_f32(gguf, name, n_elems, uploader, stream, evict_pages).map(Some)
 }
 
 fn load_gpu_quant(
@@ -2503,13 +2806,22 @@ fn load_gpu_quant(
     name: &str,
     n_elems: usize,
     allowed: &[GgmlType],
+    uploader: &mut PinnedUploader,
+    stream: &CudaStream,
+    evict_pages: bool,
 ) -> Result<GpuQuant> {
     let bytes = gguf
         .tensor_bytes(name)
         .with_context(|| format!("failed to access tensor bytes for {name}"))?;
     let dtype = detect_dtype(name, bytes.len(), n_elems, allowed)?;
-    let buf = DeviceBuf::from_slice(bytes)?;
-    gguf.advise_dontneed_tensor(name);
+    let mut buf = DeviceBuf::alloc(bytes.len())
+        .with_context(|| format!("allocating GPU buffer for {name}"))?;
+    uploader
+        .upload_tensor(&mut buf, 0, bytes, stream)
+        .with_context(|| format!("uploading {name}"))?;
+    if evict_pages {
+        gguf.advise_dontneed_tensor(name);
+    }
     Ok(GpuQuant { buf, dtype })
 }
 
@@ -2523,7 +2835,9 @@ fn load_gpu_quant_maybe_q4k(
     k_in: usize,
     compress_to_q4k: bool,
     stage: &mut DeviceBuf,
+    uploader: &mut PinnedUploader,
     stream: &CudaStream,
+    evict_pages: bool,
 ) -> Result<GpuQuant> {
     let info = gguf
         .tensor_info(name)
@@ -2556,14 +2870,16 @@ fn load_gpu_quant_maybe_q4k(
                 *stage = DeviceBuf::alloc(q4.len())
                     .with_context(|| format!("allocating Q4_K staging for {name}"))?;
             }
-            stage
-                .copy_from_host_on(&q4, stream.raw())
+            uploader
+                .upload_slice(stage, 0, &q4, stream)
                 .with_context(|| format!("uploading {name} to Q4_K staging"))?;
             let mut dst = DeviceBuf::alloc(repack_bytes)
                 .with_context(|| format!("allocating Q4_K_REPACK weight {name}"))?;
             repack_quant_weights(GgmlType::Q4K, stage, &mut dst, n_out, k_in, stream)
                 .with_context(|| format!("repacking {name} Q4_K -> Q4_K_REPACK"))?;
-            gguf.advise_dontneed_tensor(name);
+            if evict_pages {
+                gguf.advise_dontneed_tensor(name);
+            }
             return Ok(GpuQuant {
                 buf: dst,
                 dtype: GgmlType::Q4KRepack,
@@ -2571,15 +2887,26 @@ fn load_gpu_quant_maybe_q4k(
         }
         let mut dev = DeviceBuf::alloc(q4.len())
             .with_context(|| format!("allocating raw Q4_K weight {name}"))?;
-        dev.copy_from_host_on(&q4, stream.raw())
+        uploader
+            .upload_slice(&mut dev, 0, &q4, stream)
             .with_context(|| format!("uploading {name} raw Q4_K"))?;
-        gguf.advise_dontneed_tensor(name);
+        if evict_pages {
+            gguf.advise_dontneed_tensor(name);
+        }
         return Ok(GpuQuant {
             buf: dev,
             dtype: GgmlType::Q4K,
         });
     }
-    load_gpu_quant(gguf, name, n_elems, &LINEAR_QUANT_DTYPES)
+    load_gpu_quant(
+        gguf,
+        name,
+        n_elems,
+        &LINEAR_QUANT_DTYPES,
+        uploader,
+        stream,
+        evict_pages,
+    )
 }
 
 fn tensor_elems(n_out: usize, k_in: usize) -> Result<usize> {
@@ -2588,13 +2915,45 @@ fn tensor_elems(n_out: usize, k_in: usize) -> Result<usize> {
         .ok_or_else(|| anyhow!("element count overflow ({n_out} x {k_in})"))
 }
 
-fn load_linear_quant(gguf: &GgufSet, name: &str, n_out: usize, k_in: usize) -> Result<GpuQuant> {
+#[allow(clippy::too_many_arguments)]
+fn load_linear_quant(
+    gguf: &GgufSet,
+    name: &str,
+    n_out: usize,
+    k_in: usize,
+    uploader: &mut PinnedUploader,
+    stream: &CudaStream,
+    evict_pages: bool,
+) -> Result<GpuQuant> {
     let n_elems = tensor_elems(n_out, k_in)?;
-    load_gpu_quant(gguf, name, n_elems, &LINEAR_QUANT_DTYPES)
+    load_gpu_quant(
+        gguf,
+        name,
+        n_elems,
+        &LINEAR_QUANT_DTYPES,
+        uploader,
+        stream,
+        evict_pages,
+    )
 }
 
-fn load_mla_absorb(gguf: &GgufSet, name: &str, n_elems: usize) -> Result<GpuQuant> {
-    load_gpu_quant(gguf, name, n_elems, &MLA_ABSORB_DTYPES)
+fn load_mla_absorb(
+    gguf: &GgufSet,
+    name: &str,
+    n_elems: usize,
+    uploader: &mut PinnedUploader,
+    stream: &CudaStream,
+    evict_pages: bool,
+) -> Result<GpuQuant> {
+    load_gpu_quant(
+        gguf,
+        name,
+        n_elems,
+        &MLA_ABSORB_DTYPES,
+        uploader,
+        stream,
+        evict_pages,
+    )
 }
 
 fn vram_budget_bytes() -> usize {
@@ -2628,7 +2987,9 @@ fn load_layer_weights(
     layer: usize,
     compress_backbone_q4k: bool,
     q4_stage: &mut DeviceBuf,
+    uploader: &mut PinnedUploader,
     stream: &CudaStream,
+    evict_pages: bool,
 ) -> Result<Hy41LayerWeights> {
     let p = format!("blk.{layer}");
     let n_embd = cfg.n_embd;
@@ -2639,18 +3000,87 @@ fn load_layer_weights(
 
     let hc_fn_elems = 2 * hc * hc * n_embd;
     let hc_base_elems = 2 * hc;
-    let hc_attn_fn = load_gpu_f32(gguf, &format!("{p}.hc_attn_fn.weight"), hc_fn_elems)?;
-    let hc_attn_base = load_gpu_f32(gguf, &format!("{p}.hc_attn_base.weight"), hc_base_elems)?;
-    let hc_attn_scale = load_gpu_f32(gguf, &format!("{p}.hc_attn_scale.weight"), 2)?;
-    let hc_ffn_fn = load_gpu_f32(gguf, &format!("{p}.hc_ffn_fn.weight"), hc_fn_elems)?;
-    let hc_ffn_base = load_gpu_f32(gguf, &format!("{p}.hc_ffn_base.weight"), hc_base_elems)?;
-    let hc_ffn_scale = load_gpu_f32(gguf, &format!("{p}.hc_ffn_scale.weight"), 2)?;
+    let hc_attn_fn = load_gpu_f32(
+        gguf,
+        &format!("{p}.hc_attn_fn.weight"),
+        hc_fn_elems,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
+    let hc_attn_base = load_gpu_f32(
+        gguf,
+        &format!("{p}.hc_attn_base.weight"),
+        hc_base_elems,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
+    let hc_attn_scale = load_gpu_f32(
+        gguf,
+        &format!("{p}.hc_attn_scale.weight"),
+        2,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
+    let hc_ffn_fn = load_gpu_f32(
+        gguf,
+        &format!("{p}.hc_ffn_fn.weight"),
+        hc_fn_elems,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
+    let hc_ffn_base = load_gpu_f32(
+        gguf,
+        &format!("{p}.hc_ffn_base.weight"),
+        hc_base_elems,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
+    let hc_ffn_scale = load_gpu_f32(
+        gguf,
+        &format!("{p}.hc_ffn_scale.weight"),
+        2,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
 
-    let attn_norm = load_gpu_f32(gguf, &format!("{p}.attn_norm.weight"), n_embd)?;
-    let post_attention_norm =
-        load_gpu_f32(gguf, &format!("{p}.post_attention_norm.weight"), n_embd)?;
-    let ffn_norm = load_gpu_f32(gguf, &format!("{p}.ffn_norm.weight"), n_embd)?;
-    let post_ffw_norm = load_gpu_f32(gguf, &format!("{p}.post_ffw_norm.weight"), n_embd)?;
+    let attn_norm = load_gpu_f32(
+        gguf,
+        &format!("{p}.attn_norm.weight"),
+        n_embd,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
+    let post_attention_norm = load_gpu_f32(
+        gguf,
+        &format!("{p}.post_attention_norm.weight"),
+        n_embd,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
+    let ffn_norm = load_gpu_f32(
+        gguf,
+        &format!("{p}.ffn_norm.weight"),
+        n_embd,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
+    let post_ffw_norm = load_gpu_f32(
+        gguf,
+        &format!("{p}.post_ffw_norm.weight"),
+        n_embd,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
 
     let attn_q_a_name = format!("{p}.attn_q_a.weight");
     let attn_kv_a_name = format!("{p}.attn_kv_a_mqa.weight");
@@ -2702,15 +3132,16 @@ fn load_layer_weights(
             .checked_add(kv_bytes.len())
             .and_then(|v| v.checked_add(gate_bytes.len()))
             .ok_or_else(|| anyhow!("layer {layer}: attn_qkvg byte size overflow"))?;
-        let mut merged = Vec::with_capacity(total_bytes);
-        merged.extend_from_slice(q_bytes);
-        merged.extend_from_slice(kv_bytes);
-        merged.extend_from_slice(gate_bytes);
-        let buf = DeviceBuf::from_slice(&merged)
+        let mut buf = DeviceBuf::alloc(total_bytes)
+            .with_context(|| format!("allocating stacked attn_qkvg weight for layer {layer}"))?;
+        uploader
+            .upload_segments(&mut buf, 0, [q_bytes, kv_bytes, gate_bytes], stream)
             .with_context(|| format!("uploading stacked attn_qkvg weight for layer {layer}"))?;
-        gguf.advise_dontneed_tensor(&attn_q_a_name);
-        gguf.advise_dontneed_tensor(&attn_kv_a_name);
-        gguf.advise_dontneed_tensor(&attn_gate_name);
+        if evict_pages {
+            gguf.advise_dontneed_tensor(&attn_q_a_name);
+            gguf.advise_dontneed_tensor(&attn_kv_a_name);
+            gguf.advise_dontneed_tensor(&attn_gate_name);
+        }
         (
             GpuQuant {
                 buf: DeviceBuf::alloc(0)?,
@@ -2727,8 +3158,24 @@ fn load_layer_weights(
             Some(GpuQuant { buf, dtype }),
         )
     } else {
-        let q_a = load_linear_quant(gguf, &attn_q_a_name, cfg.q_lora_rank, n_embd)?;
-        let kv_a = load_linear_quant(gguf, &attn_kv_a_name, kv_tot, n_embd)?;
+        let q_a = load_linear_quant(
+            gguf,
+            &attn_q_a_name,
+            cfg.q_lora_rank,
+            n_embd,
+            uploader,
+            stream,
+            evict_pages,
+        )?;
+        let kv_a = load_linear_quant(
+            gguf,
+            &attn_kv_a_name,
+            kv_tot,
+            n_embd,
+            uploader,
+            stream,
+            evict_pages,
+        )?;
         let gate = load_gpu_quant_maybe_q4k(
             gguf,
             &attn_gate_name,
@@ -2736,26 +3183,64 @@ fn load_layer_weights(
             n_embd,
             compress_backbone_q4k,
             q4_stage,
+            uploader,
             stream,
+            evict_pages,
         )?;
         (q_a, kv_a, gate, None)
     };
-    let attn_q_a_norm =
-        load_gpu_f32(gguf, &format!("{p}.attn_q_a_norm.weight"), cfg.q_lora_rank)?;
+    let attn_q_a_norm = load_gpu_f32(
+        gguf,
+        &format!("{p}.attn_q_a_norm.weight"),
+        cfg.q_lora_rank,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
     let attn_q_b = load_linear_quant(
         gguf,
         &format!("{p}.attn_q_b.weight"),
         n_head * qk_tot,
         cfg.q_lora_rank,
+        uploader,
+        stream,
+        evict_pages,
     )?;
-    let attn_kv_a_norm =
-        load_gpu_f32(gguf, &format!("{p}.attn_kv_a_norm.weight"), cfg.kv_lora_rank)?;
+    let attn_kv_a_norm = load_gpu_f32(
+        gguf,
+        &format!("{p}.attn_kv_a_norm.weight"),
+        cfg.kv_lora_rank,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
     // k_b: [n_head, kv_lora_rank, qk_nope_head_dim], v_b: [n_head, v_head_dim, kv_lora_rank]
     let k_b_elems = n_head * cfg.kv_lora_rank * cfg.qk_nope_head_dim;
-    let attn_k_b = load_mla_absorb(gguf, &format!("{p}.attn_k_b.weight"), k_b_elems)?;
+    let attn_k_b = load_mla_absorb(
+        gguf,
+        &format!("{p}.attn_k_b.weight"),
+        k_b_elems,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
     let v_b_elems = n_head * cfg.v_head_dim * cfg.kv_lora_rank;
-    let attn_v_b = load_mla_absorb(gguf, &format!("{p}.attn_v_b.weight"), v_b_elems)?;
-    let attn_sinks = load_gpu_f32(gguf, &format!("{p}.attn_sinks.weight"), n_head)?;
+    let attn_v_b = load_mla_absorb(
+        gguf,
+        &format!("{p}.attn_v_b.weight"),
+        v_b_elems,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
+    let attn_sinks = load_gpu_f32(
+        gguf,
+        &format!("{p}.attn_sinks.weight"),
+        n_head,
+        uploader,
+        stream,
+        evict_pages,
+    )?;
     let attn_output = load_gpu_quant_maybe_q4k(
         gguf,
         &format!("{p}.attn_output.weight"),
@@ -2763,7 +3248,9 @@ fn load_layer_weights(
         n_head * cfg.v_head_dim,
         compress_backbone_q4k,
         q4_stage,
+        uploader,
         stream,
+        evict_pages,
     )?;
 
     let indexer = if cfg.has_indexer(layer) {
@@ -2774,38 +3261,66 @@ fn load_layer_weights(
             &format!("{p}.indexer.attn_q_b.weight"),
             idx_head * idx_dim,
             cfg.q_lora_rank,
+            uploader,
+            stream,
+            evict_pages,
         )?;
         let attn_k = load_linear_quant(
             gguf,
             &format!("{p}.indexer.attn_k.weight"),
             idx_dim,
             n_embd,
+            uploader,
+            stream,
+            evict_pages,
         )?;
-        let k_norm = load_gpu_f32(gguf, &format!("{p}.indexer.k_norm.weight"), idx_dim)?;
+        let k_norm = load_gpu_f32(
+            gguf,
+            &format!("{p}.indexer.k_norm.weight"),
+            idx_dim,
+            uploader,
+            stream,
+            evict_pages,
+        )?;
         let proj = load_gpu_f32(
             gguf,
             &format!("{p}.indexer.proj.weight"),
             idx_head * n_embd,
+            uploader,
+            stream,
+            evict_pages,
         )?;
         let comp_val = load_gpu_f32(
             gguf,
             &format!("{p}.indexer_compressor_value.weight"),
             idx_dim * idx_dim,
+            uploader,
+            stream,
+            evict_pages,
         )?;
         let comp_gate = load_gpu_f32(
             gguf,
             &format!("{p}.indexer_compressor_gate.weight"),
             idx_dim * idx_dim,
+            uploader,
+            stream,
+            evict_pages,
         )?;
         let comp_ape = load_gpu_f32(
             gguf,
             &format!("{p}.indexer_compressor_ape.weight"),
             idx_dim * cfg.indexer_kpool.max(1),
+            uploader,
+            stream,
+            evict_pages,
         )?;
         let comp_norm = load_gpu_f32(
             gguf,
             &format!("{p}.indexer_compressor_norm.weight"),
             idx_dim,
+            uploader,
+            stream,
+            evict_pages,
         )?;
         Some(Hy41IndexerWeights {
             attn_q_b,
@@ -2831,24 +3346,49 @@ fn load_layer_weights(
             n_cols * head_dim,
             compress_backbone_q4k,
             q4_stage,
+            uploader,
             stream,
+            evict_pages,
         )?;
         let kv_b = load_gpu_f32(
             gguf,
             &format!("{p}.engram_kv_b.weight"),
             (hc + 1) * n_embd,
+            uploader,
+            stream,
+            evict_pages,
         )?;
-        let gate = load_gpu_f32(gguf, &format!("{p}.engram_gate.weight"), hc * n_embd)?;
+        let gate = load_gpu_f32(
+            gguf,
+            &format!("{p}.engram_gate.weight"),
+            hc * n_embd,
+            uploader,
+            stream,
+            evict_pages,
+        )?;
         let lookup_norm = load_gpu_f32(
             gguf,
             &format!("{p}.engram_lookup_norm.weight"),
             n_cols * head_dim,
+            uploader,
+            stream,
+            evict_pages,
         )?;
-        let pre_gamma = load_gpu_f32(gguf, &format!("{p}.engram_pre_gamma.weight"), n_embd)?;
+        let pre_gamma = load_gpu_f32(
+            gguf,
+            &format!("{p}.engram_pre_gamma.weight"),
+            n_embd,
+            uploader,
+            stream,
+            evict_pages,
+        )?;
         let hc_scale = load_gpu_f32(
             gguf,
             &format!("{p}.engram_hc_scale.weight"),
             hc * n_embd,
+            uploader,
+            stream,
+            evict_pages,
         )?;
         Some(Hy41EngramWeights {
             kv,
@@ -2871,7 +3411,9 @@ fn load_layer_weights(
             n_embd,
             compress_backbone_q4k,
             q4_stage,
+            uploader,
             stream,
+            evict_pages,
         )?;
         let up = load_gpu_quant_maybe_q4k(
             gguf,
@@ -2880,7 +3422,9 @@ fn load_layer_weights(
             n_embd,
             compress_backbone_q4k,
             q4_stage,
+            uploader,
             stream,
+            evict_pages,
         )?;
         let down = load_gpu_quant_maybe_q4k(
             gguf,
@@ -2889,7 +3433,9 @@ fn load_layer_weights(
             cfg.n_ff_dense,
             compress_backbone_q4k,
             q4_stage,
+            uploader,
             stream,
+            evict_pages,
         )?;
         (Some(Hy41DenseFfn { gate, up, down }), None)
     } else {
@@ -2897,11 +3443,17 @@ fn load_layer_weights(
             gguf,
             &format!("{p}.ffn_gate_inp.weight"),
             cfg.n_expert * n_embd,
+            uploader,
+            stream,
+            evict_pages,
         )?;
         let exp_probs_b = load_gpu_f32_opt(
             gguf,
             &format!("{p}.exp_probs_b.bias"),
             cfg.n_expert,
+            uploader,
+            stream,
+            evict_pages,
         )?;
         let routed_down = load_gpu_quant_maybe_q4k(
             gguf,
@@ -2910,7 +3462,9 @@ fn load_layer_weights(
             n_embd,
             compress_backbone_q4k,
             q4_stage,
+            uploader,
             stream,
+            evict_pages,
         )?;
         let routed_up = load_gpu_quant_maybe_q4k(
             gguf,
@@ -2919,7 +3473,9 @@ fn load_layer_weights(
             cfg.n_expert_latent,
             compress_backbone_q4k,
             q4_stage,
+            uploader,
             stream,
+            evict_pages,
         )?;
         let gate_shexp = load_gpu_quant_maybe_q4k(
             gguf,
@@ -2928,7 +3484,9 @@ fn load_layer_weights(
             n_embd,
             compress_backbone_q4k,
             q4_stage,
+            uploader,
             stream,
+            evict_pages,
         )?;
         let up_shexp = load_gpu_quant_maybe_q4k(
             gguf,
@@ -2937,7 +3495,9 @@ fn load_layer_weights(
             n_embd,
             compress_backbone_q4k,
             q4_stage,
+            uploader,
             stream,
+            evict_pages,
         )?;
         let down_shexp = load_gpu_quant_maybe_q4k(
             gguf,
@@ -2946,7 +3506,9 @@ fn load_layer_weights(
             cfg.n_ff_exp,
             compress_backbone_q4k,
             q4_stage,
+            uploader,
             stream,
+            evict_pages,
         )?;
         (
             None,
@@ -2994,10 +3556,14 @@ fn load_layer_weights(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_gpu_experts(
     gguf: &GgufSet,
     cfg: &Hy41Config,
     layer: usize,
+    uploader: &mut PinnedUploader,
+    stream: &CudaStream,
+    evict_pages: bool,
 ) -> Result<Hy41GpuExperts> {
     let p = format!("blk.{layer}");
     let n_elems = cfg
@@ -3010,18 +3576,27 @@ fn load_gpu_experts(
         &format!("{p}.ffn_gate_exps.weight"),
         n_elems,
         &EXPERT_DTYPES,
+        uploader,
+        stream,
+        evict_pages,
     )?;
     let up = load_gpu_quant(
         gguf,
         &format!("{p}.ffn_up_exps.weight"),
         n_elems,
         &EXPERT_DTYPES,
+        uploader,
+        stream,
+        evict_pages,
     )?;
     let down = load_gpu_quant(
         gguf,
         &format!("{p}.ffn_down_exps.weight"),
         n_elems,
         &EXPERT_DTYPES,
+        uploader,
+        stream,
+        evict_pages,
     )?;
     Ok(Hy41GpuExperts { gate, up, down })
 }
@@ -3103,16 +3678,24 @@ fn open_engram(
     Ok(Some(table))
 }
 
+/// Owned per-layer descriptor for the background CPU MoE page-cache pre-warm
+/// sweep (avoids borrowing `Hy41Model::layers` from another thread).
+struct PrewarmLayerInfo {
+    layer: usize,
+    cached_mask: Option<Vec<bool>>,
+}
+
 /// Parallel CPU MoE page-cache pre-warming sweep across `threads` scoped
 /// workers. Returns total bytes warmed. Skips experts already cached in GPU
-/// VRAM (`layer.hot_experts`) and evicts those GPU-cached ranges from the OS
-/// page cache first so cold CPU experts fit comfortably in host RAM with zero
-/// major page faults.
+/// VRAM (`cached_mask`) and, when `evict_pages` is set, evicts those GPU-cached
+/// ranges from the OS page cache first so cold CPU experts fit comfortably in
+/// host RAM with zero major page faults.
 fn prewarm_cpu_moe(
     gguf: &GgufSet,
-    layers: &[Hy41LayerWeights],
+    layers: &[PrewarmLayerInfo],
     n_expert: usize,
     threads: usize,
+    evict_pages: bool,
 ) -> Result<usize> {
     struct WarmItem<'a> {
         name: String,
@@ -3121,21 +3704,19 @@ fn prewarm_cpu_moe(
         cached_mask: Option<Vec<bool>>,
     }
     let mut items: Vec<WarmItem<'_>> = Vec::new();
-    for (l, layer) in layers.iter().enumerate() {
-        if let Some(cpu) = &layer.cpu_experts {
-            let cached_mask = layer.hot_experts.as_ref().map(|hot| {
-                (0..n_expert)
-                    .map(|e| e < hot.state.expert_to_slot.len() && hot.state.expert_to_slot[e] >= 0)
-                    .collect::<Vec<bool>>()
-            });
-            for (suffix, tensor) in [
-                ("ffn_gate_exps.weight", &cpu.gate),
-                ("ffn_up_exps.weight", &cpu.up),
-                ("ffn_down_exps.weight", &cpu.down),
-            ] {
-                let name = format!("blk.{l}.{suffix}");
-                let slice = tensor.as_slice()?;
-                let exp_bytes = if n_expert > 0 { slice.len() / n_expert } else { 0 };
+    for info in layers {
+        let cached_mask = info.cached_mask.clone();
+        for suffix in [
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_down_exps.weight",
+        ] {
+            let name = format!("blk.{}.{suffix}", info.layer);
+            let slice = gguf
+                .tensor_bytes(&name)
+                .with_context(|| format!("failed to access CPU-resident tensor {name}"))?;
+            let exp_bytes = if n_expert > 0 { slice.len() / n_expert } else { 0 };
+            if evict_pages {
                 if let Some(mask) = &cached_mask {
                     for (e, &is_hot) in mask.iter().enumerate() {
                         if is_hot && exp_bytes > 0 {
@@ -3143,13 +3724,13 @@ fn prewarm_cpu_moe(
                         }
                     }
                 }
-                items.push(WarmItem {
-                    name,
-                    slice,
-                    exp_bytes,
-                    cached_mask: cached_mask.clone(),
-                });
             }
+            items.push(WarmItem {
+                name,
+                slice,
+                exp_bytes,
+                cached_mask: cached_mask.clone(),
+            });
         }
     }
     if items.is_empty() {
@@ -3696,6 +4277,11 @@ impl Hy41Model {
         let n_embd = cfg.n_embd;
         let hc = cfg.hc_mult;
         let n_vocab = cfg.n_vocab;
+        // Keep GPU-uploaded GGUF pages warm in the host page cache whenever the
+        // model fits comfortably in RAM; only evict when model files exceed 78%
+        // of host RAM (large Q4_K_M on tight RAM). This makes model swaps fast
+        // because the backbone + hot experts never re-read from disk.
+        let evict_pages = should_evict_pages(&gguf);
 
         let tok_embd_cpu = CpuTensor::from_gguf(Arc::clone(&gguf), "token_embd.weight")
             .context("missing token_embd.weight")?;
@@ -3706,10 +4292,42 @@ impl Hy41Model {
             &MLA_ABSORB_DTYPES,
         )?;
 
-        let output_hc_fn = load_gpu_f32(&gguf, "output_hc_fn.weight", hc * hc * n_embd)?;
-        let output_hc_base = load_gpu_f32(&gguf, "output_hc_base.weight", hc)?;
-        let output_hc_scale = load_gpu_f32(&gguf, "output_hc_scale.weight", 1)?;
-        let output_norm = load_gpu_f32(&gguf, "output_norm.weight", n_embd)?;
+        let load_stream = CudaStream::new().context("creating weight-load CUDA stream")?;
+        let mut uploader = PinnedUploader::with_default_chunk()
+            .context("allocating pinned weight upload staging")?;
+
+        let output_hc_fn = load_gpu_f32(
+            &gguf,
+            "output_hc_fn.weight",
+            hc * hc * n_embd,
+            &mut uploader,
+            &load_stream,
+            evict_pages,
+        )?;
+        let output_hc_base = load_gpu_f32(
+            &gguf,
+            "output_hc_base.weight",
+            hc,
+            &mut uploader,
+            &load_stream,
+            evict_pages,
+        )?;
+        let output_hc_scale = load_gpu_f32(
+            &gguf,
+            "output_hc_scale.weight",
+            1,
+            &mut uploader,
+            &load_stream,
+            evict_pages,
+        )?;
+        let output_norm = load_gpu_f32(
+            &gguf,
+            "output_norm.weight",
+            n_embd,
+            &mut uploader,
+            &load_stream,
+            evict_pages,
+        )?;
         let output_bytes = gguf.tensor_bytes("output.weight")?;
         let mut output_weight_dtype = detect_dtype(
             "output.weight",
@@ -3735,29 +4353,48 @@ impl Hy41Model {
                 output_bytes.len() as f64 / (1024.0 * 1024.0),
                 q8.len() as f64 / (1024.0 * 1024.0)
             );
-            let buf = DeviceBuf::from_slice(&q8)?;
+            let mut buf = DeviceBuf::alloc(q8.len())
+                .context("allocating quantized lm_head weight")?;
+            uploader
+                .upload_slice(&mut buf, 0, &q8, &load_stream)
+                .context("uploading quantized lm_head weight")?;
             output_weight_dtype = GgmlType::Q8_0;
             buf
         } else {
-            DeviceBuf::from_slice(output_bytes)?
+            let mut buf = DeviceBuf::alloc(output_bytes.len())
+                .context("allocating lm_head weight")?;
+            uploader
+                .upload_slice(&mut buf, 0, output_bytes, &load_stream)
+                .context("uploading lm_head weight")?;
+            buf
         };
-        gguf.advise_dontneed_tensor("output.weight");
+        if evict_pages {
+            gguf.advise_dontneed_tensor("output.weight");
+        }
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let compress_backbone_q4k = !opts.keep_backbone_q8;
-        let load_stream = CudaStream::new().context("creating weight-load CUDA stream")?;
         let mut q4_stage = DeviceBuf::alloc(0).context("allocating Q4_K staging placeholder")?;
         for l in 0..cfg.n_layer {
             layers.push(
-                load_layer_weights(&gguf, &cfg, l, compress_backbone_q4k, &mut q4_stage, &load_stream)
-                    .with_context(|| format!("loading layer {l} weights"))?,
+                load_layer_weights(
+                    &gguf,
+                    &cfg,
+                    l,
+                    compress_backbone_q4k,
+                    &mut q4_stage,
+                    &mut uploader,
+                    &load_stream,
+                    evict_pages,
+                )
+                .with_context(|| format!("loading layer {l} weights"))?,
             );
         }
-        // Drain all asynchronous Q4_K -> Q4_K_REPACK conversions before the
-        // temporary staging allocation is released and the model is used.
+        // Drain the Q4_K staging repacks before the temporary staging
+        // allocation is released; remaining pinned uploads finish after the
+        // optional full-layer GPU expert loads below.
         load_stream.sync()?;
         drop(q4_stage);
-        drop(load_stream);
         let (backbone_saved_bytes, backbone_saved_mats) =
             backbone_q4k_saved_stats(&cfg, &layers);
         if backbone_saved_mats > 0 {
@@ -3798,7 +4435,14 @@ impl Hy41Model {
             for l in cfg.n_layer_dense_lead..cfg.n_layer {
                 let moe_index = l.saturating_sub(cfg.n_layer_dense_lead);
                 if moe_index < gpu_moe_layers {
-                    layers[l].gpu_experts = Some(load_gpu_experts(&gguf, &cfg, l)?);
+                    layers[l].gpu_experts = Some(load_gpu_experts(
+                        &gguf,
+                        &cfg,
+                        l,
+                        &mut uploader,
+                        &load_stream,
+                        evict_pages,
+                    )?);
                 } else {
                     let cpu = load_cpu_experts(&gguf, l)?;
                     cpu_moe_bytes += cpu.bytes();
@@ -3806,6 +4450,12 @@ impl Hy41Model {
                 }
             }
         }
+        // Drain all asynchronous pinned uploads before the pinned staging
+        // memory and load stream are released and the model is used.
+        uploader.finish(&load_stream)?;
+        load_stream.sync()?;
+        drop(uploader);
+        drop(load_stream);
 
         let engram_table = open_engram(&cfg, &gguf, opts.engram_cache_mb)?;
 
@@ -3830,7 +4480,9 @@ impl Hy41Model {
         model.cpu_moe_bytes = cpu_moe_bytes;
 
         // Parallel CPU MoE pre-warming eliminates cold NVMe page-fault spikes
-        // on the first prefill/decode passes.
+        // on the first prefill/decode passes. It runs on a detached background
+        // thread so `Hy41Model::load` returns immediately (fast `/health`) and
+        // pages are warmed while the server finishes startup.
         if !opts.no_prewarm && cpu_moe_bytes > 0 {
             let threads = if opts.cpu_threads > 0 {
                 opts.cpu_threads
@@ -3840,15 +4492,60 @@ impl Hy41Model {
                     .unwrap_or(1)
             }
             .clamp(1, 16);
-            let t0 = std::time::Instant::now();
-            let warmed_bytes = prewarm_cpu_moe(&gguf, &model.layers, cfg.n_expert, threads)?;
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            tracing::info!(
-                prewarm_threads = threads,
-                prewarm_ms = ms,
-                prewarm_gb = warmed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                "Hy4.1-flash CPU MoE pre-warm complete"
-            );
+            let infos: Vec<PrewarmLayerInfo> = model
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(l, layer)| {
+                    layer.cpu_experts.as_ref()?;
+                    let cached_mask = layer.hot_experts.as_ref().map(|hot| {
+                        (0..cfg.n_expert)
+                            .map(|e| {
+                                e < hot.state.expert_to_slot.len()
+                                    && hot.state.expert_to_slot[e] >= 0
+                            })
+                            .collect::<Vec<bool>>()
+                    });
+                    Some(PrewarmLayerInfo {
+                        layer: l,
+                        cached_mask,
+                    })
+                })
+                .collect();
+            if !infos.is_empty() {
+                let gguf_bg = Arc::clone(&gguf);
+                let n_expert = cfg.n_expert;
+                let bg_threads = threads.min(4).max(1);
+                match std::thread::Builder::new()
+                    .name("hy41-prewarm".to_string())
+                    .spawn(move || {
+                        let t0 = std::time::Instant::now();
+                        match prewarm_cpu_moe(&gguf_bg, &infos, n_expert, bg_threads, evict_pages) {
+                            Ok(warmed_bytes) => {
+                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                tracing::info!(
+                                    prewarm_threads = bg_threads,
+                                    prewarm_ms = ms,
+                                    prewarm_gb = warmed_bytes as f64
+                                        / (1024.0 * 1024.0 * 1024.0),
+                                    "Hy4.1-flash CPU MoE pre-warm complete"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "Hy4.1-flash CPU MoE pre-warm failed"
+                                );
+                            }
+                        }
+                    }) {
+                    Ok(_handle) => {} // detached background thread
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "failed to spawn Hy4.1-flash CPU MoE pre-warm thread"
+                    ),
+                }
+            }
         }
 
         let gpu_non_expert_mib = (model.vram_bytes.saturating_sub(
@@ -3878,6 +4575,7 @@ impl Hy41Model {
             avx512_vnni = CpuMoePool::has_avx512_vnni(),
             engram_backend = if model.engram_table.is_some() { "nvme-pread" } else { "none" },
             engram_cache_mb = opts.engram_cache_mb,
+            keep_gpu_pages_in_ram = !evict_pages,
             total_vram_mib = model.vram_bytes as f64 / (1024.0 * 1024.0),
             "Hy4.1-flash hybrid placement ready"
         );
@@ -4211,73 +4909,91 @@ impl Hy41Model {
                     }
                 }
 
-                if let Some(profile) = opts.hot_experts.as_ref() {
-                    let effective_counts = profile.effective_counts();
-                    for &l in &moe_layers {
-                        let n_slots = slots_per_layer[l];
-                        if n_slots == 0 {
-                            continue;
+                if slots_per_layer.iter().any(|&s| s > 0) {
+                    // One shared double-buffered pinned uploader for all layers
+                    // so initial hot-expert uploads stream at full PCIe DMA
+                    // bandwidth with CPU packing overlapped.
+                    let mut uploader = PinnedUploader::with_default_chunk()
+                        .context("allocating pinned upload staging for hot expert cache")?;
+                    if let Some(profile) = opts.hot_experts.as_ref() {
+                        let effective_counts = profile.effective_counts();
+                        for &l in &moe_layers {
+                            let n_slots = slots_per_layer[l];
+                            if n_slots == 0 {
+                                continue;
+                            }
+                            let order = sorted_experts_by_count(&effective_counts[l]);
+                            let top_experts: Vec<usize> =
+                                order.into_iter().take(n_slots).collect();
+                            // Seed calibrated slots with a light prior (2) and
+                            // cold experts with 0 so token #1 starts warm while
+                            // real prompt prefills (n_tokens >= 32) can quickly
+                            // adapt slots to the active conversation's local hot
+                            // experts.
+                            let mut prior_hits = vec![0u64; n_expert];
+                            for &e in &top_experts {
+                                prior_hits[e] = 2;
+                            }
+                            let stream_ref = &model.stream;
+                            let layer = &mut model.layers[l];
+                            let cpu = layer
+                                .cpu_experts
+                                .as_ref()
+                                .ok_or_else(|| anyhow!("layer {l}: missing CPU experts"))?;
+                            let mut cache =
+                                HotExpertLayerCache::new_from_cpu_with_experts_pinned(
+                                    n_expert,
+                                    n_slots,
+                                    &top_experts,
+                                    &prior_hits,
+                                    cpu,
+                                    n_latent,
+                                    n_ff_exp,
+                                    &mut uploader,
+                                    stream_ref,
+                                )
+                                .with_context(|| {
+                                    format!("layer {l}: building calibrated hot expert cache")
+                                })?;
+                            // Protect the top 55% workhorse slots from adaptive
+                            // eviction during decode while keeping 45% adaptive.
+                            let core_slots = (n_slots * 55) / 100;
+                            cache
+                                .state
+                                .configure_prior(&effective_counts[l], core_slots);
+                            layer.hot_experts = Some(cache);
                         }
-                        let order = sorted_experts_by_count(&effective_counts[l]);
-                        let top_experts: Vec<usize> = order.into_iter().take(n_slots).collect();
-                        // Seed calibrated slots with a light prior (2) and cold
-                        // experts with 0 so token #1 starts warm while real
-                        // prompt prefills (n_tokens >= 32) can quickly adapt
-                        // slots to the active conversation's local hot experts.
-                        let mut prior_hits = vec![0u64; n_expert];
-                        for &e in &top_experts {
-                            prior_hits[e] = 2;
+                    } else {
+                        for &l in &moe_layers {
+                            let n_slots = slots_per_layer[l];
+                            if n_slots == 0 {
+                                continue;
+                            }
+                            let stream_ref = &model.stream;
+                            let layer = &mut model.layers[l];
+                            let cpu = layer
+                                .cpu_experts
+                                .as_ref()
+                                .ok_or_else(|| anyhow!("layer {l}: missing CPU experts"))?;
+                            let initial: Vec<usize> = (0..n_slots).collect();
+                            let hits = vec![0u64; n_expert];
+                            let cache =
+                                HotExpertLayerCache::new_from_cpu_with_experts_pinned(
+                                    n_expert,
+                                    n_slots,
+                                    &initial,
+                                    &hits,
+                                    cpu,
+                                    n_latent,
+                                    n_ff_exp,
+                                    &mut uploader,
+                                    stream_ref,
+                                )
+                                .with_context(|| format!("layer {l}: building hot expert cache"))?;
+                            layer.hot_experts = Some(cache);
                         }
-                        let stream_ref = &model.stream;
-                        let layer = &mut model.layers[l];
-                        let cpu = layer
-                            .cpu_experts
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("layer {l}: missing CPU experts"))?;
-                        let mut cache = HotExpertLayerCache::new_from_cpu_with_experts(
-                            n_expert,
-                            n_slots,
-                            &top_experts,
-                            &prior_hits,
-                            cpu,
-                            n_latent,
-                            n_ff_exp,
-                            stream_ref,
-                        )
-                        .with_context(|| {
-                            format!("layer {l}: building calibrated hot expert cache")
-                        })?;
-                        // Protect the top 55% workhorse slots from adaptive
-                        // eviction during decode while keeping 45% adaptive.
-                        let core_slots = (n_slots * 55) / 100;
-                        cache
-                            .state
-                            .configure_prior(&effective_counts[l], core_slots);
-                        layer.hot_experts = Some(cache);
                     }
-                } else if slots_per_layer.iter().any(|&s| s > 0) {
-                    for &l in &moe_layers {
-                        let n_slots = slots_per_layer[l];
-                        if n_slots == 0 {
-                            continue;
-                        }
-                        let stream_ref = &model.stream;
-                        let layer = &mut model.layers[l];
-                        let cpu = layer
-                            .cpu_experts
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("layer {l}: missing CPU experts"))?;
-                        let cache = HotExpertLayerCache::new_from_cpu(
-                            n_expert,
-                            n_slots,
-                            cpu,
-                            n_latent,
-                            n_ff_exp,
-                            stream_ref,
-                        )
-                        .with_context(|| format!("layer {l}: building hot expert cache"))?;
-                        layer.hot_experts = Some(cache);
-                    }
+                    uploader.finish(&model.stream)?;
                 }
 
                 let hot_slots: Vec<usize> = moe_layers

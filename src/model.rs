@@ -14,6 +14,7 @@ use crate::cuda_ffi::{
 };
 use crate::dflash2::{DFlash2Drafter, DFlashKvSnapshot};
 use crate::gguf::GgufFile;
+use crate::hy41_model::PinnedUploader;
 use crate::kv_cache::{default_kv_page_size, HybridKvCache, HybridKvSnapshot};
 use crate::types::{GgmlType, KvDtype, ModelConfig, SamplingParams};
 
@@ -368,7 +369,13 @@ fn tensor_exists(gguf: &GgufFile, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn load_f32_tensor(gguf: &GgufFile, name: &str, n_elems: usize) -> Result<DeviceBuf> {
+fn load_f32_tensor(
+    gguf: &GgufFile,
+    name: &str,
+    n_elems: usize,
+    uploader: &mut PinnedUploader,
+    stream: &CudaStream,
+) -> Result<DeviceBuf> {
     tensor_exists(gguf, name)?;
     let bytes = gguf
         .tensor_bytes(name)
@@ -381,7 +388,12 @@ fn load_f32_tensor(gguf: &GgufFile, name: &str, n_elems: usize) -> Result<Device
         "tensor {name}: expected {expected} F32 bytes for {n_elems} elements, got {}",
         bytes.len()
     );
-    DeviceBuf::from_slice(bytes)
+    let mut buf = DeviceBuf::alloc(bytes.len())
+        .with_context(|| format!("allocating GPU buffer for {name}"))?;
+    uploader
+        .upload_tensor(&mut buf, 0, bytes, stream)
+        .with_context(|| format!("uploading {name}"))?;
+    Ok(buf)
 }
 
 fn detect_quant_dtype(
@@ -408,13 +420,19 @@ fn load_quant_tensor(
     name: &str,
     n_elems: usize,
     allowed: &[GgmlType],
+    uploader: &mut PinnedUploader,
+    stream: &CudaStream,
 ) -> Result<(DeviceBuf, GgmlType)> {
     tensor_exists(gguf, name)?;
     let bytes = gguf
         .tensor_bytes(name)
         .with_context(|| format!("failed to access tensor bytes for {name}"))?;
     let dtype = detect_quant_dtype(name, bytes.len(), n_elems, allowed)?;
-    let buf = DeviceBuf::from_slice(bytes)?;
+    let mut buf = DeviceBuf::alloc(bytes.len())
+        .with_context(|| format!("allocating GPU buffer for {name}"))?;
+    uploader
+        .upload_tensor(&mut buf, 0, bytes, stream)
+        .with_context(|| format!("uploading {name}"))?;
     Ok((buf, dtype))
 }
 
@@ -444,6 +462,7 @@ fn load_and_repack_quant_tensor(
     n_out: usize,
     k_in: usize,
     staging: &mut Option<DeviceBuf>,
+    uploader: &mut PinnedUploader,
     stream: &CudaStream,
 ) -> Result<(DeviceBuf, GgmlType)> {
     tensor_exists(gguf, name)?;
@@ -462,7 +481,8 @@ fn load_and_repack_quant_tensor(
         let rep_dtype = repacked.unwrap();
         ensure_staging(staging, bytes.len(), stream)?;
         let st = staging.as_mut().unwrap();
-        st.copy_from_host_on(bytes, stream.raw())
+        uploader
+            .upload_slice(st, 0, bytes, stream)
             .with_context(|| format!("uploading {name} to repack staging"))?;
         let mut dst = DeviceBuf::alloc(repack_bytes)
             .with_context(|| format!("allocating repacked weight {name} ({repack_bytes} bytes)"))?;
@@ -470,7 +490,11 @@ fn load_and_repack_quant_tensor(
             .with_context(|| format!("repacking weight {name} ({dtype:?} -> {rep_dtype:?})"))?;
         Ok((dst, rep_dtype))
     } else {
-        let buf = DeviceBuf::from_slice(bytes)?;
+        let mut buf = DeviceBuf::alloc(bytes.len())
+            .with_context(|| format!("allocating weight {name} ({} bytes)", bytes.len()))?;
+        uploader
+            .upload_slice(&mut buf, 0, bytes, stream)
+            .with_context(|| format!("uploading weight {name}"))?;
         Ok((buf, dtype))
     }
 }
@@ -635,36 +659,57 @@ impl MuseGlimmerModel {
         let attn_dim = checked_elems(n_head, head_dim, "attn_dim")?;
         let kv_dim = checked_elems(n_head_kv, head_dim, "kv_dim")?;
 
+        // Reusable temporary staging for load-time GPU weight repacking; max
+        // size ~105 MiB (largest raw ffn_down tensor), dropped after sync.
+        // All weight H2D copies stream through a double-buffered pinned
+        // uploader (2 x 32 MiB) on the same stream for full PCIe DMA speed.
+        let repack_stream =
+            CudaStream::new().context("creating load-time weight-repack stream")?;
+        let mut uploader = PinnedUploader::with_default_chunk()
+            .context("allocating pinned weight upload staging")?;
+
         let (tok_embd, tok_dtype) = load_quant_tensor(
             gguf,
             "token_embd.weight",
             checked_elems(n_vocab, n_embd, "token_embd")?,
             &[GgmlType::Q8_0],
+            &mut uploader,
+            &repack_stream,
         )?;
         ensure!(
             tok_dtype == GgmlType::Q8_0,
             "token_embd.weight must be Q8_0, got {tok_dtype:?}"
         );
 
-        let output_norm = load_f32_tensor(gguf, "output_norm.weight", n_embd)?;
+        let output_norm = load_f32_tensor(
+            gguf,
+            "output_norm.weight",
+            n_embd,
+            &mut uploader,
+            &repack_stream,
+        )?;
         let embd_elems = checked_elems(n_vocab, n_embd, "output weight")?;
         let (output_weight, output_dtype) = load_quant_tensor(
             gguf,
             "output.weight",
             embd_elems,
             &QUANT_LINEAR_DTYPES,
+            &mut uploader,
+            &repack_stream,
         )?;
 
-        // Reusable temporary staging for load-time GPU weight repacking; max
-        // size ~105 MiB (largest raw ffn_down tensor), dropped after sync.
-        let repack_stream =
-            CudaStream::new().context("creating load-time weight-repack stream")?;
         let mut staging: Option<DeviceBuf> = None;
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let p = format!("blk.{il}");
-            let attn_norm = load_f32_tensor(gguf, &format!("{p}.attn_norm.weight"), n_embd)?;
+            let attn_norm = load_f32_tensor(
+                gguf,
+                &format!("{p}.attn_norm.weight"),
+                n_embd,
+                &mut uploader,
+                &repack_stream,
+            )?;
 
             let q_name = format!("{p}.attn_q.weight");
             let k_name = format!("{p}.attn_k.weight");
@@ -712,21 +757,14 @@ impl MuseGlimmerModel {
                 );
                 let total_raw = q_bytes.len() + k_bytes.len() + v_bytes.len() + gate_bytes.len();
                 ensure_staging(&mut staging, total_raw, &repack_stream)?;
-                {
-                    let st = staging.as_mut().unwrap();
-                    st.copy_from_host_at_on(0, q_bytes, repack_stream.raw())?;
-                    st.copy_from_host_at_on(q_bytes.len(), k_bytes, repack_stream.raw())?;
-                    st.copy_from_host_at_on(
-                        q_bytes.len() + k_bytes.len(),
-                        v_bytes,
-                        repack_stream.raw(),
-                    )?;
-                    st.copy_from_host_at_on(
-                        q_bytes.len() + k_bytes.len() + v_bytes.len(),
-                        gate_bytes,
-                        repack_stream.raw(),
-                    )?;
-                }
+                uploader
+                    .upload_segments(
+                        staging.as_mut().unwrap(),
+                        0,
+                        [q_bytes, k_bytes, v_bytes, gate_bytes],
+                        &repack_stream,
+                    )
+                    .with_context(|| format!("layer {il}: uploading fused QKVG weights"))?;
                 let mut qkvg_buf = DeviceBuf::alloc(qkvg_repack_bytes).with_context(|| {
                     format!(
                         "allocating fused QKVG weight for layer {il} ({qkvg_repack_bytes} bytes)"
@@ -759,6 +797,7 @@ impl MuseGlimmerModel {
                     attn_dim,
                     n_embd,
                     &mut staging,
+                    &mut uploader,
                     &repack_stream,
                 )?;
                 let (attn_k, attn_k_dtype) = load_and_repack_quant_tensor(
@@ -767,6 +806,7 @@ impl MuseGlimmerModel {
                     kv_dim,
                     n_embd,
                     &mut staging,
+                    &mut uploader,
                     &repack_stream,
                 )?;
                 let (attn_v, attn_v_dtype) = load_and_repack_quant_tensor(
@@ -775,6 +815,7 @@ impl MuseGlimmerModel {
                     kv_dim,
                     n_embd,
                     &mut staging,
+                    &mut uploader,
                     &repack_stream,
                 )?;
                 let (attn_gate, attn_gate_dtype) = load_and_repack_quant_tensor(
@@ -783,6 +824,7 @@ impl MuseGlimmerModel {
                     attn_dim,
                     n_embd,
                     &mut staging,
+                    &mut uploader,
                     &repack_stream,
                 )?;
                 (
@@ -798,25 +840,50 @@ impl MuseGlimmerModel {
                 )
             };
 
-            let attn_q_norm = load_f32_tensor(gguf, &format!("{p}.attn_q_norm.weight"), head_dim)?;
-            let attn_k_norm = load_f32_tensor(gguf, &format!("{p}.attn_k_norm.weight"), head_dim)?;
+            let attn_q_norm = load_f32_tensor(
+                gguf,
+                &format!("{p}.attn_q_norm.weight"),
+                head_dim,
+                &mut uploader,
+                &repack_stream,
+            )?;
+            let attn_k_norm = load_f32_tensor(
+                gguf,
+                &format!("{p}.attn_k_norm.weight"),
+                head_dim,
+                &mut uploader,
+                &repack_stream,
+            )?;
             let (attn_output, attn_output_dtype) = load_and_repack_quant_tensor(
                 gguf,
                 &format!("{p}.attn_output.weight"),
                 n_embd,
                 attn_dim,
                 &mut staging,
+                &mut uploader,
                 &repack_stream,
             )?;
-            let post_attention_norm =
-                load_f32_tensor(gguf, &format!("{p}.post_attention_norm.weight"), n_embd)?;
-            let ffn_norm = load_f32_tensor(gguf, &format!("{p}.ffn_norm.weight"), n_embd)?;
+            let post_attention_norm = load_f32_tensor(
+                gguf,
+                &format!("{p}.post_attention_norm.weight"),
+                n_embd,
+                &mut uploader,
+                &repack_stream,
+            )?;
+            let ffn_norm = load_f32_tensor(
+                gguf,
+                &format!("{p}.ffn_norm.weight"),
+                n_embd,
+                &mut uploader,
+                &repack_stream,
+            )?;
             let (ffn_gate, ffn_gate_dtype) = load_and_repack_quant_tensor(
                 gguf,
                 &format!("{p}.ffn_gate.weight"),
                 n_ff,
                 n_embd,
                 &mut staging,
+                &mut uploader,
                 &repack_stream,
             )?;
             let (ffn_up, ffn_up_dtype) = load_and_repack_quant_tensor(
@@ -825,6 +892,7 @@ impl MuseGlimmerModel {
                 n_ff,
                 n_embd,
                 &mut staging,
+                &mut uploader,
                 &repack_stream,
             )?;
             let (ffn_down, ffn_down_dtype) = load_and_repack_quant_tensor(
@@ -833,10 +901,16 @@ impl MuseGlimmerModel {
                 n_embd,
                 n_ff,
                 &mut staging,
+                &mut uploader,
                 &repack_stream,
             )?;
-            let post_ffw_norm =
-                load_f32_tensor(gguf, &format!("{p}.post_ffw_norm.weight"), n_embd)?;
+            let post_ffw_norm = load_f32_tensor(
+                gguf,
+                &format!("{p}.post_ffw_norm.weight"),
+                n_embd,
+                &mut uploader,
+                &repack_stream,
+            )?;
 
             layers.push(LayerWeights {
                 attn_norm,
@@ -865,10 +939,15 @@ impl MuseGlimmerModel {
             });
         }
 
-        // Finish all pending repacks and release the temporary staging buffer.
+        // Finish all pending repacks/uploads and release the temporary staging
+        // buffers (the pinned uploader must not be dropped with DMA in flight).
         repack_stream
             .sync()
             .context("syncing load-time weight-repack stream")?;
+        uploader
+            .finish(&repack_stream)
+            .context("waiting for pinned weight uploads")?;
+        drop(uploader);
         drop(staging);
 
         Self::from_raw_weights_with_options(

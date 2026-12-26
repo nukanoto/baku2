@@ -327,10 +327,37 @@ pub struct SafetensorsFile {
     tensors: HashMap<String, SafetensorInfo>,
 }
 
+/// Host RAM below which dropping the drafter mapping evicts its pages; on
+/// hosts with at least 64 GiB the ~1.6 GiB `dfly2.1.safetensors` is kept warm
+/// in the page cache so the next model swap reloads it without disk I/O.
+#[cfg(target_os = "linux")]
+const KEEP_WARM_MIN_HOST_RAM_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Total host RAM from `/proc/meminfo` (`MemTotal`), or `None` if unreadable.
+#[cfg(target_os = "linux")]
+fn linux_host_mem_total_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
+}
+
 impl Drop for SafetensorsFile {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         {
+            if linux_host_mem_total_bytes()
+                .map(|total| total >= KEEP_WARM_MIN_HOST_RAM_BYTES)
+                .unwrap_or(false)
+            {
+                // Plenty of host RAM: keep the drafter weights warm in the page
+                // cache so reloading on a model swap skips disk reads.
+                return;
+            }
             use std::os::unix::io::AsRawFd;
             extern "C" {
                 fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
