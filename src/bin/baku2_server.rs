@@ -485,8 +485,9 @@ fn image_from_responses_part(part: &Value) -> Option<Result<Vec<u8>, String>> {
     None
 }
 
-fn content_parts_into_text_and_images(
+fn content_parts_into_text_and_images_from(
     parts: Vec<ContentPart>,
+    base_idx: usize,
 ) -> Result<(String, Vec<Vec<u8>>), String> {
     let mut out = String::new();
     let mut images: Vec<Vec<u8>> = Vec::new();
@@ -494,13 +495,13 @@ fn content_parts_into_text_and_images(
     for part in parts {
         if let Some(url) = part.image_url.as_ref() {
             let bytes = decode_image_url_field(url)?;
-            let idx = images.len();
+            let idx = base_idx + images.len();
             images.push(bytes);
             out.push_str(&hy41_image_placeholder(idx));
             last_was_text = false;
         } else if let Some(src) = part.source.as_ref() {
             let bytes = decode_image_source(src)?;
-            let idx = images.len();
+            let idx = base_idx + images.len();
             images.push(bytes);
             out.push_str(&hy41_image_placeholder(idx));
             last_was_text = false;
@@ -518,11 +519,18 @@ fn content_parts_into_text_and_images(
 }
 
 impl MessageContent {
-    fn into_text_and_images(self) -> Result<(String, Vec<Vec<u8>>), String> {
+    fn into_text_and_images_from(self, base_idx: usize) -> Result<(String, Vec<Vec<u8>>), String> {
         match self {
             MessageContent::Text(s) => Ok((s, Vec::new())),
-            MessageContent::Parts(parts) => content_parts_into_text_and_images(parts),
+            MessageContent::Parts(parts) => {
+                content_parts_into_text_and_images_from(parts, base_idx)
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn into_text_and_images(self) -> Result<(String, Vec<Vec<u8>>), String> {
+        self.into_text_and_images_from(0)
     }
 
     #[cfg(test)]
@@ -777,10 +785,11 @@ fn incoming_tool_call_to_input(tc: IncomingToolCall) -> Option<ToolCallInput> {
 
 fn chat_message_to_input(
     msg: ChatMessage,
+    base_idx: usize,
 ) -> Result<(ChatMessageInput, Vec<Vec<u8>>), String> {
     let (content, images) = match msg.content {
         Some(c) => {
-            let (text, images) = c.into_text_and_images()?;
+            let (text, images) = c.into_text_and_images_from(base_idx)?;
             (Some(text), images)
         }
         None => (None, Vec::new()),
@@ -810,7 +819,8 @@ fn chat_messages_to_inputs(
     let mut inputs = Vec::with_capacity(messages.len());
     let mut images = Vec::new();
     for msg in messages {
-        let (input, imgs) = chat_message_to_input(msg)?;
+        let base_idx = images.len();
+        let (input, imgs) = chat_message_to_input(msg, base_idx)?;
         inputs.push(input);
         images.extend(imgs);
     }
@@ -4506,7 +4516,7 @@ mod tests {
         assert_eq!(req.messages.len(), 4);
         assert!(req.messages[2].content.is_none());
         let (input, images) =
-            chat_message_to_input(req.messages.into_iter().nth(2).unwrap()).unwrap();
+            chat_message_to_input(req.messages.into_iter().nth(2).unwrap(), 0).unwrap();
         assert!(images.is_empty());
         assert_eq!(input.role, "assistant");
         assert!(input.content.is_none());
