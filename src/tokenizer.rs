@@ -50,7 +50,12 @@ pub struct BpeTokenizer {
     pad_id: u32,
     /// Token ids that are special/control tokens (skipped when decoding).
     special_ids: HashSet<u32>,
-    /// Special token strings indexed by their first character, longest first.
+    /// Token ids marked `GGML_TOKEN_TYPE_USER_DEFINED` (type 4, e.g. Hy4.1's
+    /// `<think:opensource>` / `<tool_call:opensource>` / `<arg_key:opensource>`):
+    /// matched atomically before BPE during `encode`, and emitted verbatim as
+    /// UTF-8 bytes during `decode`.
+    user_defined_ids: HashSet<u32>,
+    /// Special / user-defined token strings indexed by their first character, longest first.
     special_by_first: HashMap<char, Vec<(String, u32)>>,
     /// Memoized tokenization of pre-tokenized pieces.
     cache: Mutex<HashMap<String, Vec<u32>>>,
@@ -178,8 +183,11 @@ impl BpeTokenizer {
             }
         }
 
-        // Identify special tokens.
+        // Identify special/control tokens (GGML types 2/3) and user-defined
+        // atomic tokens (GGML type 4, such as Hy4.1's `<think:opensource>` and
+        // `<tool_call:opensource>` markers).
         let mut special_ids: HashSet<u32> = HashSet::new();
+        let mut user_defined_ids: HashSet<u32> = HashSet::new();
         special_ids.insert(bos_id);
         special_ids.insert(eos_id);
         special_ids.insert(eot_id);
@@ -187,21 +195,22 @@ impl BpeTokenizer {
 
         for (idx, tok) in tokens.iter().enumerate() {
             let id = idx as u32;
-            let is_control = token_types
-                .as_ref()
-                .and_then(|tt| tt.get(idx))
-                .map(|&t| t == 2 || t == 3)
-                .unwrap_or(false);
+            let tt = token_types.as_ref().and_then(|v| v.get(idx)).copied().unwrap_or(0);
+            let is_control = tt == 2 || tt == 3;
+            let is_user_defined = tt == 4;
             let looks_special = is_angle_special(tok);
             if is_control || looks_special {
                 special_ids.insert(id);
+            } else if is_user_defined {
+                user_defined_ids.insert(id);
             }
         }
 
-        // Collect special token strings for scanning, with canonical fallbacks
-        // for the four primary special ids when they are absent from the vocab.
+        // Collect special & user-defined token strings for atomic pre-BPE
+        // scanning, with canonical fallbacks for the four primary special ids
+        // when they are absent from the vocab.
         let mut special_entries: HashMap<String, u32> = HashMap::new();
-        for &id in &special_ids {
+        for &id in special_ids.iter().chain(user_defined_ids.iter()) {
             if let Some(Some(s)) = tokens.get(id as usize).map(|s| {
                 if s.is_empty() {
                     None
@@ -249,6 +258,7 @@ impl BpeTokenizer {
             eot_id,
             pad_id,
             special_ids,
+            user_defined_ids,
             special_by_first,
             cache: Mutex::new(HashMap::new()),
         }
@@ -372,6 +382,10 @@ impl BpeTokenizer {
         let Some(s) = self.vocab.get(token as usize) else {
             return;
         };
+        if self.user_defined_ids.contains(&token) {
+            out.extend_from_slice(s.as_bytes());
+            return;
+        }
         for ch in s.chars() {
             if let Some(&b) = self.byte_decoder.get(&ch) {
                 out.push(b);
@@ -1366,5 +1380,56 @@ mod tests {
         assert_eq!(encoded[0], special_id);
         assert_eq!(tok.decode(&encoded), "hello");
         assert!(tok.is_special_token(special_id));
+    }
+
+    #[test]
+    fn user_defined_type4_tokens_encode_atomically_and_decode_verbatim() {
+        let mut tokens = byte_tokens();
+        let mut types = vec![1u32; tokens.len()];
+        let think_id = tokens.len() as u32;
+        tokens.push("<think:opensource>".to_string());
+        types.push(4);
+        let tc_begin_id = tokens.len() as u32;
+        tokens.push("<tool_call:opensource>".to_string());
+        types.push(4);
+        let argk_id = tokens.len() as u32;
+        tokens.push("<arg_key:opensource>".to_string());
+        types.push(4);
+        let argv_id = tokens.len() as u32;
+        tokens.push("<arg_value:opensource>".to_string());
+        types.push(4);
+        let bos = tokens.len() as u32;
+        tokens.push("<｜hy_start:opensource｜>".to_string());
+        types.push(3);
+        let eos = tokens.len() as u32;
+        tokens.push("<｜hy_end:opensource｜>".to_string());
+        types.push(3);
+
+        let tok = BpeTokenizer::build(
+            tokens,
+            Vec::new(),
+            bos,
+            eos,
+            eos,
+            eos,
+            Some(types),
+            PreTokenizer::HyV4,
+        );
+
+        let s = "<｜hy_start:opensource｜><think:opensource>hi<tool_call:opensource>fn<arg_key:opensource>k<arg_value:opensource>v";
+        let ids = tok.encode(s, false);
+        assert_eq!(ids[0], bos);
+        assert_eq!(ids[1], think_id);
+        assert!(ids.contains(&tc_begin_id));
+        assert!(ids.contains(&argk_id));
+        assert!(ids.contains(&argv_id));
+        assert!(!tok.is_special_token(think_id));
+        assert!(!tok.is_special_token(tc_begin_id));
+        assert_eq!(tok.decode_token(think_id), "<think:opensource>");
+        assert_eq!(tok.decode_token(tc_begin_id), "<tool_call:opensource>");
+        assert_eq!(
+            tok.decode(&ids),
+            "<think:opensource>hi<tool_call:opensource>fn<arg_key:opensource>k<arg_value:opensource>v"
+        );
     }
 }

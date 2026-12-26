@@ -783,10 +783,24 @@ fn parse_hy41_tool_call_body(
                 .unwrap_or(body.len()),
         };
         let key = body[key_content_start..key_end].trim().to_string();
-        let Some(rel_val_begin) = body[key_end..].find(ARGVALUE_BEGIN) else {
-            break;
+        let after_key_tag = if body[key_end..].starts_with(ARGKEY_END) {
+            key_end + ARGKEY_END.len()
+        } else {
+            key_end
         };
-        let val_content_start = key_end + rel_val_begin + ARGVALUE_BEGIN.len();
+        let tail_after_key = &body[after_key_tag..];
+        let next_key_rel = tail_after_key.find(ARGKEY_BEGIN);
+        let next_val_begin_rel = tail_after_key.find(ARGVALUE_BEGIN);
+        let next_val_end_rel = tail_after_key.find(ARGVALUE_END);
+        let val_content_start = match (next_val_begin_rel, next_val_end_rel, next_key_rel) {
+            (Some(vb), _, nk) if nk.map_or(true, |k| vb < k) => {
+                after_key_tag + vb + ARGVALUE_BEGIN.len()
+            }
+            // Tolerate omitted `<arg_value:opensource>` when `</arg_value:opensource>`
+            // still closes the value right after `</arg_key:opensource>`.
+            (_, Some(ve), nk) if nk.map_or(true, |k| ve < k) => after_key_tag,
+            _ => break,
+        };
         let after_val = &body[val_content_start..];
         let (raw_val, next_cursor) = match after_val.find(ARGVALUE_END) {
             Some(rel_end) => {
@@ -1011,14 +1025,22 @@ impl Hy41Parser {
 
             let Some(begin_pos) = find_subslice(&self.tool_buf, TOOLCALL_BEGIN.as_bytes())
             else {
-                let markers: [&[u8]; 2] =
-                    [TOOLCALL_BEGIN.as_bytes(), TOOLCALLS_END.as_bytes()];
-                let hold = partial_marker_hold(&self.tool_buf, &markers);
-                let emit_len = self.tool_buf.len() - hold;
-                if emit_len > 0 {
-                    emit_non_whitespace(&self.tool_buf[..emit_len], &mut delta.content);
-                    self.tool_buf.drain(..emit_len);
+                // If the model omitted `<tool_call:opensource>` inside
+                // `<tool_calls:opensource>` but emitted `</tool_call:opensource>`,
+                // recover the tool call instead of leaking raw XML as content.
+                if let Some(end_pos) = find_subslice(&self.tool_buf, TOOLCALL_END.as_bytes()) {
+                    let body = String::from_utf8_lossy(&self.tool_buf[..end_pos]).into_owned();
+                    if self.looks_like_bare_tool_call(&body) {
+                        self.parse_and_emit_call(&body, delta);
+                    } else {
+                        emit_non_whitespace(&self.tool_buf[..end_pos], &mut delta.content);
+                    }
+                    self.tool_buf.drain(..end_pos + TOOLCALL_END.len());
+                    continue;
                 }
+                // Keep buffering inside `<tool_calls:opensource>` until
+                // `<tool_call:opensource>`, `</tool_call:opensource>`,
+                // `</tool_calls:opensource>`, or `finish()`.
                 return;
             };
 
@@ -1042,13 +1064,40 @@ impl Hy41Parser {
         }
     }
 
+    fn looks_like_bare_tool_call(&self, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.contains(ARGKEY_BEGIN) || trimmed.contains(ARGVALUE_BEGIN) {
+            return true;
+        }
+        self.tools.iter().any(|t| t.name == trimmed)
+    }
+
     fn process_tool_prefix(&mut self, mut bytes: &[u8], delta: &mut ParsedDelta) {
         loop {
             if bytes.is_empty() {
                 break;
             }
             let Some(begin_pos) = find_subslice(bytes, TOOLCALL_BEGIN.as_bytes()) else {
-                emit_non_whitespace(bytes, &mut delta.content);
+                // Recover bare tool call(s) when `<tool_call:opensource>` was omitted.
+                if let Some(end_pos) = find_subslice(bytes, TOOLCALL_END.as_bytes()) {
+                    let body = String::from_utf8_lossy(&bytes[..end_pos]).into_owned();
+                    if self.looks_like_bare_tool_call(&body) {
+                        self.parse_and_emit_call(&body, delta);
+                    } else {
+                        emit_non_whitespace(&bytes[..end_pos], &mut delta.content);
+                    }
+                    bytes = &bytes[end_pos + TOOLCALL_END.len()..];
+                    continue;
+                }
+                let body = String::from_utf8_lossy(bytes).into_owned();
+                if self.looks_like_bare_tool_call(&body) {
+                    self.parse_and_emit_call(&body, delta);
+                } else {
+                    emit_non_whitespace(bytes, &mut delta.content);
+                }
                 break;
             };
             if begin_pos > 0 {
@@ -1657,5 +1706,40 @@ mod tests {
         assert_eq!(mm.mrope_pos, vec![[0, 0, 0], [1, 1, 1]]);
         assert_eq!(mm.next_rope_pos, 2);
         assert!(mm.image_spans.is_empty());
+    }
+
+    #[test]
+    fn parser_recovers_omitted_toolcall_begin_and_argvalue_begin() {
+        let tools = vec![ToolDefinition {
+            name: "mcp__cua_repl__js".to_string(),
+            description: None,
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"},
+                    "title": {"type": "string"}
+                }
+            }),
+        }];
+        let mut parser = Hy41Parser::new(&tools, "no_think");
+        let stream = "<tool_calls:opensource>mcp__cua_repl__js<arg_key:opensource>code</arg_key:opensource>await cua.getState();</arg_value:opensource><arg_key:opensource>title</arg_key:opensource>画面とアプリの一覧を確認する</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        for ch in stream.chars() {
+            let s = ch.to_string();
+            let d = parser.push_token(0, &s, s.as_bytes(), false);
+            content.push_str(&d.content);
+            calls.extend(d.tool_calls);
+        }
+        let tail = parser.finish();
+        content.push_str(&tail.content);
+        calls.extend(tail.tool_calls);
+
+        assert!(content.is_empty(), "unexpected raw content leaked: {content:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "mcp__cua_repl__js");
+        let parsed: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(parsed["code"], "await cua.getState();");
+        assert_eq!(parsed["title"], "画面とアプリの一覧を確認する");
     }
 }
