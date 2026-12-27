@@ -13,6 +13,9 @@ use clap::Parser;
 
 use std::sync::Arc;
 
+use baku2::chat_template::{
+    build_muse_multimodal_prompt, render_muse_glimmer_prompt, ChatMessageInput, PromptOptions,
+};
 use baku2::dflash2::DFlash2Config;
 use baku2::gguf::{GgufFile, GgufSet, MetadataValue};
 use baku2::hy41_chat::{
@@ -20,6 +23,7 @@ use baku2::hy41_chat::{
 };
 use baku2::hy41_model::{HotExpertProfile, Hy41LoadOptions, Hy41Model, MultimodalPrompt};
 use baku2::model::{MuseGlimmerModel, MAX_UBATCH};
+use baku2::muse_vision::MuseVisionEncoder;
 use baku2::sampler::Sampler;
 use baku2::tokenizer::BpeTokenizer;
 use baku2::types::{KvDtype, SamplingParams};
@@ -841,12 +845,67 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
     }
 
     // Encode/synthesize prompt, leaving room for at least one generated token.
+    let mut vision_ms = 0.0f64;
+    let mut img_tokens = 0usize;
+    let mut image_spans: Vec<(usize, usize, Vec<u16>)> = Vec::new();
     let mut prompt_tokens = if args.bench_prefill > 0 {
         eprintln!(
             "--bench-prefill: synthesizing deterministic {}-token prompt",
             args.bench_prefill
         );
         build_bench_prefill_tokens(&tokenizer, args.bench_prefill)
+    } else if !args.image.is_empty() {
+        let mmproj_path = args
+            .mmproj
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--image requires --mmproj <PATH>"))?;
+        let mut vision = MuseVisionEncoder::load(mmproj_path, args.image_max_tokens)
+            .with_context(|| {
+                format!(
+                    "failed to load Muse Glimmer vision projector {}",
+                    mmproj_path.display()
+                )
+            })?;
+        let raw_images: Vec<Vec<u8>> = args
+            .image
+            .iter()
+            .map(|p| {
+                std::fs::read(p)
+                    .with_context(|| format!("failed to read image file '{}'", p.display()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let user_text = inject_image_placeholders(&args.prompt, raw_images.len());
+        let bos = tokenizer
+            .token_str(tokenizer.bos_id())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<|begin_of_text|>");
+        let rendered = render_muse_glimmer_prompt(
+            bos,
+            &[ChatMessageInput {
+                role: "user".to_string(),
+                content: Some(user_text),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            }],
+            &[],
+            &PromptOptions::default(),
+        );
+        let t_vis = Instant::now();
+        let mm = build_muse_multimodal_prompt(&tokenizer, &mut vision, &rendered, &raw_images)
+            .context("Muse Glimmer multimodal prompt build failed")?;
+        vision_ms = t_vis.elapsed().as_secs_f64() * 1000.0;
+        img_tokens = mm.image_spans.iter().map(|(_, n, _)| *n).sum();
+        eprintln!(
+            "encoded {} image(s) -> {} vision tokens in {:.2} ms (mmproj VRAM {:.1} MiB)",
+            raw_images.len(),
+            img_tokens,
+            vision_ms,
+            vision.vram_bytes() as f64 / (1024.0 * 1024.0)
+        );
+        image_spans = mm.image_spans;
+        mm.tokens
     } else {
         tokenizer.encode(&args.prompt, true)
     };
@@ -855,6 +914,13 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
     }
     let available_ctx = effective_max_ctx.saturating_sub(1);
     if prompt_tokens.len() > available_ctx {
+        if !image_spans.is_empty() {
+            bail!(
+                "multimodal prompt ({} tokens) exceeds max_ctx {}",
+                prompt_tokens.len(),
+                effective_max_ctx
+            );
+        }
         eprintln!(
             "warning: prompt has {} tokens, truncating to {} to fit max_ctx {}",
             prompt_tokens.len(),
@@ -879,9 +945,14 @@ fn run_generate(args: &Args, global_kv: KvDtype) -> Result<()> {
 
     // Prefill.
     let t_prefill = Instant::now();
-    let mut logits = model
-        .prefill(&prompt_tokens)
-        .context("prefill failed")?;
+    let mut logits = if image_spans.is_empty() {
+        model.prefill(&prompt_tokens).context("prefill failed")?
+    } else {
+        let _ = (vision_ms, img_tokens);
+        model
+            .prefill_multimodal(&prompt_tokens, &image_spans)
+            .context("multimodal prefill failed")?
+    };
     let prefill_secs = t_prefill.elapsed().as_secs_f64();
     let prefill_tps = if prefill_secs > 0.0 {
         prompt_tokens.len() as f64 / prefill_secs

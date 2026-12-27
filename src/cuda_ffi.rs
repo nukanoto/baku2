@@ -955,6 +955,33 @@ mod raw {
             out_dim: i32,
             stream: *mut c_void,
         ) -> i32;
+
+        pub fn baku2_vision_rope_2d_f16(
+            qk_f16: *mut c_void,
+            pos_w: *const i32,
+            pos_h: *const i32,
+            n_tokens: i32,
+            n_head: i32,
+            head_dim: i32,
+            theta: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_vision_gather_rows_f16(
+            src_f16: *const c_void,
+            idx: *const i32,
+            dst_f16: *mut c_void,
+            n_rows: i32,
+            dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        pub fn baku2_vision_dequant_q8_0_to_f16(
+            src_q8_0: *const c_void,
+            dst_f16: *mut c_void,
+            n_elems: i64,
+            stream: *mut c_void,
+        ) -> i32;
     }
 
     #[cfg(not(has_cuda))]
@@ -2072,6 +2099,39 @@ mod raw {
             oh: i32,
             ow: i32,
             out_dim: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_vision_rope_2d_f16(
+            qk_f16: *mut c_void,
+            pos_w: *const i32,
+            pos_h: *const i32,
+            n_tokens: i32,
+            n_head: i32,
+            head_dim: i32,
+            theta: f32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_vision_gather_rows_f16(
+            src_f16: *const c_void,
+            idx: *const i32,
+            dst_f16: *mut c_void,
+            n_rows: i32,
+            dim: i32,
+            stream: *mut c_void,
+        ) -> i32 {
+            NO_CUDA
+        }
+        #[allow(unused_variables)]
+        pub unsafe fn baku2_vision_dequant_q8_0_to_f16(
+            src_q8_0: *const c_void,
+            dst_f16: *mut c_void,
+            n_elems: i64,
             stream: *mut c_void,
         ) -> i32 {
             NO_CUDA
@@ -4681,6 +4741,75 @@ pub fn vision_append_newline_f16(
             oh_i,
             ow_i,
             out_dim_i,
+            stream.raw(),
+        )
+    })
+}
+
+/// In-place 2D NORM RoPE on `[n_tokens, n_head, head_dim]` FP16.
+#[allow(clippy::too_many_arguments)]
+pub fn vision_rope_2d_f16(
+    qk_f16: &mut DeviceBuf,
+    pos_w: &DeviceBuf,
+    pos_h: &DeviceBuf,
+    n_tokens: usize,
+    n_head: usize,
+    head_dim: usize,
+    theta: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_tokens_i = as_i32(n_tokens, "n_tokens")?;
+    let n_head_i = as_i32(n_head, "n_head")?;
+    let head_dim_i = as_i32(head_dim, "head_dim")?;
+    check(unsafe {
+        raw::baku2_vision_rope_2d_f16(
+            qk_f16.as_mut_ptr(),
+            pos_w.as_ptr() as *const i32,
+            pos_h.as_ptr() as *const i32,
+            n_tokens_i,
+            n_head_i,
+            head_dim_i,
+            theta,
+            stream.raw(),
+        )
+    })
+}
+
+/// Row gather: `dst_f16[r, :] = src_f16[idx[r], :]`.
+pub fn vision_gather_rows_f16(
+    src_f16: &DeviceBuf,
+    idx: &DeviceBuf,
+    dst_f16: &mut DeviceBuf,
+    n_rows: usize,
+    dim: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_rows_i = as_i32(n_rows, "n_rows")?;
+    let dim_i = as_i32(dim, "dim")?;
+    check(unsafe {
+        raw::baku2_vision_gather_rows_f16(
+            src_f16.as_ptr(),
+            idx.as_ptr() as *const i32,
+            dst_f16.as_mut_ptr(),
+            n_rows_i,
+            dim_i,
+            stream.raw(),
+        )
+    })
+}
+
+/// Dequantize GGML `Q8_0` (`34 B / 32` elems) to contiguous IEEE FP16.
+pub fn vision_dequant_q8_0_to_f16(
+    src_q8_0: &DeviceBuf,
+    dst_f16: &mut DeviceBuf,
+    n_elems: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    check(unsafe {
+        raw::baku2_vision_dequant_q8_0_to_f16(
+            src_q8_0.as_ptr(),
+            dst_f16.as_mut_ptr(),
+            n_elems as i64,
             stream.raw(),
         )
     })

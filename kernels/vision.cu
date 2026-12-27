@@ -627,3 +627,184 @@ int baku2_vision_append_newline_f16(
 }
 
 }  // extern "C"
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// 2D NORM RoPE (Muse Glimmer ViT: first half pos_w, second half pos_h)
+// ---------------------------------------------------------------------------
+
+__global__ void vision_rope_2d_f16_kernel(
+    uint16_t* __restrict__ qk_f16,
+    const int32_t* __restrict__ pos_w,
+    const int32_t* __restrict__ pos_h,
+    int n_tokens,
+    int n_head,
+    int head_dim,
+    float theta) {
+    const int half = head_dim >> 1;
+    const int n_pairs_half = half >> 1;
+    const int n_pairs = head_dim >> 1;
+    const int64_t total_pairs = static_cast<int64_t>(n_tokens) * n_head * n_pairs;
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const float neg2_over_half = -2.0f / static_cast<float>(half);
+
+    for (int64_t idx = tid; idx < total_pairs; idx += stride) {
+        const int pair = static_cast<int>(idx % n_pairs);
+        const int64_t th = idx / n_pairs;
+        const int h = static_cast<int>(th % n_head);
+        const int tok = static_cast<int>(th / n_head);
+
+        const bool is_h = (pair >= n_pairs_half);
+        const int j = is_h ? (pair - n_pairs_half) : pair;
+        const int pos = is_h ? pos_h[tok] : pos_w[tok];
+        const float inv_freq = powf(theta, neg2_over_half * static_cast<float>(j));
+        const float angle = static_cast<float>(pos) * inv_freq;
+        float s, c;
+        __sincosf(angle, &s, &c);
+
+        const int64_t base = (static_cast<int64_t>(tok) * n_head + h) * head_dim + (pair << 1);
+        const float x0 = __half2float(__ushort_as_half(qk_f16[base]));
+        const float x1 = __half2float(__ushort_as_half(qk_f16[base + 1]));
+        qk_f16[base]     = __half_as_ushort(__float2half(x0 * c - x1 * s));
+        qk_f16[base + 1] = __half_as_ushort(__float2half(x0 * s + x1 * c));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row gather (FP16)
+// ---------------------------------------------------------------------------
+
+__global__ void vision_gather_rows_f16_kernel(
+    const uint16_t* __restrict__ src_f16,
+    const int32_t* __restrict__ idx,
+    uint16_t* __restrict__ dst_f16,
+    int n_rows,
+    int dim) {
+    const int r = blockIdx.x;
+    if (r >= n_rows) return;
+    const int src_r = idx[r];
+    if (src_r < 0) return;
+    const uint16_t* s = src_f16 + static_cast<int64_t>(src_r) * dim;
+    uint16_t* d = dst_f16 + static_cast<int64_t>(r) * dim;
+    const bool vec_ok =
+        ((dim & 1) == 0) &&
+        ((reinterpret_cast<uintptr_t>(s) & 3u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(d) & 3u) == 0);
+    if (vec_ok) {
+        const uint32_t* s2 = reinterpret_cast<const uint32_t*>(s);
+        uint32_t* d2 = reinterpret_cast<uint32_t*>(d);
+        const int dim2 = dim >> 1;
+        for (int i = threadIdx.x; i < dim2; i += blockDim.x) {
+            d2[i] = s2[i];
+        }
+    } else {
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+            d[i] = s[i];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Q8_0 -> FP16 dequantization (1 warp per 32-element block_q8_0)
+// ---------------------------------------------------------------------------
+
+__global__ void vision_dequant_q8_0_to_f16_kernel(
+    const uint8_t* __restrict__ src_q8_0,
+    uint16_t* __restrict__ dst_f16,
+    int64_t n_blocks) {
+    const int64_t warp_id =
+        (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t total_warps =
+        (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
+
+    for (int64_t b = warp_id; b < n_blocks; b += total_warps) {
+        const uint8_t* blk = src_q8_0 + b * 34;
+        float d = 0.0f;
+        if (lane == 0) {
+            const uint16_t bits =
+                static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+            d = __half2float(__ushort_as_half(bits));
+        }
+        d = __shfl_sync(0xffffffffu, d, 0);
+        const int8_t q = static_cast<int8_t>(blk[2 + lane]);
+        dst_f16[b * 32 + lane] = __half_as_ushort(__float2half(d * static_cast<float>(q)));
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+int baku2_vision_rope_2d_f16(
+    void* qk_f16,
+    const int32_t* pos_w,
+    const int32_t* pos_h,
+    int n_tokens,
+    int n_head,
+    int head_dim,
+    float theta,
+    void* stream) {
+    if (n_tokens <= 0 || n_head <= 0) return 0;
+    if (head_dim <= 0 || (head_dim & 3) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (qk_f16 == nullptr || pos_w == nullptr || pos_h == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t total_pairs =
+        static_cast<int64_t>(n_tokens) * n_head * (head_dim >> 1);
+    const int threads = 256;
+    int64_t blocks = (total_pairs + threads - 1) / threads;
+    if (blocks > 65535) blocks = 65535;
+    vision_rope_2d_f16_kernel<<<static_cast<unsigned>(blocks), threads, 0,
+                                reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<uint16_t*>(qk_f16), pos_w, pos_h,
+        n_tokens, n_head, head_dim, theta);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int baku2_vision_gather_rows_f16(
+    const void* src_f16,
+    const int32_t* idx,
+    void* dst_f16,
+    int n_rows,
+    int dim,
+    void* stream) {
+    if (n_rows <= 0 || dim <= 0) return 0;
+    if (src_f16 == nullptr || idx == nullptr || dst_f16 == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    vision_gather_rows_f16_kernel<<<static_cast<unsigned>(n_rows), 256, 0,
+                                    reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const uint16_t*>(src_f16), idx,
+        reinterpret_cast<uint16_t*>(dst_f16), n_rows, dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int baku2_vision_dequant_q8_0_to_f16(
+    const void* src_q8_0,
+    void* dst_f16,
+    int64_t n_elems,
+    void* stream) {
+    if (n_elems <= 0) return 0;
+    if ((n_elems & 31) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (src_q8_0 == nullptr || dst_f16 == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t n_blocks = n_elems >> 5;
+    const int threads = 256;  // 8 warps = 8 Q8_0 blocks per CTA
+    int64_t blocks = (n_blocks + 7) / 8;
+    if (blocks > 65535) blocks = 65535;
+    vision_dequant_q8_0_to_f16_kernel<<<static_cast<unsigned>(blocks), threads, 0,
+                                        reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const uint8_t*>(src_q8_0),
+        reinterpret_cast<uint16_t*>(dst_f16), n_blocks);
+    return static_cast<int>(cudaGetLastError());
+}
+
+}  // extern "C"

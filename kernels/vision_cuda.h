@@ -114,6 +114,38 @@ int baku2_vision_append_newline_f16(
     int out_dim,
     void* stream);
 
+// In-place 2D NORM RoPE on [n_tokens, n_head, head_dim] FP16 (matches
+// llama.cpp mtmd_graph::build_rope_2d with interleave_freq=false):
+//   dims [0 .. head_dim/2)        rotate with pos_w[tok], freq_base=theta
+//   dims [head_dim/2 .. head_dim) rotate with pos_h[tok], freq_base=theta
+// Requires head_dim % 4 == 0.
+int baku2_vision_rope_2d_f16(
+    void* qk_f16,
+    const int32_t* pos_w,
+    const int32_t* pos_h,
+    int n_tokens,
+    int n_head,
+    int head_dim,
+    float theta,
+    void* stream);
+
+// Row gather: dst_f16[r, :] = src_f16[idx[r], :] for r in 0..n_rows.
+int baku2_vision_gather_rows_f16(
+    const void* src_f16,
+    const int32_t* idx,
+    void* dst_f16,
+    int n_rows,
+    int dim,
+    void* stream);
+
+// Dequantize GGML Q8_0 (34 B / 32 elems) to contiguous IEEE FP16.
+// Requires n_elems % 32 == 0.
+int baku2_vision_dequant_q8_0_to_f16(
+    const void* src_q8_0,
+    void* dst_f16,
+    int64_t n_elems,
+    void* stream);
+
 #ifdef __cplusplus
 }
 #endif

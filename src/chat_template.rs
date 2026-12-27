@@ -8,10 +8,127 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
+use crate::hy41_chat::{HY41_IMAGE_PLACEHOLDER_PREFIX, HY41_IMAGE_PLACEHOLDER_SUFFIX};
+use crate::muse_vision::MuseVisionEncoder;
 use crate::tokenizer::BpeTokenizer;
+use crate::vision::EncodedImage;
+
+/// `<|image_start|>` token id in Muse Glimmer 1.5.
+pub const MUSE_IMAGE_START_ID: u32 = 200080;
+/// `<|image_end|>` token id in Muse Glimmer 1.5.
+pub const MUSE_IMAGE_END_ID: u32 = 200081;
+/// `<|patch|>` placeholder token id in Muse Glimmer 1.5.
+pub const MUSE_IMAGE_PATCH_ID: u32 = 200092;
+
+/// Tokenized Muse Glimmer multimodal prompt with encoded image embedding spans.
+#[derive(Debug, Clone)]
+pub struct MuseMultimodalPrompt {
+    /// Full token sequence (`<|image_start|>`, placeholder patch tokens,
+    /// `<|image_end|>` spliced inline with text tokens).
+    pub tokens: Vec<u32>,
+    /// Image embedding spans: `(start_token_idx, n_tokens, embd_f16)`.
+    /// Each span covers `tokens[start..start + n_tokens]` and carries
+    /// `n_tokens * projection_dim` row-major IEEE FP16 values.
+    pub image_spans: Vec<(usize, usize, Vec<u16>)>,
+}
+
+/// Build a [`MuseMultimodalPrompt`] from a rendered Muse Glimmer prompt
+/// containing inline [`crate::hy41_chat::hy41_image_placeholder`] markers.
+pub fn build_muse_multimodal_prompt(
+    tokenizer: &BpeTokenizer,
+    vision: &mut MuseVisionEncoder,
+    rendered_prompt: &str,
+    raw_images: &[Vec<u8>],
+) -> Result<MuseMultimodalPrompt> {
+    build_muse_multimodal_prompt_with(tokenizer, rendered_prompt, raw_images.len(), |idx| {
+        vision.encode_image_bytes(&raw_images[idx])
+    })
+}
+
+fn build_muse_multimodal_prompt_with<F>(
+    tokenizer: &BpeTokenizer,
+    rendered_prompt: &str,
+    n_images: usize,
+    mut encode_image: F,
+) -> Result<MuseMultimodalPrompt>
+where
+    F: FnMut(usize) -> Result<EncodedImage>,
+{
+    let img_start = tokenizer
+        .special_token_id("<|image_start|>")
+        .unwrap_or(MUSE_IMAGE_START_ID);
+    let img_end = tokenizer
+        .special_token_id("<|image_end|>")
+        .unwrap_or(MUSE_IMAGE_END_ID);
+    let patch_tok = tokenizer
+        .special_token_id("<|patch|>")
+        .unwrap_or_else(|| {
+            if tokenizer.vocab_size() > MUSE_IMAGE_PATCH_ID as usize {
+                MUSE_IMAGE_PATCH_ID
+            } else {
+                0
+            }
+        });
+
+    let mut tokens: Vec<u32> = Vec::new();
+    let mut image_spans: Vec<(usize, usize, Vec<u16>)> = Vec::new();
+    let mut rest = rendered_prompt;
+
+    loop {
+        let Some(start) = rest.find(HY41_IMAGE_PLACEHOLDER_PREFIX) else {
+            break;
+        };
+        let prefix_end = start + HY41_IMAGE_PLACEHOLDER_PREFIX.len();
+        let after_prefix = &rest[prefix_end..];
+        let Some(suffix_rel) = after_prefix.find(HY41_IMAGE_PLACEHOLDER_SUFFIX) else {
+            break;
+        };
+        let digits = &after_prefix[..suffix_rel];
+        let Ok(idx) = digits.parse::<usize>() else {
+            break;
+        };
+
+        let text_seg = &rest[..start];
+        if !text_seg.is_empty() {
+            tokens.extend(tokenizer.encode(text_seg, false));
+        }
+
+        ensure!(
+            idx < n_images,
+            "image placeholder index {idx} out of range for {n_images} provided image(s)"
+        );
+        tokens.push(img_start);
+        let enc = encode_image(idx)?;
+        ensure!(enc.n_tokens > 0, "Muse vision encoder returned 0 image tokens");
+        ensure!(
+            enc.embd_f16.len() == enc.n_tokens * enc.out_dim,
+            "Muse vision embedding length mismatch: {} != {} * {}",
+            enc.embd_f16.len(),
+            enc.n_tokens,
+            enc.out_dim
+        );
+        let span_start = tokens.len();
+        tokens.extend(std::iter::repeat(patch_tok).take(enc.n_tokens));
+        image_spans.push((span_start, enc.n_tokens, enc.embd_f16));
+        tokens.push(img_end);
+
+        let consumed = prefix_end + suffix_rel + HY41_IMAGE_PLACEHOLDER_SUFFIX.len();
+        rest = &rest[consumed..];
+    }
+
+    if !rest.is_empty() {
+        tokens.extend(tokenizer.encode(rest, false));
+    }
+
+    Ok(MuseMultimodalPrompt {
+        tokens,
+        image_spans,
+    })
+}
 
 static GLOBAL_TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1834,6 +1951,36 @@ mod tests {
         assert_eq!(normalize_tool_name("bash.execute", &tools), "bash");
         assert_eq!(normalize_tool_name("functions.bash", &tools), "bash");
         assert_eq!(normalize_tool_name("unknown.tool", &tools), "unknown.tool");
+    }
+
+    #[test]
+    fn muse_multimodal_prompt_splices_image_start_end_and_spans() {
+        let tok = test_tokenizer();
+        let rendered = format!(
+            "A{}B{}C",
+            crate::hy41_chat::hy41_image_placeholder(0),
+            crate::hy41_chat::hy41_image_placeholder(1)
+        );
+        let mm = build_muse_multimodal_prompt_with(&tok, &rendered, 2, |idx| {
+            let n = if idx == 0 { 4 } else { 2 };
+            Ok(EncodedImage {
+                nx: 56,
+                ny: 56,
+                grid_nx: 2,
+                grid_ny: n / 2,
+                n_tokens: n,
+                out_dim: 8,
+                embd_f16: vec![if idx == 0 { 0x3C00 } else { 0x4000 }; n * 8],
+            })
+        })
+        .expect("build muse multimodal prompt");
+        assert_eq!(mm.image_spans.len(), 2);
+        assert_eq!(mm.image_spans[0].1, 4);
+        assert_eq!(mm.image_spans[1].1, 2);
+        assert_eq!(mm.tokens[mm.image_spans[0].0 - 1], MUSE_IMAGE_START_ID);
+        assert_eq!(mm.tokens[mm.image_spans[0].0 + 4], MUSE_IMAGE_END_ID);
+        assert_eq!(mm.tokens[mm.image_spans[1].0 - 1], MUSE_IMAGE_START_ID);
+        assert_eq!(mm.tokens[mm.image_spans[1].0 + 2], MUSE_IMAGE_END_ID);
     }
 
 }

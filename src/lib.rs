@@ -9,6 +9,7 @@ pub mod hy41_chat;
 pub mod hy41_model;
 pub mod kv_cache;
 pub mod model;
+pub mod muse_vision;
 pub mod prompt_lookup;
 pub mod sampler;
 pub mod tokenizer;

@@ -83,6 +83,7 @@ impl BatchLogitsState {
 /// Per-slot sequence/KV state for multi-slot serving.
 struct SlotState {
     in_use: bool,
+    has_images: bool,
     pos: usize,
     cached_tokens: Vec<u32>,
     last_used: u64,
@@ -1099,6 +1100,7 @@ impl MuseGlimmerModel {
         let slots = (0..n_slots)
             .map(|_| SlotState {
                 in_use: false,
+                has_images: false,
                 pos: 0,
                 cached_tokens: Vec::new(),
                 last_used: 0,
@@ -1302,6 +1304,9 @@ impl MuseGlimmerModel {
             return Ok(false);
         }
         ensure!(slot < self.slots.len(), "slot {slot} out of range");
+        if self.slots[slot].has_images {
+            return Ok(false);
+        }
         let tokens = self.slots[slot].cached_tokens.clone();
         if tokens.len() < 32 {
             return Ok(false);
@@ -1521,7 +1526,8 @@ impl MuseGlimmerModel {
             usize::MAX
         };
         let min_headroom = target_headroom.min(drafter_headroom);
-        let vram_reusable = common > 0
+        let vram_reusable = !self.slots[slot].has_images
+            && common > 0
             && (prev_len <= self.cfg.swa_window
                 || prev_len.saturating_sub(common) <= min_headroom);
 
@@ -1652,6 +1658,7 @@ impl MuseGlimmerModel {
                 self.dflash_owner = None;
             }
             self.slots[slot].cached_tokens.clear();
+            self.slots[slot].has_images = false;
             self.slots[slot].pos = 0;
             self.kv_cache.truncate_slot_pages(slot, prompt_tokens.len());
             self.touch_slot(slot);
@@ -1663,6 +1670,61 @@ impl MuseGlimmerModel {
         }
     }
 
+    /// Multimodal-aware variant of [`Self::begin_slot_prefill`]. When
+    /// `has_images` is true, bypasses token-only prefix cache matching so
+    /// different image embeddings at identical `<|patch|>` token positions
+    /// never collide.
+    pub fn begin_slot_prefill_multimodal(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[u32],
+        has_images: bool,
+        enable_dflash: bool,
+    ) -> Result<Option<usize>> {
+        if !has_images {
+            let res = self.begin_slot_prefill(slot, prompt_tokens, enable_dflash)?;
+            if res.is_some() {
+                self.slots[slot].has_images = false;
+            }
+            return Ok(res);
+        }
+        ensure!(
+            slot < self.slots.len(),
+            "slot {slot} out of range for {} slots",
+            self.slots.len()
+        );
+        ensure!(
+            !prompt_tokens.is_empty(),
+            "begin_slot_prefill_multimodal requires at least one token"
+        );
+        ensure!(
+            prompt_tokens.len() <= self.cfg.max_ctx,
+            "prompt length {} exceeds max_ctx {}",
+            prompt_tokens.len(),
+            self.cfg.max_ctx
+        );
+        let _ = self.save_slot_to_ram_cache(slot)?;
+        if !self.ensure_slot_pages_reclaiming(slot, prompt_tokens.len())? {
+            return Ok(None);
+        }
+        let want_dflash = enable_dflash && self.dflash2.is_some();
+        if want_dflash {
+            self.reset_drafter_context()?;
+        } else if self.dflash_owner.map(|(s, _)| s) == Some(slot) {
+            self.dflash_owner = None;
+        }
+        self.slots[slot].cached_tokens.clear();
+        self.slots[slot].has_images = true;
+        self.slots[slot].pos = 0;
+        self.kv_cache.truncate_slot_pages(slot, prompt_tokens.len());
+        self.touch_slot(slot);
+        if slot == 0 {
+            self.mirror_slot0_to_legacy();
+        }
+        self.kv_cache.sync_page_tables(&self.stream)?;
+        Ok(Some(0))
+    }
+
     /// Prefill ONE chunk for `slot` starting at token `offset` of
     /// `prompt_tokens`, respecting ubatch/SWA/DFlash tail constraints.
     /// Returns `(new_offset, Some(logits))` on the final chunk.
@@ -1670,6 +1732,20 @@ impl MuseGlimmerModel {
         &mut self,
         slot: usize,
         prompt_tokens: &[u32],
+        offset: usize,
+        inject_dflash: bool,
+    ) -> Result<(usize, Option<Vec<f32>>)> {
+        self.prefill_slot_chunk_multimodal(slot, prompt_tokens, &[], offset, inject_dflash)
+    }
+
+    /// Multimodal variant of [`Self::prefill_slot_chunk`] that splices encoded
+    /// image embedding spans into `x_next` before the unweighted embedding
+    /// RMSNorm.
+    pub fn prefill_slot_chunk_multimodal(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[u32],
+        image_spans: &[(usize, usize, Vec<u16>)],
         offset: usize,
         inject_dflash: bool,
     ) -> Result<(usize, Option<Vec<f32>>)> {
@@ -1762,7 +1838,7 @@ impl MuseGlimmerModel {
         } else {
             LogitsMode::None
         };
-        self.forward_core_paged(chunk, mode, should_capture, true)?;
+        self.forward_core_mode_impl_mm(chunk, mode, should_capture, true, pos, image_spans)?;
         if should_capture {
             self.stream.sync()?;
             let mut inject_positions = [0i32; MAX_UBATCH];
@@ -2137,6 +2213,18 @@ impl MuseGlimmerModel {
         capture_features: bool,
         same_slot: bool,
     ) -> Result<()> {
+        self.forward_core_mode_impl_mm(n_tokens, logits_mode, capture_features, same_slot, 0, &[])
+    }
+
+    fn forward_core_mode_impl_mm(
+        &mut self,
+        n_tokens: usize,
+        logits_mode: LogitsMode,
+        capture_features: bool,
+        same_slot: bool,
+        chunk_offset: usize,
+        image_spans: &[(usize, usize, Vec<u16>)],
+    ) -> Result<()> {
         let n_embd = self.cfg.n_embd;
         let n_ff = self.cfg.n_ff;
         let n_head = self.cfg.n_head;
@@ -2179,6 +2267,37 @@ impl MuseGlimmerModel {
             &self.stream,
         )
         .context("embedding lookup")?;
+        if !image_spans.is_empty() {
+            let chunk_end = chunk_offset + u;
+            for (span_start, span_len, embd_f16) in image_spans {
+                let span_end = span_start.saturating_add(*span_len);
+                let ov_start = (*span_start).max(chunk_offset);
+                let ov_end = span_end.min(chunk_end);
+                if ov_start < ov_end {
+                    let local_row = ov_start - chunk_offset;
+                    let embd_row = ov_start - *span_start;
+                    let rows = ov_end - ov_start;
+                    let start_elem = embd_row * n_embd;
+                    let end_elem = (embd_row + rows) * n_embd;
+                    ensure!(
+                        end_elem <= embd_f16.len(),
+                        "Muse image span embedding too short: need {end_elem}, got {}",
+                        embd_f16.len()
+                    );
+                    let slice = &embd_f16[start_elem..end_elem];
+                    let bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 2)
+                    };
+                    self.x_next
+                        .copy_from_host_at_on(
+                            local_row * n_embd * 2,
+                            bytes,
+                            self.stream.raw(),
+                        )
+                        .context("inject Muse vision embeddings")?;
+                }
+            }
+        }
         rms_norm_f16(
             &self.x_next,
             None,
@@ -2793,7 +2912,8 @@ impl MuseGlimmerModel {
             })
             .unwrap_or(usize::MAX);
         let min_headroom = target_swa_headroom.min(drafter_swa_headroom);
-        let vram_reusable = common > 0
+        let vram_reusable = !self.slots.first().map(|s| s.has_images).unwrap_or(false)
+            && common > 0
             && (prev_len <= self.cfg.swa_window
                 || prev_len.saturating_sub(common) <= min_headroom);
 
@@ -2871,6 +2991,42 @@ impl MuseGlimmerModel {
             self.reset_cache()?;
             let logits = self.prefill_from(tokens, 0)?;
             Ok((logits, 0))
+        }
+    }
+
+    /// Prefill a multimodal prompt (tokens + encoded image embedding spans)
+    /// into legacy slot 0, resetting KV/prefix cache first.
+    pub fn prefill_multimodal(
+        &mut self,
+        tokens: &[u32],
+        image_spans: &[(usize, usize, Vec<u16>)],
+    ) -> Result<Vec<f32>> {
+        if image_spans.is_empty() {
+            return self.prefill(tokens);
+        }
+        self.reset_cache()?;
+        ensure!(!tokens.is_empty(), "prefill_multimodal requires at least one token");
+        ensure!(
+            tokens.len() <= self.cfg.max_ctx,
+            "prefill_multimodal length {} exceeds max_ctx {}",
+            tokens.len(),
+            self.cfg.max_ctx
+        );
+        self.slots[0].has_images = true;
+        let inject_dflash = self.dflash2.is_some();
+        let mut offset = 0usize;
+        loop {
+            let (new_offset, logits_opt) =
+                self.prefill_slot_chunk_multimodal(0, tokens, image_spans, offset, inject_dflash)?;
+            if let Some(logits) = logits_opt {
+                self.mirror_slot0_to_legacy();
+                return Ok(logits);
+            }
+            ensure!(
+                new_offset > offset,
+                "prefill_multimodal made no progress at offset {offset}"
+            );
+            offset = new_offset;
         }
     }
 

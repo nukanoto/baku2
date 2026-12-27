@@ -33,8 +33,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use baku2::chat_template::{
-    render_muse_glimmer_prompt, ChatMessageInput, MuseGlimmerParser, ParsedDelta, ParsedToolCall,
-    PromptOptions, ToolCallInput, ToolDefinition,
+    build_muse_multimodal_prompt, render_muse_glimmer_prompt, ChatMessageInput, MuseGlimmerParser,
+    ParsedDelta, ParsedToolCall, PromptOptions, ToolCallInput, ToolDefinition,
 };
 use baku2::gguf::{GgufFile, GgufSet};
 use baku2::hy41_chat::{
@@ -43,6 +43,7 @@ use baku2::hy41_chat::{
 };
 use baku2::hy41_model::{HotExpertProfile, Hy41LoadOptions, Hy41Model, MultimodalPrompt};
 use baku2::model::{MuseGlimmerModel, SpecStepResult, MAX_UBATCH};
+use baku2::muse_vision::{MuseVisionEncoder, DEFAULT_MUSE_IMAGE_MAX_TOKENS};
 use baku2::sampler::Sampler;
 use baku2::tokenizer::BpeTokenizer;
 use baku2::types::{KvDtype, SamplingParams};
@@ -249,6 +250,7 @@ struct AppState {
     /// Submission queue to the dedicated GPU scheduler thread.
     job_tx: mpsc::UnboundedSender<IncomingJob>,
     tokenizer: Arc<BpeTokenizer>,
+    vision: Option<Arc<StdMutex<MuseVisionEncoder>>>,
     max_ctx: usize,
     alias: String,
     parallel: usize,
@@ -837,7 +839,7 @@ fn chat_messages_to_inputs(
     Ok((inputs, images))
 }
 
-const VISION_NOT_LOADED_ERROR: &str = "image inputs require the Hy4.1-flash vision projector: start baku2_server with --mmproj <PATH> (vision is not available on Muse Glimmer or without --mmproj)";
+const VISION_NOT_LOADED_ERROR: &str = "image inputs require a vision projector: start baku2_server with --mmproj <PATH>";
 
 fn bos_token_string(tokenizer: &BpeTokenizer) -> String {
     let bos = tokenizer.bos_id();
@@ -2752,6 +2754,7 @@ struct GenOutcome {
 
 struct IncomingJob {
     prompt_tokens: Vec<u32>,
+    image_spans: Vec<(usize, usize, Vec<u16>)>,
     opts: GenOptions,
     stream: Option<StreamCtx>,
     done_tx: Option<oneshot::Sender<Result<GenOutcome>>>,
@@ -2761,6 +2764,7 @@ struct IncomingJob {
 struct ActiveJob {
     slot: usize,
     prompt_tokens: Vec<u32>,
+    image_spans: Vec<(usize, usize, Vec<u16>)>,
     cached_tokens: usize,
     opts: GenOptions,
     parser: MuseGlimmerParser,
@@ -3261,6 +3265,7 @@ fn run_scheduler(
                 };
                 let IncomingJob {
                     prompt_tokens,
+                    image_spans,
                     opts,
                     stream,
                     done_tx,
@@ -3269,6 +3274,7 @@ fn run_scheduler(
                 let Some(slot) = model.acquire_slot_for_prompt(&prompt_tokens) else {
                     let job = IncomingJob {
                         prompt_tokens,
+                        image_spans,
                         opts,
                         stream,
                         done_tx,
@@ -3301,7 +3307,13 @@ fn run_scheduler(
                     && draft_n > 0
                     && active.is_empty()
                     && pending.is_empty();
-                match model.begin_slot_prefill(slot, &prompt_tokens, enable_dflash) {
+                let has_images = !image_spans.is_empty();
+                match model.begin_slot_prefill_multimodal(
+                    slot,
+                    &prompt_tokens,
+                    has_images,
+                    enable_dflash,
+                ) {
                     Ok(Some(cached)) => {
                         let parser = MuseGlimmerParser::new(
                             &opts.tool_defs,
@@ -3315,12 +3327,14 @@ fn run_scheduler(
                             slot,
                             prompt_tokens = prompt_len,
                             cached_tokens = cached,
+                            has_images,
                             enable_dflash,
                             "admitted request to slot"
                         );
                         active.push(ActiveJob {
                             slot,
                             prompt_tokens,
+                            image_spans,
                             cached_tokens: cached,
                             opts,
                             parser,
@@ -3347,6 +3361,7 @@ fn run_scheduler(
                         let _ = model.release_slot(slot, false);
                         let job = IncomingJob {
                             prompt_tokens,
+                            image_spans,
                             opts,
                             stream,
                             done_tx,
@@ -3366,6 +3381,7 @@ fn run_scheduler(
                         let _ = model.release_slot(slot, false);
                         let job = IncomingJob {
                             prompt_tokens,
+                            image_spans,
                             opts,
                             stream,
                             done_tx,
@@ -3493,9 +3509,10 @@ fn run_scheduler(
                     } => (*offset, *inject_dflash),
                     _ => (0usize, false),
                 };
-                let chunk_result = model.prefill_slot_chunk(
+                let chunk_result = model.prefill_slot_chunk_multimodal(
                     slot,
                     &active[idx].prompt_tokens,
+                    &active[idx].image_spans,
                     offset,
                     inject_dflash,
                 );
@@ -3575,7 +3592,67 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "model": state.alias,
         "max_ctx": state.max_ctx,
         "parallel": state.parallel,
+        "vision": state.vision.is_some(),
     }))
+}
+
+async fn prepare_muse_prompt_tokens(
+    state: &Arc<AppState>,
+    prompt: &str,
+    raw_images: Vec<Vec<u8>>,
+) -> Result<(Vec<u32>, Vec<(usize, usize, Vec<u16>)>), ApiError> {
+    if raw_images.is_empty() {
+        let prompt_tokens = state.tokenizer.encode(prompt, false);
+        if prompt_tokens.is_empty() {
+            return Err(ApiError::bad_request("encoded prompt is empty"));
+        }
+        if prompt_tokens.len() >= state.max_ctx {
+            return Err(ApiError::bad_request(format!(
+                "prompt ({} tokens) exceeds maximum context length {}",
+                prompt_tokens.len(),
+                state.max_ctx
+            )));
+        }
+        return Ok((prompt_tokens, Vec::new()));
+    }
+    let Some(vision_arc) = state.vision.as_ref().map(Arc::clone) else {
+        return Err(ApiError::bad_request(VISION_NOT_LOADED_ERROR));
+    };
+    let tok = Arc::clone(&state.tokenizer);
+    let prompt_owned = prompt.to_string();
+    let n_images = raw_images.len();
+    let (mm, vision_ms) = tokio::task::spawn_blocking(
+        move || -> Result<(baku2::chat_template::MuseMultimodalPrompt, f64)> {
+            let mut vision = vision_arc
+                .lock()
+                .map_err(|_| anyhow!("Muse vision encoder mutex poisoned"))?;
+            let t0 = Instant::now();
+            let mm = build_muse_multimodal_prompt(&tok, &mut vision, &prompt_owned, &raw_images)?;
+            Ok((mm, t0.elapsed().as_secs_f64() * 1000.0))
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("vision encode task panicked: {e}")))?
+    .map_err(|e| ApiError::bad_request(format!("vision encode failed: {e:#}")))?;
+    let img_tokens: usize = mm.image_spans.iter().map(|(_, n, _)| *n).sum();
+    tracing::info!(
+        vision_ms,
+        img_tokens,
+        n_images,
+        prompt_tokens = mm.tokens.len(),
+        "Muse Glimmer multimodal prompt encoded"
+    );
+    if mm.tokens.is_empty() {
+        return Err(ApiError::bad_request("encoded prompt is empty"));
+    }
+    if mm.tokens.len() >= state.max_ctx {
+        return Err(ApiError::bad_request(format!(
+            "prompt ({} tokens) exceeds maximum context length {}",
+            mm.tokens.len(),
+            state.max_ctx
+        )));
+    }
+    Ok((mm.tokens, mm.image_spans))
 }
 
 async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -3637,22 +3714,10 @@ async fn chat_completions(
     };
     let (chat_msgs, raw_images) =
         chat_messages_to_inputs(messages).map_err(ApiError::bad_request)?;
-    if !raw_images.is_empty() {
-        return Err(ApiError::bad_request(VISION_NOT_LOADED_ERROR));
-    }
     let bos = bos_token_string(&state.tokenizer);
     let prompt = render_muse_glimmer_prompt(&bos, &chat_msgs, &tool_defs, &prompt_opts);
-    let prompt_tokens = state.tokenizer.encode(&prompt, false);
-    if prompt_tokens.is_empty() {
-        return Err(ApiError::bad_request("encoded prompt is empty"));
-    }
-    if prompt_tokens.len() >= state.max_ctx {
-        return Err(ApiError::bad_request(format!(
-            "prompt ({} tokens) exceeds maximum context length {}",
-            prompt_tokens.len(),
-            state.max_ctx
-        )));
-    }
+    let (prompt_tokens, image_spans) =
+        prepare_muse_prompt_tokens(&state, &prompt, raw_images).await?;
 
     let available = state.max_ctx - prompt_tokens.len();
     let requested_max = max_tokens
@@ -3705,6 +3770,7 @@ async fn chat_completions(
         };
         let job = IncomingJob {
             prompt_tokens,
+            image_spans,
             opts: gen_opts,
             stream: Some(stream_ctx),
             done_tx: None,
@@ -3734,6 +3800,7 @@ async fn chat_completions(
         let (done_tx, done_rx) = oneshot::channel();
         let job = IncomingJob {
             prompt_tokens,
+            image_spans,
             opts: gen_opts,
             stream: None,
             done_tx: Some(done_tx),
@@ -3828,9 +3895,6 @@ async fn responses_handler(
     if chat_msgs.is_empty() {
         return Err(ApiError::bad_request("input must not be empty"));
     }
-    if !raw_images.is_empty() {
-        return Err(ApiError::bad_request(VISION_NOT_LOADED_ERROR));
-    }
     let tool_defs = parse_tool_definitions(tools.as_ref(), tool_choice.as_ref());
     let response_format_schema = parse_responses_text_schema(text.as_ref());
     let req_effort = reasoning
@@ -3853,17 +3917,8 @@ async fn responses_handler(
     };
     let bos = bos_token_string(&state.tokenizer);
     let prompt = render_muse_glimmer_prompt(&bos, &chat_msgs, &tool_defs, &prompt_opts);
-    let prompt_tokens = state.tokenizer.encode(&prompt, false);
-    if prompt_tokens.is_empty() {
-        return Err(ApiError::bad_request("encoded prompt is empty"));
-    }
-    if prompt_tokens.len() >= state.max_ctx {
-        return Err(ApiError::bad_request(format!(
-            "prompt ({} tokens) exceeds maximum context length {}",
-            prompt_tokens.len(),
-            state.max_ctx
-        )));
-    }
+    let (prompt_tokens, image_spans) =
+        prepare_muse_prompt_tokens(&state, &prompt, raw_images).await?;
 
     let available = state.max_ctx - prompt_tokens.len();
     let requested_max = max_output_tokens
@@ -3909,6 +3964,7 @@ async fn responses_handler(
         };
         let job = IncomingJob {
             prompt_tokens,
+            image_spans,
             opts: gen_opts,
             stream: Some(stream_ctx),
             done_tx: None,
@@ -3938,6 +3994,7 @@ async fn responses_handler(
         let (done_tx, done_rx) = oneshot::channel();
         let job = IncomingJob {
             prompt_tokens,
+            image_spans,
             opts: gen_opts,
             stream: None,
             done_tx: Some(done_tx),
@@ -3985,9 +4042,6 @@ async fn anthropic_messages(
     }
     let (chat_msgs, raw_images) = anthropic_messages_to_inputs(system.as_ref(), &messages)
         .map_err(AnthropicError::bad_request)?;
-    if !raw_images.is_empty() {
-        return Err(AnthropicError::bad_request(VISION_NOT_LOADED_ERROR));
-    }
     let tool_defs = anthropic_tool_definitions(tools.as_ref());
     let effort = resolve_anthropic_effort(
         thinking.as_ref(),
@@ -4002,17 +4056,9 @@ async fn anthropic_messages(
     };
     let bos = bos_token_string(&state.tokenizer);
     let prompt = render_muse_glimmer_prompt(&bos, &chat_msgs, &tool_defs, &prompt_opts);
-    let prompt_tokens = state.tokenizer.encode(&prompt, false);
-    if prompt_tokens.is_empty() {
-        return Err(AnthropicError::bad_request("encoded prompt is empty"));
-    }
-    if prompt_tokens.len() >= state.max_ctx {
-        return Err(AnthropicError::bad_request(format!(
-            "prompt ({} tokens) exceeds maximum context length {}",
-            prompt_tokens.len(),
-            state.max_ctx
-        )));
-    }
+    let (prompt_tokens, image_spans) = prepare_muse_prompt_tokens(&state, &prompt, raw_images)
+        .await
+        .map_err(AnthropicError::from)?;
 
     let available = state.max_ctx - prompt_tokens.len();
     let requested_max = max_tokens.unwrap_or(state.default_max_tokens);
@@ -4053,6 +4099,7 @@ async fn anthropic_messages(
         };
         let job = IncomingJob {
             prompt_tokens,
+            image_spans,
             opts: gen_opts,
             stream: Some(stream_ctx),
             done_tx: None,
@@ -4067,6 +4114,7 @@ async fn anthropic_messages(
         let (done_tx, done_rx) = oneshot::channel();
         let job = IncomingJob {
             prompt_tokens,
+            image_spans,
             opts: gen_opts,
             stream: None,
             done_tx: Some(done_tx),
@@ -5374,6 +5422,29 @@ async fn main() -> Result<()> {
         "DFlash-2 speculative decoding available: {} (greedy + sampled requests with temperature > 0)",
         model.has_dflash2()
     );
+    let vision = if let Some(mmproj_path) = args.mmproj.as_ref() {
+        let enc = MuseVisionEncoder::load(mmproj_path, args.image_max_tokens)
+            .with_context(|| {
+                format!(
+                    "failed to load Muse Glimmer vision projector {}",
+                    mmproj_path.display()
+                )
+            })?;
+        let vision_vram_mib = enc.vram_bytes() as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            path = %mmproj_path.display(),
+            vision_vram_mib,
+            max_image_tokens = enc.max_image_tokens(),
+            requested_max_tokens = args.image_max_tokens.unwrap_or(DEFAULT_MUSE_IMAGE_MAX_TOKENS),
+            "loaded Muse Glimmer vision encoder (mmproj): {:.1} MiB startup VRAM, max_tokens={}",
+            vision_vram_mib,
+            enc.max_image_tokens()
+        );
+        Some(Arc::new(StdMutex::new(enc)))
+    } else {
+        None
+    };
+    let has_vision = vision.is_some();
     drop(gguf);
 
     let tokenizer = Arc::new(tokenizer);
@@ -5404,6 +5475,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(AppState {
         job_tx,
         tokenizer,
+        vision,
         max_ctx: args.max_ctx,
         alias: args.alias.clone(),
         parallel: args.parallel,
@@ -5418,9 +5490,10 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("failed to bind {addr}"))?;
     tracing::info!(
-        "baku2_server listening on http://{addr} (alias={}, parallel={})",
+        "baku2_server listening on http://{addr} (alias={}, parallel={}, vision={})",
         args.alias,
-        args.parallel
+        args.parallel,
+        has_vision
     );
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
